@@ -57,7 +57,7 @@ impl ExplorerPanel {
             .expanded(is_first_company)
             .child(TreeItem::new(
                 inv_id,
-                format!("Invoices ({})", company.invoice_count),
+                format!("Hóa đơn ({})", company.invoice_count),
             ))
             .child(TreeItem::new(
                 doc_id,

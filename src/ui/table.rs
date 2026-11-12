@@ -9,9 +9,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use kta::application::WorkspaceTab;
-use kta::domain::{
-    CompanyItemKind, Document, DocumentStatus, Invoice, InvoiceStatus, PaymentMethod,
-};
+use kta::domain::{CompanyItemKind, Document, DocumentStatus, Invoice, InvoiceStatus, format_vnd};
 
 pub struct PanelClosed(pub WorkspaceTab);
 pub struct PanelActivated(pub WorkspaceTab);
@@ -26,11 +24,14 @@ impl InvoiceTableDelegate {
         Self {
             data,
             columns: vec![
-                Column::new("number", "Invoice #").width(140.),
-                Column::new("issued_on", "Issue Date").width(120.),
-                Column::new("status", "Status").width(120.),
-                Column::new("payment_method", "Payment Method").width(160.),
-                Column::new("amount", "Amount").width(140.).text_right(),
+                Column::new("number", "Số HĐ").width(90.),
+                Column::new("symbol", "Ký hiệu").width(90.),
+                Column::new("issued_on", "Ngày lập").width(110.),
+                Column::new("partner", "Bên bán / Bên mua").width(340.),
+                Column::new("total", "Tổng tiền").width(130.).text_right(),
+                Column::new("status", "Trạng thái").width(190.),
+                Column::new("tax_xml", "Bản thuế / XML").width(140.),
+                Column::new("pdf", "PDF gốc").width(100.),
             ],
         }
     }
@@ -54,7 +55,7 @@ impl TableDelegate for InvoiceTableDelegate {
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let row = &self.data[row_ix];
 
@@ -63,47 +64,47 @@ impl TableDelegate for InvoiceTableDelegate {
                 .font_weight(FontWeight::MEDIUM)
                 .child(row.number.clone())
                 .into_any_element(),
-            "issued_on" => div().child(row.issued_on.to_string()).into_any_element(),
+            "symbol" => div().child(row.symbol.clone()).into_any_element(),
+            "issued_on" => div()
+                .child(row.issued_on.format("%d/%m/%Y").to_string())
+                .into_any_element(),
+            "partner" => h_flex()
+                .gap_1p5()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(row.partner_name.clone()),
+                )
+                .child(div().text_xs().child(format!("({})", row.partner_tax_code)))
+                .into_any_element(),
             "status" => {
-                let (badge_bg, badge_fg) = match row.status {
-                    InvoiceStatus::Paid => (
-                        hsla(142.0 / 360.0, 0.7, 0.45, 0.15),
-                        hsla(142.0 / 360.0, 0.7, 0.35, 1.0),
-                    ),
-                    InvoiceStatus::Pending => (
-                        hsla(45.0 / 360.0, 0.9, 0.5, 0.15),
-                        hsla(45.0 / 360.0, 0.9, 0.35, 1.0),
-                    ),
-                    InvoiceStatus::Unpaid => (hsla(0.0, 0.7, 0.5, 0.15), hsla(0.0, 0.7, 0.45, 1.0)),
+                let theme = cx.theme();
+                let color = match row.status {
+                    InvoiceStatus::New | InvoiceStatus::Replacement | InvoiceStatus::Adjustment => {
+                        theme.success
+                    }
+                    InvoiceStatus::Replaced | InvoiceStatus::Adjusted => theme.warning,
+                    InvoiceStatus::Cancelled => theme.danger,
                 };
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(badge_bg)
-                    .text_color(badge_fg)
+                // Let the table own cell padding; only the small dot is colored.
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(color))
                     .child(row.status.to_string())
                     .into_any_element()
             }
-            "payment_method" => match row.payment_method {
-                PaymentMethod::CreditCard => "Credit Card",
-                PaymentMethod::PayPal => "PayPal",
-                PaymentMethod::BankTransfer => "Bank Transfer",
-            }
-            .to_string()
-            .into_any_element(),
-            "amount" => div()
+            "total" => div()
                 .w_full()
                 .text_right()
                 .font_weight(FontWeight::MEDIUM)
-                .child(format!(
-                    "${}.{:02}",
-                    row.amount_cents / 100,
-                    row.amount_cents % 100
-                ))
+                .child(format_vnd(row.total_vnd))
                 .into_any_element(),
+            // Display-only placeholders: demo rows have no backing files.
+            "tax_xml" => div().text_xs().child("— / —").into_any_element(),
+            "pdf" => div().text_xs().child("Chưa tải").into_any_element(),
             _ => div().into_any_element(),
         }
     }
@@ -307,22 +308,7 @@ impl Render for DataViewPanel {
 
         let header = match self.target.item_kind {
             CompanyItemKind::Invoices => {
-                let total_cents: u64 = self.invoices.iter().map(|i| i.amount_cents as u64).sum();
-                let paid_count = self
-                    .invoices
-                    .iter()
-                    .filter(|i| i.status == InvoiceStatus::Paid)
-                    .count();
-                let pending_count = self
-                    .invoices
-                    .iter()
-                    .filter(|i| i.status == InvoiceStatus::Pending)
-                    .count();
-                let unpaid_count = self
-                    .invoices
-                    .iter()
-                    .filter(|i| i.status == InvoiceStatus::Unpaid)
-                    .count();
+                let total_vnd: u64 = self.invoices.iter().map(|i| i.total_vnd).sum();
 
                 h_flex()
                     .w_full()
@@ -342,7 +328,7 @@ impl Render for DataViewPanel {
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(format!("{company_name} · Invoices")),
+                                    .child(format!("{company_name} · Hóa đơn")),
                             )
                             .child(
                                 div()
@@ -352,7 +338,7 @@ impl Render for DataViewPanel {
                                     .rounded_md()
                                     .bg(theme.muted)
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("{} records", self.invoices.len())),
+                                    .child(format!("{} hóa đơn", self.invoices.len())),
                             ),
                     )
                     .child(
@@ -363,19 +349,13 @@ impl Render for DataViewPanel {
                             .child(
                                 div()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "Paid: {paid_count}  |  Pending: {pending_count}  |  Unpaid: {unpaid_count}"
-                                    )),
+                                    .child("Dữ liệu mẫu · Chưa hỗ trợ tải tệp"),
                             )
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child(format!(
-                                        "Total: ${}.{:02}",
-                                        total_cents / 100,
-                                        total_cents % 100
-                                    )),
+                                    .child(format!("Tổng tiền: {} ₫", format_vnd(total_vnd))),
                             ),
                     )
             }

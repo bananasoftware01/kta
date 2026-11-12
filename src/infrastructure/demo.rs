@@ -1,7 +1,5 @@
 use crate::application::WorkspaceRepository;
-use crate::domain::{
-    Company, Document, DocumentStatus, DocumentType, Invoice, InvoiceStatus, PaymentMethod,
-};
+use crate::domain::{Company, Document, DocumentStatus, DocumentType, Invoice, InvoiceStatus};
 
 /// In-memory workspace adapter providing demo companies with invoices and documents.
 pub struct DemoRepository;
@@ -17,132 +15,42 @@ impl WorkspaceRepository for DemoRepository {
     }
 
     fn list_invoices(&self) -> Vec<Invoice> {
-        use InvoiceStatus::{Paid, Pending, Unpaid};
-        use PaymentMethod::{BankTransfer, CreditCard, PayPal};
-
-        [
-            (
-                "1",
-                "acme",
-                "INV-2025-001",
-                "2025-01-10",
-                Paid,
-                CreditCard,
-                245_000,
-            ),
-            (
-                "2",
-                "acme",
-                "INV-2025-002",
-                "2025-01-28",
-                Paid,
-                BankTransfer,
-                890_000,
-            ),
-            (
-                "3",
-                "acme",
-                "INV-2025-003",
-                "2025-02-14",
-                Pending,
-                BankTransfer,
-                320_000,
-            ),
-            (
-                "4",
-                "acme",
-                "INV-2025-004",
-                "2025-03-01",
-                Unpaid,
-                PayPal,
-                75_000,
-            ),
-            (
-                "5",
-                "stark",
-                "INV-2025-101",
-                "2025-01-15",
-                Paid,
-                BankTransfer,
-                4_500_000,
-            ),
-            (
-                "6",
-                "stark",
-                "INV-2025-102",
-                "2025-02-03",
-                Pending,
-                CreditCard,
-                1_250_000,
-            ),
-            (
-                "7",
-                "stark",
-                "INV-2025-103",
-                "2025-03-11",
-                Unpaid,
-                BankTransfer,
-                9_800_000,
-            ),
-            (
-                "8",
-                "wayne",
-                "INV-2025-201",
-                "2025-01-08",
-                Paid,
-                BankTransfer,
-                1_840_000,
-            ),
-            (
-                "9",
-                "wayne",
-                "INV-2025-202",
-                "2025-02-19",
-                Paid,
-                CreditCard,
-                625_000,
-            ),
-            (
-                "10",
-                "wayne",
-                "INV-2025-203",
-                "2025-03-22",
-                Pending,
-                BankTransfer,
-                3_100_000,
-            ),
-            (
-                "11",
-                "cyberdyne",
-                "INV-2025-301",
-                "2025-02-05",
-                Paid,
-                PayPal,
-                410_000,
-            ),
-            (
-                "12",
-                "cyberdyne",
-                "INV-2025-302",
-                "2025-03-15",
-                Unpaid,
-                CreditCard,
-                1_580_000,
-            ),
-        ]
-        .into_iter()
-        .map(
-            |(id, company_id, number, date, status, payment_method, amount_cents)| Invoice {
-                id: id.into(),
-                company_id: company_id.into(),
-                number: number.into(),
-                issued_on: date.parse().expect("valid demo invoice date"),
-                status,
-                payment_method,
-                amount_cents,
-            },
-        )
-        .collect()
+        // Match hddt's preview mock shape, with deterministic dates and a few
+        // additional statuses to exercise the preview badges.
+        self.list_companies()
+            .into_iter()
+            .flat_map(|company| {
+                (0..10).map(move |index| Invoice {
+                    id: format!("{}-mock-{index}", company.id),
+                    company_id: company.id.clone(),
+                    number: (1000 + index).to_string(),
+                    symbol: "K25THA".into(),
+                    issued_on: chrono::NaiveDate::from_ymd_opt(2025, 1, index + 1)
+                        .expect("valid demo invoice date"),
+                    partner_name: if index % 2 == 0 {
+                        "CÔNG TY MOCK A"
+                    } else {
+                        "CÔNG TY MOCK B"
+                    }
+                    .into(),
+                    partner_tax_code: if index % 2 == 0 {
+                        "0109744141"
+                    } else {
+                        "0304043037"
+                    }
+                    .into(),
+                    status: match index {
+                        5 => InvoiceStatus::Replacement,
+                        6 => InvoiceStatus::Adjustment,
+                        7 => InvoiceStatus::Replaced,
+                        8 => InvoiceStatus::Adjusted,
+                        9 => InvoiceStatus::Cancelled,
+                        _ => InvoiceStatus::New,
+                    },
+                    total_vnd: 1_100_000,
+                })
+            })
+            .collect()
     }
 
     fn list_documents(&self) -> Vec<Document> {
@@ -249,13 +157,30 @@ mod tests {
         let workspace = LoadWorkspace::new(&DemoRepository).execute();
         assert_eq!(workspace.groups().len(), 4);
         assert_eq!(workspace.groups()[0].company.name, "Acme Corporation");
-        assert_eq!(workspace.groups()[0].invoice_count, 4);
+        assert_eq!(workspace.groups()[0].invoice_count, 10);
         assert_eq!(workspace.groups()[0].document_count, 2);
 
         let acme_invoices = workspace.invoices_for_company("acme");
-        assert_eq!(acme_invoices.len(), 4);
-        assert_eq!(acme_invoices[0].number, "INV-2025-001");
-        assert_eq!(acme_invoices[0].amount_cents, 245_000);
+        assert_eq!(acme_invoices.len(), 10);
+        assert_eq!(acme_invoices[0].number, "1000");
+        assert_eq!(acme_invoices[0].symbol, "K25THA");
+        assert_eq!(acme_invoices[0].partner_name, "CÔNG TY MOCK A");
+        assert_eq!(acme_invoices[0].partner_tax_code, "0109744141");
+        assert_eq!(acme_invoices[0].total_vnd, 1_100_000);
+        assert_eq!(acme_invoices[0].status, InvoiceStatus::New);
+        assert_eq!(acme_invoices[1].partner_tax_code, "0304043037");
+        assert_eq!(acme_invoices[9].status, InvoiceStatus::Cancelled);
+        for company in workspace.groups() {
+            let invoices = workspace.invoices_for_company(&company.company.id);
+            assert_eq!(invoices.len(), 10);
+            assert_eq!(
+                invoices
+                    .iter()
+                    .map(|invoice| invoice.total_vnd)
+                    .sum::<u64>(),
+                11_000_000
+            );
+        }
 
         let acme_docs = workspace.documents_for_company("acme");
         assert_eq!(acme_docs.len(), 2);

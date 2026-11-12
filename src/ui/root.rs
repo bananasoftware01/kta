@@ -21,7 +21,7 @@ pub struct Root {
 impl Root {
     pub fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (dock_area, skin) = DockSkin::dock_area("workspace", Some(1), window, cx);
-        skin.set_panel_style(PanelStyle::TabBar, cx);
+        skin.set_panel_style(PanelStyle::Auto, cx);
         skin.set_close_button_visible(true, cx);
 
         let initial_tab = workspace.active_tab().cloned();

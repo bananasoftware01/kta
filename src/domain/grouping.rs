@@ -9,7 +9,7 @@ pub enum CompanyItemKind {
 impl std::fmt::Display for CompanyItemKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invoices => write!(f, "Invoices"),
+            Self::Invoices => write!(f, "Hóa đơn"),
             Self::Documents => write!(f, "Documents"),
         }
     }
@@ -54,7 +54,7 @@ impl CompanyItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{DocumentStatus, DocumentType, InvoiceStatus, PaymentMethod};
+    use crate::domain::{DocumentStatus, DocumentType, InvoiceStatus};
     use chrono::NaiveDate;
 
     #[test]
@@ -71,18 +71,22 @@ mod tests {
                 company_id: "c1".into(),
                 number: "INV-001".into(),
                 issued_on: date,
-                status: InvoiceStatus::Paid,
-                payment_method: PaymentMethod::CreditCard,
-                amount_cents: 10_000,
+                symbol: "K25THA".into(),
+                partner_name: "CÔNG TY MOCK A".into(),
+                partner_tax_code: "0109744141".into(),
+                status: InvoiceStatus::New,
+                total_vnd: 1_100_000,
             },
             Invoice {
                 id: "2".into(),
                 company_id: "c1".into(),
                 number: "INV-002".into(),
                 issued_on: date,
-                status: InvoiceStatus::Pending,
-                payment_method: PaymentMethod::PayPal,
-                amount_cents: 20_000,
+                symbol: "K25THA".into(),
+                partner_name: "CÔNG TY MOCK B".into(),
+                partner_tax_code: "0304043037".into(),
+                status: InvoiceStatus::Adjustment,
+                total_vnd: 2_200_000,
             },
         ];
 
