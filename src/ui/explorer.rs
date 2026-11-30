@@ -9,10 +9,20 @@ use gpui_kit::component::tree::Tree;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::*;
 
-use kta::application::WorkspaceTab;
-use kta::domain::{CompanyItem, CompanyItemKind};
+use crate::application::WorkspaceTab;
+use crate::domain::{CompanyItem, CompanyItemKind};
 
 pub struct OpenTabRequested(pub WorkspaceTab);
+
+/// The tree row id for a tab. Built here only, so the explorer and its
+/// programmatic selection can never disagree about the format.
+fn node_id(target: &WorkspaceTab) -> SharedString {
+    let suffix = match target.item_kind {
+        CompanyItemKind::Invoices => "invoices",
+        CompanyItemKind::Documents => "documents",
+    };
+    format!("{}:{suffix}", target.company_id).into()
+}
 
 pub struct ExplorerPanel {
     focus_handle: FocusHandle,
@@ -22,20 +32,13 @@ pub struct ExplorerPanel {
 }
 
 impl ExplorerPanel {
-    pub fn new(
-        companies: &[CompanyItem],
-        active_tab: Option<&WorkspaceTab>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(companies: &[CompanyItem], cx: &mut Context<Self>) -> Self {
         let mut target_by_id = HashMap::new();
         let mut items = Vec::new();
 
         let mut is_first_company = true;
 
         for company in companies {
-            let inv_id: SharedString = format!("{}:invoices", company.company.id).into();
-            let doc_id: SharedString = format!("{}:documents", company.company.id).into();
-
             let inv_target = WorkspaceTab::new(
                 company.company.id.clone(),
                 company.company.name.clone(),
@@ -46,6 +49,8 @@ impl ExplorerPanel {
                 company.company.name.clone(),
                 CompanyItemKind::Documents,
             );
+            let inv_id = node_id(&inv_target);
+            let doc_id = node_id(&doc_target);
 
             target_by_id.insert(inv_id.clone(), inv_target);
             target_by_id.insert(doc_id.clone(), doc_target);
@@ -69,20 +74,8 @@ impl ExplorerPanel {
             is_first_company = false;
         }
 
-        let initial_id: Option<SharedString> = active_tab.map(|t| match t.item_kind {
-            CompanyItemKind::Invoices => format!("{}:invoices", t.company_id).into(),
-            CompanyItemKind::Documents => format!("{}:documents", t.company_id).into(),
-        });
-
-        let current_selection = Rc::new(RefCell::new(initial_id.clone()));
-        let tree_state = cx.new(|cx| {
-            let mut state = TreeState::new(cx).items(items);
-            if let Some(ref id) = initial_id {
-                let ix = state.index_of(id);
-                state.set_selected_index(ix, cx);
-            }
-            state
-        });
+        let current_selection = Rc::new(RefCell::new(None));
+        let tree_state = cx.new(|cx| TreeState::new(cx).items(items));
 
         let current_sel = current_selection.clone();
         let targets = target_by_id.clone();
@@ -104,11 +97,14 @@ impl ExplorerPanel {
         }
     }
 
+    /// The row the explorer currently shows as selected, if any.
+    #[cfg(test)]
+    pub(crate) fn selected_row(&self) -> Option<SharedString> {
+        self.current_selection.borrow().clone()
+    }
+
     pub fn set_active_target(&mut self, target: Option<&WorkspaceTab>, cx: &mut Context<Self>) {
-        let id: Option<SharedString> = target.map(|t| match t.item_kind {
-            CompanyItemKind::Invoices => format!("{}:invoices", t.company_id).into(),
-            CompanyItemKind::Documents => format!("{}:documents", t.company_id).into(),
-        });
+        let id: Option<SharedString> = target.map(node_id);
         *self.current_selection.borrow_mut() = id.clone();
         self.tree_state.update(cx, |state, cx| {
             if let Some(ref shared_id) = id {

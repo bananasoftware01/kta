@@ -1,4 +1,4 @@
-use crate::domain::{Company, Document, Invoice};
+use crate::domain::Company;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompanyItemKind {
@@ -24,28 +24,19 @@ pub struct CompanyItem {
 }
 
 impl CompanyItem {
+    /// Builds one group per company. Counts come from the caller so the
+    /// explorer can show badges without loading the item lists.
     pub fn build_groups(
         companies: &[Company],
-        invoices: &[Invoice],
-        documents: &[Document],
+        invoice_count: impl Fn(&str) -> usize,
+        document_count: impl Fn(&str) -> usize,
     ) -> Vec<Self> {
         companies
             .iter()
-            .map(|company| {
-                let invoice_count = invoices
-                    .iter()
-                    .filter(|inv| inv.company_id == company.id)
-                    .count();
-                let document_count = documents
-                    .iter()
-                    .filter(|doc| doc.company_id == company.id)
-                    .count();
-
-                Self {
-                    company: company.clone(),
-                    invoice_count,
-                    document_count,
-                }
+            .map(|company| Self {
+                company: company.clone(),
+                invoice_count: invoice_count(&company.id),
+                document_count: document_count(&company.id),
             })
             .collect()
     }
@@ -54,7 +45,7 @@ impl CompanyItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{DocumentStatus, DocumentType, InvoiceStatus};
+    use crate::domain::{Document, DocumentStatus, DocumentType, Invoice, InvoiceStatus};
     use chrono::NaiveDate;
 
     #[test]
@@ -65,7 +56,7 @@ mod tests {
         ];
 
         let date = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
-        let invoices = vec![
+        let invoices = [
             Invoice {
                 id: "1".into(),
                 company_id: "c1".into(),
@@ -90,7 +81,7 @@ mod tests {
             },
         ];
 
-        let documents = vec![Document {
+        let documents = [Document {
             id: "d1".into(),
             company_id: "c2".into(),
             title: "Doc 1".into(),
@@ -100,7 +91,11 @@ mod tests {
             status: DocumentStatus::Active,
         }];
 
-        let groups = CompanyItem::build_groups(&companies, &invoices, &documents);
+        let groups = CompanyItem::build_groups(
+            &companies,
+            |id| invoices.iter().filter(|inv| inv.company_id == id).count(),
+            |id| documents.iter().filter(|doc| doc.company_id == id).count(),
+        );
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].company.name, "Company 1");
         assert_eq!(groups[0].invoice_count, 2);

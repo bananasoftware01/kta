@@ -1,10 +1,32 @@
 use crate::domain::{Company, CompanyItem, CompanyItemKind, Document, Invoice};
 
-/// Port for retrieving workspace data. Implemented by the infrastructure layer.
-pub trait WorkspaceRepository {
-    fn list_companies(&self) -> Vec<Company>;
-    fn list_invoices(&self) -> Vec<Invoice>;
-    fn list_documents(&self) -> Vec<Document>;
+/// Why a port call failed. Adapters map their own errors into this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepositoryError(pub String);
+
+impl std::fmt::Display for RepositoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub type RepositoryResult<T> = Result<T, RepositoryError>;
+
+/// Port for listing companies. Implemented by the infrastructure layer.
+pub trait CompanyRepository {
+    fn list(&self) -> RepositoryResult<Vec<Company>>;
+}
+
+/// Port for a company's invoices. `list` is only called when a tab opens.
+pub trait InvoiceRepository {
+    fn count(&self, company_id: &str) -> RepositoryResult<usize>;
+    fn list(&self, company_id: &str) -> RepositoryResult<Vec<Invoice>>;
+}
+
+/// Port for a company's documents. `list` is only called when a tab opens.
+pub trait DocumentRepository {
+    fn count(&self, company_id: &str) -> RepositoryResult<usize>;
+    fn list(&self, company_id: &str) -> RepositoryResult<Vec<Document>>;
 }
 
 /// An open tab in the database workspace representing an item (invoices or documents) of a company.
@@ -33,207 +55,176 @@ impl WorkspaceTab {
     }
 }
 
-/// Application state for the workspace. Coordinates domain entities and tracks user view tabs.
-#[derive(Debug, PartialEq, Eq)]
+/// Application state for the workspace: the company groups shown in the explorer
+/// plus the ports used to load one company's items on demand.
+///
+/// Open tabs and their panels are the view's state; this type only knows what
+/// the data source can answer.
 pub struct Workspace {
-    companies: Vec<Company>,
-    invoices: Vec<Invoice>,
-    documents: Vec<Document>,
+    invoice_repo: Box<dyn InvoiceRepository>,
+    document_repo: Box<dyn DocumentRepository>,
     groups: Vec<CompanyItem>,
-    tabs: Vec<WorkspaceTab>,
-    active_tab_index: Option<usize>,
+    error: Option<RepositoryError>,
 }
 
 impl Workspace {
-    pub fn new(companies: Vec<Company>, invoices: Vec<Invoice>, documents: Vec<Document>) -> Self {
-        let groups = CompanyItem::build_groups(&companies, &invoices, &documents);
-        let mut ws = Self {
-            companies,
-            invoices,
-            documents,
-            groups,
-            tabs: Vec::new(),
-            active_tab_index: None,
-        };
-
-        // Open first company's invoices tab initially if available
-        if let Some(first) = ws.companies.first() {
-            ws.open_tab(WorkspaceTab::new(
-                first.id.clone(),
-                first.name.clone(),
-                CompanyItemKind::Invoices,
-            ));
+    pub fn new(
+        company_repo: Box<dyn CompanyRepository>,
+        invoice_repo: Box<dyn InvoiceRepository>,
+        document_repo: Box<dyn DocumentRepository>,
+    ) -> Self {
+        // The company list is a snapshot, so the port is used here and dropped.
+        match company_repo.list() {
+            Ok(companies) => Self {
+                groups: CompanyItem::build_groups(
+                    &companies,
+                    // Badges are cosmetic: a failed count shows 0. The table
+                    // reports the real error when the tab is opened.
+                    |company_id| invoice_repo.count(company_id).unwrap_or(0),
+                    |company_id| document_repo.count(company_id).unwrap_or(0),
+                ),
+                invoice_repo,
+                document_repo,
+                error: None,
+            },
+            Err(error) => Self {
+                groups: Vec::new(),
+                invoice_repo,
+                document_repo,
+                error: Some(error),
+            },
         }
-
-        ws
     }
 
     pub fn groups(&self) -> &[CompanyItem] {
         &self.groups
     }
 
-    pub fn companies(&self) -> &[Company] {
-        &self.companies
+    /// Set when the company list could not be read at startup.
+    pub fn error(&self) -> Option<&RepositoryError> {
+        self.error.as_ref()
     }
 
-    pub fn tabs(&self) -> &[WorkspaceTab] {
-        &self.tabs
+    /// Fetch a company's invoices. Called only when a tab is opened.
+    pub fn invoices_for_company(&self, company_id: &str) -> RepositoryResult<Vec<Invoice>> {
+        self.invoice_repo.list(company_id)
     }
 
-    pub fn active_tab_index(&self) -> Option<usize> {
-        self.active_tab_index
-    }
-
-    pub fn active_tab(&self) -> Option<&WorkspaceTab> {
-        self.active_tab_index.and_then(|ix| self.tabs.get(ix))
-    }
-
-    /// Open an item. If a tab for this item is already open, activate it;
-    /// otherwise add a new tab and make it active.
-    pub fn open_tab(&mut self, tab: WorkspaceTab) {
-        if let Some(pos) = self.tabs.iter().position(|t| *t == tab) {
-            self.active_tab_index = Some(pos);
-        } else {
-            self.tabs.push(tab);
-            self.active_tab_index = Some(self.tabs.len() - 1);
-        }
-    }
-
-    /// Select an open tab by index.
-    pub fn select_tab(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            self.active_tab_index = Some(index);
-        }
-    }
-
-    /// Close an open tab by index. Adjusts the active tab index if needed.
-    pub fn close_tab(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            self.tabs.remove(index);
-            if self.tabs.is_empty() {
-                self.active_tab_index = None;
-            } else if let Some(active) = self.active_tab_index {
-                if active >= self.tabs.len() {
-                    self.active_tab_index = Some(self.tabs.len() - 1);
-                } else if active > index {
-                    self.active_tab_index = Some(active - 1);
-                }
-            }
-        }
-    }
-
-    pub fn invoices_for_company(&self, company_id: &str) -> Vec<Invoice> {
-        self.invoices
-            .iter()
-            .filter(|inv| inv.company_id == company_id)
-            .cloned()
-            .collect()
-    }
-
-    pub fn documents_for_company(&self, company_id: &str) -> Vec<Document> {
-        self.documents
-            .iter()
-            .filter(|doc| doc.company_id == company_id)
-            .cloned()
-            .collect()
-    }
-}
-
-/// Use case: loads repository data and initializes the workspace state.
-pub struct LoadWorkspace<'a> {
-    repository: &'a dyn WorkspaceRepository,
-}
-
-impl<'a> LoadWorkspace<'a> {
-    pub fn new(repository: &'a dyn WorkspaceRepository) -> Self {
-        Self { repository }
-    }
-
-    pub fn execute(&self) -> Workspace {
-        let companies = self.repository.list_companies();
-        let invoices = self.repository.list_invoices();
-        let documents = self.repository.list_documents();
-        Workspace::new(companies, invoices, documents)
+    /// Fetch a company's documents. Called only when a tab is opened.
+    pub fn documents_for_company(&self, company_id: &str) -> RepositoryResult<Vec<Document>> {
+        self.document_repo.list(company_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    struct MockRepo;
+    #[derive(Default, Clone)]
+    struct MockRepo {
+        invoice_loads: Rc<Cell<usize>>,
+        document_loads: Rc<Cell<usize>>,
+        fail: bool,
+    }
 
-    impl WorkspaceRepository for MockRepo {
-        fn list_companies(&self) -> Vec<Company> {
-            vec![Company::new("c1", "Acme"), Company::new("c2", "Beta")]
-        }
-        fn list_invoices(&self) -> Vec<Invoice> {
-            vec![]
-        }
-        fn list_documents(&self) -> Vec<Document> {
-            vec![]
+    impl CompanyRepository for MockRepo {
+        fn list(&self) -> RepositoryResult<Vec<Company>> {
+            if self.fail {
+                return Err(RepositoryError("db down".into()));
+            }
+            Ok(vec![Company::new("c1", "Acme"), Company::new("c2", "Beta")])
         }
     }
 
-    #[test]
-    fn loads_workspace_and_initializes_first_tab() {
-        let workspace = LoadWorkspace::new(&MockRepo).execute();
-        assert_eq!(workspace.tabs().len(), 1);
-        assert_eq!(workspace.active_tab_index(), Some(0));
-        assert_eq!(
-            workspace.active_tab(),
-            Some(&WorkspaceTab::new("c1", "Acme", CompanyItemKind::Invoices))
+    impl InvoiceRepository for MockRepo {
+        fn count(&self, _: &str) -> RepositoryResult<usize> {
+            Ok(0)
+        }
+        fn list(&self, _: &str) -> RepositoryResult<Vec<Invoice>> {
+            if self.fail {
+                return Err(RepositoryError("db down".into()));
+            }
+            self.invoice_loads.set(self.invoice_loads.get() + 1);
+            Ok(vec![])
+        }
+    }
+
+    impl DocumentRepository for MockRepo {
+        fn count(&self, _: &str) -> RepositoryResult<usize> {
+            Ok(0)
+        }
+        fn list(&self, _: &str) -> RepositoryResult<Vec<Document>> {
+            if self.fail {
+                return Err(RepositoryError("db down".into()));
+            }
+            self.document_loads.set(self.document_loads.get() + 1);
+            Ok(vec![])
+        }
+    }
+
+    /// A workspace over a mock repo, plus the counters that prove what got loaded.
+    fn workspace() -> (Workspace, Rc<Cell<usize>>, Rc<Cell<usize>>) {
+        let repo = MockRepo::default();
+        let invoice_loads = repo.invoice_loads.clone();
+        let document_loads = repo.document_loads.clone();
+        let workspace = Workspace::new(
+            Box::new(repo.clone()),
+            Box::new(repo.clone()),
+            Box::new(repo),
         );
+        (workspace, invoice_loads, document_loads)
+    }
+
+    fn failing_workspace() -> Workspace {
+        let repo = MockRepo {
+            fail: true,
+            ..MockRepo::default()
+        };
+        Workspace::new(
+            Box::new(repo.clone()),
+            Box::new(repo.clone()),
+            Box::new(repo),
+        )
     }
 
     #[test]
-    fn opening_new_tab_appends_and_activates() {
-        let mut workspace = LoadWorkspace::new(&MockRepo).execute();
-        let new_tab = WorkspaceTab::new("c2", "Beta", CompanyItemKind::Invoices);
-        workspace.open_tab(new_tab.clone());
-
-        assert_eq!(workspace.tabs().len(), 2);
-        assert_eq!(workspace.active_tab_index(), Some(1));
-        assert_eq!(workspace.active_tab(), Some(&new_tab));
+    fn startup_loads_companies_only() {
+        let (workspace, invoice_loads, document_loads) = workspace();
+        assert_eq!(workspace.groups().len(), 2);
+        assert_eq!(workspace.error(), None);
+        assert_eq!(invoice_loads.get(), 0);
+        assert_eq!(document_loads.get(), 0);
     }
 
     #[test]
-    fn opening_existing_tab_reuses_and_activates_without_duplicate() {
-        let mut workspace = LoadWorkspace::new(&MockRepo).execute();
-        let tab2 = WorkspaceTab::new("c2", "Beta", CompanyItemKind::Invoices);
-        workspace.open_tab(tab2);
-        assert_eq!(workspace.active_tab_index(), Some(1));
-
-        // Re-open tab 1
-        let tab1 = WorkspaceTab::new("c1", "Acme", CompanyItemKind::Invoices);
-        workspace.open_tab(tab1);
-
-        assert_eq!(workspace.tabs().len(), 2);
-        assert_eq!(workspace.active_tab_index(), Some(0));
+    fn item_lists_load_only_when_requested() {
+        let (workspace, invoice_loads, document_loads) = workspace();
+        workspace.invoices_for_company("c1").unwrap();
+        assert_eq!(invoice_loads.get(), 1);
+        assert_eq!(document_loads.get(), 0);
+        workspace.documents_for_company("c1").unwrap();
+        assert_eq!(document_loads.get(), 1);
     }
 
     #[test]
-    fn closing_tabs_adjusts_active_index_properly() {
-        let mut workspace = LoadWorkspace::new(&MockRepo).execute();
-        let tab2 = WorkspaceTab::new("c2", "Beta", CompanyItemKind::Invoices);
-        let tab3 = WorkspaceTab::new("c2", "Beta", CompanyItemKind::Documents);
-        workspace.open_tab(tab2);
-        workspace.open_tab(tab3);
-        assert_eq!(workspace.tabs().len(), 3);
-        assert_eq!(workspace.active_tab_index(), Some(2));
+    fn company_failure_is_reported_instead_of_showing_an_empty_workspace() {
+        let workspace = failing_workspace();
+        assert_eq!(workspace.error(), Some(&RepositoryError("db down".into())));
+        assert!(workspace.groups().is_empty());
+    }
 
-        // Close the active last tab
-        workspace.close_tab(2);
-        assert_eq!(workspace.tabs().len(), 2);
-        assert_eq!(workspace.active_tab_index(), Some(1));
-
-        // Close remaining tabs
-        workspace.close_tab(0);
-        assert_eq!(workspace.tabs().len(), 1);
-        assert_eq!(workspace.active_tab_index(), Some(0));
-
-        workspace.close_tab(0);
-        assert_eq!(workspace.tabs().len(), 0);
-        assert_eq!(workspace.active_tab_index(), None);
+    #[test]
+    fn item_failure_is_returned_to_the_caller() {
+        let workspace = failing_workspace();
+        assert_eq!(
+            workspace.invoices_for_company("c1"),
+            Err(RepositoryError("db down".into()))
+        );
+        assert_eq!(
+            workspace.documents_for_company("c1"),
+            Err(RepositoryError("db down".into()))
+        );
     }
 }

@@ -1,8 +1,7 @@
 use gpui_kit::*;
-use kta::application::LoadWorkspace;
+use kta::application::Workspace;
 use kta::infrastructure::DemoRepository;
-
-mod ui;
+use kta::ui::root::Root;
 
 fn main() {
     application().with_assets(assets::Assets).run(|cx| {
@@ -10,9 +9,14 @@ fn main() {
 
         open_window(WindowOptions::default(), cx, |win, cx| {
             // Composition root: choose adapters and invoke the application.
+            // Only companies are read here; item lists load when a tab opens.
             let repository = DemoRepository;
-            let workspace = LoadWorkspace::new(&repository).execute();
-            cx.new(|root_cx| ui::root::Root::new(workspace, win, root_cx))
+            let workspace = Workspace::new(
+                Box::new(repository),
+                Box::new(repository),
+                Box::new(repository),
+            );
+            cx.new(|root_cx| Root::new(workspace, win, root_cx))
         })
         .expect("Failed to open window");
     });
