@@ -1,17 +1,92 @@
-use crate::application::{RepositoryError, RepositoryResult, WorkspaceTab};
-use crate::domain::{CompanyItemKind, Document, Invoice, format_vnd};
+//! The center panel: one table per tab. An invoice tab also gets a period, one
+//! side filter and a search box, because a real company has far too many
+//! invoices to read unfiltered, and because "is this period even on my machine?"
+//! has to be answerable without guessing.
+
+use chrono::Local;
 use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+use crate::application::{InvoicePage, InvoiceQuery, RepositoryError, WorkspaceTab};
+use crate::domain::{
+    CompanyItemKind, DateRange, Document, InvoiceSide, Period, PeriodKind, RangeCoverage,
+    format_vnd,
+};
 
 use crate::ui::document_table::DocumentTableDelegate;
 use crate::ui::invoice_table::InvoiceTableDelegate;
 
 pub struct PanelClosed(pub WorkspaceTab);
 pub struct PanelActivated(pub WorkspaceTab);
+
+/// The tab's period or filter changed: re-run its query.
+pub struct FilterChanged(pub WorkspaceTab);
+
+/// The user asked to read the shown range from the tax portal.
+pub struct FetchRangeRequested(pub WorkspaceTab);
+
+/// Which days a tab shows, and the one filter that matters when even a quarter
+/// holds thousands of invoices. The side is not a filter: each tab *is* one book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvoiceFilter {
+    /// A month, a quarter, a year, or days the user picked.
+    pub period: Period,
+    pub search: String,
+}
+
+impl InvoiceFilter {
+    pub fn current() -> Self {
+        Self {
+            period: Period::current(Local::now().date_naive()),
+            search: String::new(),
+        }
+    }
+
+    /// The store query this filter describes, for one book.
+    ///
+    /// The range is cut at today: the rest of a running month has no invoices
+    /// yet, so counting it as "chưa tải" would be wrong.
+    pub fn to_query(&self, company_id: &str, side: InvoiceSide) -> InvoiceQuery {
+        let today = Local::now().date_naive();
+        let range = DateRange::new(
+            self.period.range.from.min(today),
+            self.period.range.to.min(today),
+        );
+        InvoiceQuery {
+            company_id: company_id.to_string(),
+            range,
+            sides: vec![side],
+            statuses: Vec::new(),
+            search: self.search.clone(),
+        }
+    }
+}
+
+/// What the current read is doing, as the header states it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchState {
+    Idle,
+    Loading {
+        /// The range being read, so the button knows whether it is *this* one.
+        range: DateRange,
+        /// The month being read, and how far the whole read has got.
+        label: String,
+        done: usize,
+        total: usize,
+        /// Invoices received so far, moved by the read as its pages arrive.
+        invoices: usize,
+        /// How many the portal says the range holds; `0` while unknown.
+        expected: usize,
+    },
+    Failed(String),
+}
 
 /// What a panel shows: one loaded table, or why loading failed.
 pub enum ViewData {
@@ -22,20 +97,21 @@ pub enum ViewData {
 
 impl ViewData {
     pub fn invoices(
-        rows: RepositoryResult<Vec<Invoice>>,
+        page: Result<InvoicePage, RepositoryError>,
+        side: InvoiceSide,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        match rows {
-            Ok(rows) => Self::Invoices(
-                cx.new(|cx| TableState::new(InvoiceTableDelegate::new(rows), window, cx)),
+        match page {
+            Ok(page) => Self::Invoices(
+                cx.new(|cx| TableState::new(InvoiceTableDelegate::new(page, side), window, cx)),
             ),
             Err(error) => Self::Failed(error),
         }
     }
 
     pub fn documents(
-        rows: RepositoryResult<Vec<Document>>,
+        rows: Result<Vec<Document>, RepositoryError>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -56,39 +132,423 @@ pub struct DataViewPanel {
     pub target: WorkspaceTab,
     focus_handle: FocusHandle,
     pub(crate) data: ViewData,
+    filter: InvoiceFilter,
+    /// How much of the shown range the store has read.
+    coverage: RangeCoverage,
+    fetch: FetchState,
+    /// Details (line items) read so far, and how many the pass intended to read.
+    details: (usize, usize),
+    /// Ranges of this company waiting behind the one in flight.
+    queued: usize,
+    search: Option<Entity<InputState>>,
+    /// The calendar opened by "Tùy chọn", drawn where the period label sits.
+    custom_range: Option<Entity<DatePickerState>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DataViewPanel {
-    pub fn new(target: WorkspaceTab, data: ViewData, cx: &mut Context<Self>) -> Self {
-        Self {
+    pub fn new(
+        target: WorkspaceTab,
+        data: ViewData,
+        coverage: RangeCoverage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let is_invoices = target.item_kind.side().is_some();
+        let period = Period::current(Local::now().date_naive());
+
+        let search = is_invoices.then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Tìm số HĐ, ký hiệu, MST, tên đối tác")
+                    .default_value("")
+            })
+        });
+        // Only for "Tùy chọn", but created up front so the calendar keeps its
+        // place (and its state) while the user switches periods.
+        let custom_range = is_invoices.then(|| {
+            cx.new(|cx| {
+                let mut state = DatePickerState::range(window, cx);
+                state.set_date((period.range.from, period.range.to), window, cx);
+                state
+            })
+        });
+
+        let mut panel = Self {
             target,
             focus_handle: cx.focus_handle(),
             data,
+            filter: InvoiceFilter::current(),
+            coverage,
+            fetch: FetchState::Idle,
+            details: (0, 0),
+            queued: 0,
+            search: search.clone(),
+            custom_range: custom_range.clone(),
+            _subscriptions: Vec::new(),
+        };
+
+        if let Some(input) = search {
+            let subscription = cx.subscribe(&input, |panel, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(input) = &panel.search
+                {
+                    panel.filter.search = input.read(cx).value().to_string();
+                    cx.emit(FilterChanged(panel.target.clone()));
+                }
+            });
+            panel._subscriptions.push(subscription);
+        }
+        if let Some(picker) = custom_range {
+            let subscription = cx.subscribe(&picker, |panel, _, event: &DatePickerEvent, cx| {
+                if let DatePickerEvent::Change(DateTime::Range(Some(from), Some(to))) = event {
+                    panel.filter.period = Period {
+                        kind: PeriodKind::Custom,
+                        range: DateRange::new(from.date(), to.date()),
+                    };
+                    cx.emit(FilterChanged(panel.target.clone()));
+                    cx.notify();
+                }
+            });
+            panel._subscriptions.push(subscription);
+        }
+        panel
+    }
+
+    /// Keeps the calendar showing the days the tab shows, so opening "Tùy chọn"
+    /// continues from where the user is instead of starting blank.
+    fn sync_calendar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.custom_range {
+            let range = self.filter.period.range;
+            picker.update(cx, |state, cx| {
+                state.set_date((range.from, range.to), window, cx)
+            });
         }
     }
 
-    /// Count badge, optional note, and the right-hand summary, read from the
-    /// one copy of the rows the table delegate owns.
-    pub(crate) fn summary(&self, cx: &App) -> (String, Option<&'static str>, String) {
+    /// How many ranges are waiting behind the running one.
+    pub fn set_queued(&mut self, queued: usize, cx: &mut Context<Self>) {
+        if self.queued != queued {
+            self.queued = queued;
+            cx.notify();
+        }
+    }
+
+    /// The detail pass reported how far it has got.
+    pub fn set_details(&mut self, done: usize, total: usize, cx: &mut Context<Self>) {
+        if self.details != (done, total) {
+            self.details = (done, total);
+            cx.notify();
+        }
+    }
+
+    /// A page counter moved: the row count, and the portal's expected total.
+    pub fn set_fetch_invoices(&mut self, invoices: usize, expected: usize, cx: &mut Context<Self>) {
+        if let FetchState::Loading {
+            invoices: current,
+            expected: current_expected,
+            ..
+        } = &mut self.fetch
+            && (*current != invoices || *current_expected != expected)
+        {
+            *current = invoices;
+            *current_expected = expected;
+            cx.notify();
+        }
+    }
+
+    pub fn filter(&self) -> &InvoiceFilter {
+        &self.filter
+    }
+
+    /// Applies a new page, which carries both the rows and how much of the range
+    /// is on disk.
+    pub fn set_page(&mut self, page: Result<InvoicePage, RepositoryError>, cx: &mut Context<Self>) {
+        match page {
+            Ok(page) => {
+                self.coverage = page.coverage.clone();
+                if let ViewData::Invoices(state) = &self.data {
+                    let side = self.side();
+                    state.update(cx, |state, cx| {
+                        *state.delegate_mut() = InvoiceTableDelegate::new(page, side);
+                        state.refresh(cx);
+                    });
+                }
+            }
+            // Keep the rows that are already drawn; the header says what failed.
+            Err(error) => self.fetch = FetchState::Failed(error.0),
+        }
+        cx.notify();
+    }
+
+    pub fn set_fetch_state(&mut self, state: FetchState, cx: &mut Context<Self>) {
+        self.fetch = state;
+        cx.notify();
+    }
+
+    pub fn fetch_state(&self) -> &FetchState {
+        &self.fetch
+    }
+
+    /// The header line, for tests that assert what the user is told.
+    #[cfg(test)]
+    pub(crate) fn header_note(&self) -> String {
+        self.note()
+    }
+
+    /// A filter change the way a click would make it, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_period(&mut self, period: Period, cx: &mut Context<Self>) {
+        self.filter.period = period;
+        cx.emit(FilterChanged(self.target.clone()));
+        cx.notify();
+    }
+
+    fn loading(&self) -> bool {
+        matches!(self.fetch, FetchState::Loading { .. })
+    }
+
+    /// One line for the header: what the last read did, or how much of the shown
+    /// period is on disk.
+    fn note(&self) -> String {
+        match &self.fetch {
+            FetchState::Loading {
+                label,
+                done,
+                total,
+                invoices,
+                expected,
+                ..
+            } => {
+                let progress = if *total > 1 {
+                    format!("{label} ({}/{total})", done + 1)
+                } else {
+                    label.clone()
+                };
+                if *invoices == 0 {
+                    format!("Đang tải {progress}…")
+                } else if *expected > 0 {
+                    format!("Đang tải {progress} · {invoices}/{expected} hóa đơn…")
+                } else {
+                    format!("Đang tải {progress} · {invoices} hóa đơn…")
+                }
+            }
+            FetchState::Failed(error) => format!("Tải lỗi: {error}"),
+            FetchState::Idle => {
+                let period = self.filter.period.label();
+                let coverage = &self.coverage;
+                let mut note = if coverage.is_empty() {
+                    format!("{period} chưa tải")
+                } else if coverage.is_complete() {
+                    match coverage.last_at {
+                        Some(at) => format!("Đã tải đủ lúc {}", at.format("%H:%M %d/%m")),
+                        None => "Đã tải đủ".to_string(),
+                    }
+                } else {
+                    format!("Còn {} ngày chưa tải", coverage.missing())
+                };
+                // Details keep filling in behind the list; say so until they stop.
+                let (done, total) = self.details;
+                if total > 0 && done < total {
+                    note.push_str(&format!(" · chi tiết {done}/{total}"));
+                }
+                if self.queued > 0 {
+                    note.push_str(&format!(" · chờ {} khoảng", self.queued));
+                }
+                note
+            }
+        }
+    }
+
+    /// Count badge and the right-hand summary, read from the one copy of the
+    /// rows the table delegate owns.
+    pub(crate) fn summary(&self, cx: &App) -> (String, String) {
         match &self.data {
             ViewData::Invoices(state) => {
                 let delegate = state.read(cx).delegate();
-                (
-                    format!("{} hóa đơn", delegate.count()),
-                    Some("Dữ liệu mẫu · Chưa hỗ trợ tải tệp"),
-                    format!("Tổng tiền: {} ₫", format_vnd(delegate.total_vnd())),
-                )
+                let total = delegate.total();
+                let mut summary = format!("Tổng tiền: {} ₫", format_vnd(delegate.total_vnd()));
+                if delegate.truncated() {
+                    summary.push_str(&format!(
+                        " · chỉ hiện {} dòng đầu, thu hẹp bộ lọc để xem thêm",
+                        delegate.count()
+                    ));
+                }
+                (format!("{total} hóa đơn"), summary)
             }
             ViewData::Documents(state) => {
                 let delegate = state.read(cx).delegate();
                 (
                     format!("{} files", delegate.count()),
-                    None,
                     format!("Total Size: {} KB", delegate.total_size_kb()),
                 )
             }
-            ViewData::Failed(_) => ("—".into(), None, "Không tải được dữ liệu".into()),
+            ViewData::Failed(_) => ("—".into(), "Không tải được dữ liệu".into()),
         }
+    }
+
+    /// Period kind, period stepper, side chips and the search box.
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let today = Local::now().date_naive();
+        let kind = self.filter.period.kind;
+        let label = self.filter.period.label();
+
+        let step = |id: &'static str, units: i32, cx: &mut Context<Self>| {
+            let panel = cx.entity();
+            Button::new(id)
+                .small()
+                .with_variant(ButtonVariant::Ghost)
+                .icon(if units < 0 {
+                    IconName::ChevronLeft
+                } else {
+                    IconName::ChevronRight
+                })
+                .disabled(units > 0 && self.filter.period.range.to >= today)
+                .on_click(move |_, _, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.filter.period = panel.filter.period.step(units);
+                        cx.emit(FilterChanged(panel.target.clone()));
+                        cx.notify();
+                    })
+                })
+        };
+
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(h_flex().gap_1().children(PeriodKind::ALL.map(|choice| {
+                Button::new(SharedString::from(format!("period-{}", choice.label())))
+                    .xsmall()
+                    .label(choice.label())
+                    .with_variant(if kind == choice {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        // The period containing the first day shown, so
+                        // Tháng → Quý widens to the whole quarter. A custom range
+                        // keeps the days already shown.
+                        panel.filter.period = match choice {
+                            PeriodKind::Custom => Period {
+                                kind: PeriodKind::Custom,
+                                range: panel.filter.period.range,
+                            },
+                            _ => Period::of(choice, panel.filter.period.range.from),
+                        };
+                        panel.sync_calendar(window, cx);
+                        cx.emit(FilterChanged(panel.target.clone()));
+                        cx.notify();
+                    }))
+            })))
+            // The period's own control: a label with a stepper, or — for "Tùy
+            // chọn" — the calendar that defines it, right where the label was.
+            // The picker never wanders to the far end of the toolbar.
+            .child(match (kind, &self.custom_range) {
+                (PeriodKind::Custom, Some(picker)) => h_flex()
+                    .w(px(260.))
+                    .child(DatePicker::new(picker).number_of_months(2))
+                    .into_any_element(),
+                _ => h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(step("period-prev", -1, cx))
+                    .child(
+                        div()
+                            .min_w(px(120.))
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(label),
+                    )
+                    .child(step("period-next", 1, cx))
+                    .into_any_element(),
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .w(px(260.))
+                    .children(self.search.as_ref().map(|state| Input::new(state).small())),
+            )
+    }
+
+    /// The book this tab shows; documents have none.
+    fn side(&self) -> InvoiceSide {
+        self.target
+            .item_kind
+            .side()
+            .unwrap_or(InvoiceSide::Purchase)
+    }
+
+    /// What the table says when it has nothing to draw, and what to do about it.
+    fn empty_body(&self, theme: &gpui_kit::component::Theme, cx: &mut Context<Self>) -> AnyElement {
+        let label = self.filter.period.label();
+        let (title, hint): (String, String) = match &self.fetch {
+            FetchState::Loading { .. } => (
+                format!("Đang tải {label}"),
+                "Dữ liệu sẽ hiện ra khi máy chủ thuế trả lời.".into(),
+            ),
+            FetchState::Failed(error) => (format!("Không tải được {label}"), error.clone()),
+            FetchState::Idle if self.coverage.is_empty() => (
+                format!("{label} chưa tải"),
+                "Ứng dụng chỉ hiện hóa đơn đã tải về máy. Bấm tải để lấy khoảng này.".into(),
+            ),
+            FetchState::Idle => (
+                "Không có hóa đơn nào khớp bộ lọc".to_string(),
+                format!(
+                    "{label}: {} ngày đã tải, không có hóa đơn nào khớp. Thử bỏ lọc bên bán/mua hoặc xóa ô tìm kiếm.",
+                    self.coverage.covered
+                ),
+            ),
+        };
+
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_6()
+            .child(
+                Icon::new(IconName::FileText)
+                    .text_color(theme.muted_foreground)
+                    .size(px(28.)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_center()
+                    .max_w(px(440.))
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
+            )
+            // Reading is the only fix when the range is missing; otherwise the
+            // hint above is the fix, so no button.
+            .when(!self.loading() && self.coverage.is_empty(), |empty| {
+                empty.child(
+                    Button::new("empty-fetch")
+                        .small()
+                        .with_variant(ButtonVariant::Primary)
+                        .icon(IconName::ArrowDown)
+                        .label("Tải khoảng này")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            cx.emit(FetchRangeRequested(panel.target.clone()))
+                        })),
+                )
+            })
+            .into_any_element()
     }
 }
 
@@ -120,10 +580,9 @@ impl Panel for DataViewPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let icon = match self.target.item_kind {
-            CompanyItemKind::Invoices => IconName::FileText,
+            CompanyItemKind::Invoices(_) => IconName::FileText,
             CompanyItemKind::Documents => IconName::File,
         };
-
         h_flex()
             .gap_1p5()
             .items_center()
@@ -151,20 +610,31 @@ impl Panel for DataViewPanel {
 
 impl Render for DataViewPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (count_label, note, summary) = self.summary(cx);
+        let theme = cx.theme().clone();
+        let (count_label, summary) = self.summary(cx);
+        let note = self.note();
+        let is_invoices = self.target.item_kind.side().is_some();
+        let label = self.filter.period.label();
+        // Only the range that is actually being read blocks the button; picking a
+        // different range while one runs simply queues it.
+        let reading_this = matches!(
+            &self.fetch,
+            FetchState::Loading { range, .. } if *range == self.filter.period.range
+        );
 
         let header = h_flex()
             .w_full()
+            .gap_4()
             .py_2()
             .px_4()
-            .justify_between()
             .items_center()
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap_2()
                     .items_center()
                     .child(
@@ -186,32 +656,73 @@ impl Render for DataViewPanel {
                             .bg(theme.muted)
                             .text_color(theme.muted_foreground)
                             .child(count_label),
+                    )
+                    // The note gives way first: the buttons on the right must
+                    // never be pushed off the edge.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(note),
                     ),
             )
             .child(
                 h_flex()
-                    .gap_3()
+                    .flex_shrink_0()
+                    .gap_2()
                     .items_center()
                     .text_xs()
-                    .children(note.map(|note| {
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child(note)
-                            .into_any_element()
-                    }))
+                    .debug_selector(|| "data-view-actions".to_string())
                     .child(
                         div()
+                            .max_w(px(300.))
+                            .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(summary),
-                    ),
+                    )
+                    // One button, whose label is the state: read a missing range,
+                    // or read an already-read range again.
+                    .when(is_invoices, |row| {
+                        row.child(
+                            Button::new("fetch-range")
+                                .small()
+                                .with_variant(ButtonVariant::Primary)
+                                .icon(if self.coverage.is_empty() {
+                                    IconName::ArrowDown
+                                } else {
+                                    IconName::RefreshCw
+                                })
+                                .label(if reading_this {
+                                    "Đang tải…".to_string()
+                                } else if self.coverage.is_empty() {
+                                    format!("Tải {label}")
+                                } else {
+                                    format!("Cập nhật {label}")
+                                })
+                                .disabled(reading_this)
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    cx.emit(FetchRangeRequested(panel.target.clone()))
+                                })),
+                        )
+                    }),
             );
 
         let body: AnyElement = match &self.data {
-            ViewData::Invoices(state) => DataTable::new(state)
-                .stripe(true)
-                .bordered(false)
-                .into_any_element(),
+            ViewData::Invoices(state) => {
+                if state.read(cx).delegate().count() == 0 {
+                    // Nothing to draw: say why, and offer the one action that helps.
+                    self.empty_body(&theme, cx)
+                } else {
+                    DataTable::new(state)
+                        .stripe(true)
+                        .bordered(false)
+                        .into_any_element()
+                }
+            }
             ViewData::Documents(state) => DataTable::new(state)
                 .stripe(true)
                 .bordered(false)
@@ -246,7 +757,8 @@ impl Render for DataViewPanel {
             .size_full()
             .bg(theme.background)
             .child(header)
-            .child(div().flex_1().size_full().child(body))
+            .when(is_invoices, |panel| panel.child(self.toolbar(cx)))
+            .child(div().flex_1().min_h_0().size_full().child(body))
     }
 }
 
@@ -263,3 +775,85 @@ impl Focusable for DataViewPanel {
 impl EventEmitter<PanelEvent> for DataViewPanel {}
 impl EventEmitter<PanelClosed> for DataViewPanel {}
 impl EventEmitter<PanelActivated> for DataViewPanel {}
+impl EventEmitter<FilterChanged> for DataViewPanel {}
+impl EventEmitter<FetchRangeRequested> for DataViewPanel {}
+
+#[cfg(test)]
+mod tests {
+    use super::InvoiceFilter;
+    use crate::domain::{InvoiceSide, Period, PeriodKind};
+    use chrono::{Datelike, Local, NaiveDate};
+
+    #[test]
+    fn a_new_tab_starts_on_the_current_month_with_no_narrowing() {
+        let filter = InvoiceFilter::current();
+        assert_eq!(filter.period.kind, PeriodKind::Month);
+        assert_eq!(filter.period.range.from.day(), 1);
+        assert!(filter.search.is_empty());
+    }
+
+    #[test]
+    fn the_filter_becomes_a_range_scoped_query_for_one_book() {
+        let query = InvoiceFilter::current().to_query("c1", InvoiceSide::Sold);
+        assert_eq!(query.company_id, "c1");
+        // A running month is only queried up to today, whatever the month ends.
+        assert_eq!(query.range.to, Local::now().date_naive());
+        assert_eq!(query.sides, vec![InvoiceSide::Sold], "one book only");
+        assert!(query.statuses.is_empty(), "every status by default");
+
+        let filter = InvoiceFilter {
+            period: Period {
+                kind: PeriodKind::Custom,
+                range: crate::domain::DateRange::new(
+                    NaiveDate::from_ymd_opt(2025, 3, 5).unwrap(),
+                    NaiveDate::from_ymd_opt(2025, 3, 7).unwrap(),
+                ),
+            },
+            search: "0109744141".into(),
+        };
+        let query = filter.to_query("c2", InvoiceSide::Purchase);
+        assert_eq!(query.sides, vec![InvoiceSide::Purchase]);
+        assert_eq!(query.search, "0109744141");
+        assert_eq!(query.range.days(), 3);
+        assert_eq!(filter.period.label(), "05/03 – 07/03/2025");
+    }
+
+    #[test]
+    fn a_quarter_filter_asks_for_the_whole_quarter() {
+        let filter = InvoiceFilter {
+            period: Period::of(
+                PeriodKind::Quarter,
+                NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(),
+            ),
+            search: String::new(),
+        };
+        let query = filter.to_query("c1", InvoiceSide::Purchase);
+        assert_eq!(query.range.days(), 90);
+        assert_eq!(filter.period.label(), "Quý 1/2025");
+    }
+
+    #[test]
+    fn switching_the_period_widens_to_the_period_containing_the_first_day() {
+        let march = NaiveDate::from_ymd_opt(2025, 3, 17).unwrap();
+        let month = Period::of(PeriodKind::Month, march);
+
+        // Tháng → Quý widens to the quarter that contains the day shown.
+        let quarter = Period::of(PeriodKind::Quarter, month.range.from);
+        assert_eq!(quarter.label(), "Quý 1/2025");
+        assert_eq!(
+            quarter.range.from,
+            NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+        );
+
+        // Quý → Năm widens again, and never loses the first day.
+        let year = Period::of(PeriodKind::Year, quarter.range.from);
+        assert_eq!(
+            year.range.from,
+            NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+        );
+        assert_eq!(
+            year.range.to,
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()
+        );
+    }
+}

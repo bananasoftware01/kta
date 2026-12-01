@@ -11,7 +11,7 @@ pub struct Document {
     pub status: DocumentStatus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DocumentType {
     Contract,
     TaxDocument,
@@ -20,15 +20,41 @@ pub enum DocumentType {
     Legal,
 }
 
+impl DocumentType {
+    /// Every type, in the order the settings dialog lists them.
+    pub const ALL: [Self; 5] = [
+        Self::Contract,
+        Self::TaxDocument,
+        Self::Financial,
+        Self::Compliance,
+        Self::Legal,
+    ];
+
+    /// Stored name, so the local database stays readable.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Contract => "Contract",
+            Self::TaxDocument => "TaxDocument",
+            Self::Financial => "Financial",
+            Self::Compliance => "Compliance",
+            Self::Legal => "Legal",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+}
+
 impl std::fmt::Display for DocumentType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Contract => write!(f, "Contract"),
-            Self::TaxDocument => write!(f, "Tax Document"),
-            Self::Financial => write!(f, "Financial"),
-            Self::Compliance => write!(f, "Compliance"),
-            Self::Legal => write!(f, "Legal"),
-        }
+        f.write_str(match self {
+            Self::Contract => "Hợp đồng",
+            Self::TaxDocument => "Chứng từ thuế",
+            Self::Financial => "Tài chính",
+            Self::Compliance => "Tuân thủ",
+            Self::Legal => "Pháp lý",
+        })
     }
 }
 
@@ -38,6 +64,29 @@ pub enum DocumentStatus {
     Verified,
     PendingReview,
     Archived,
+}
+
+impl DocumentStatus {
+    /// Stored name, so the local database stays readable.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Verified => "Verified",
+            Self::PendingReview => "PendingReview",
+            Self::Archived => "Archived",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            Self::Active,
+            Self::Verified,
+            Self::PendingReview,
+            Self::Archived,
+        ]
+        .into_iter()
+        .find(|status| status.as_str() == value)
+    }
 }
 
 impl std::fmt::Display for DocumentStatus {

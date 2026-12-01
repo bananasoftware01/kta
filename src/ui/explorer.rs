@@ -2,89 +2,132 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::base::{TreeItem, TreeState, h_flex};
+use gpui_kit::base::{TreeItem, TreeState, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::Tree;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
+use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::application::WorkspaceTab;
-use crate::domain::{CompanyItem, CompanyItemKind};
+use crate::domain::{Company, CompanyItem, CompanyItemKind, InvoiceSide};
 
 pub struct OpenTabRequested(pub WorkspaceTab);
+
+/// The "new company" button was clicked.
+pub struct NewCompanyRequested;
+
+/// A company row asked for its settings dialog.
+pub struct EditCompanyRequested(pub Company);
 
 /// The tree row id for a tab. Built here only, so the explorer and its
 /// programmatic selection can never disagree about the format.
 fn node_id(target: &WorkspaceTab) -> SharedString {
     let suffix = match target.item_kind {
-        CompanyItemKind::Invoices => "invoices",
+        CompanyItemKind::Invoices(InvoiceSide::Sold) => "sold",
+        CompanyItemKind::Invoices(InvoiceSide::Purchase) => "purchase",
         CompanyItemKind::Documents => "documents",
     };
     format!("{}:{suffix}", target.company_id).into()
+}
+
+/// The row that holds both invoice books; it opens no tab itself.
+fn invoices_node_id(company_id: &str) -> SharedString {
+    format!("{company_id}:invoices").into()
 }
 
 pub struct ExplorerPanel {
     focus_handle: FocusHandle,
     tree_state: Entity<TreeState>,
     current_selection: Rc<RefCell<Option<SharedString>>>,
+    /// Row id -> tab, shared with the tree observer so a rebuild can swap it.
+    targets: Rc<RefCell<HashMap<SharedString, WorkspaceTab>>>,
+    /// Company per id, for the row's settings button.
+    companies: HashMap<String, Company>,
     _selection_subscription: Subscription,
+}
+
+/// Builds one root row per company: invoices split into the two books, then
+/// documents. `expand` names the company to open; otherwise the first is.
+fn tree_items(
+    companies: &[CompanyItem],
+    targets: &mut HashMap<SharedString, WorkspaceTab>,
+    expand: Option<&str>,
+) -> Vec<TreeItem> {
+    companies
+        .iter()
+        .enumerate()
+        .map(|(ix, company)| {
+            let mut invoices = TreeItem::new(
+                invoices_node_id(&company.company.id),
+                format!("Hóa đơn ({})", company.invoice_count()),
+            )
+            // Open by default: the two books are the point of this level.
+            .expanded(true);
+
+            for kind in CompanyItemKind::INVOICES {
+                let target = WorkspaceTab::new(
+                    company.company.id.clone(),
+                    company.company.name.clone(),
+                    kind,
+                );
+                let id = node_id(&target);
+                targets.insert(id.clone(), target);
+                invoices = invoices.child(TreeItem::new(
+                    id,
+                    format!("{} ({})", kind, company.count(kind)),
+                ));
+            }
+
+            let documents = WorkspaceTab::new(
+                company.company.id.clone(),
+                company.company.name.clone(),
+                CompanyItemKind::Documents,
+            );
+            let documents_id = node_id(&documents);
+            targets.insert(documents_id.clone(), documents);
+
+            let expanded = match expand {
+                Some(id) => id == company.company.id,
+                None => ix == 0,
+            };
+
+            TreeItem::new(
+                format!("company:{}", company.company.id),
+                company.company.name.clone(),
+            )
+            .expanded(expanded)
+            .child(invoices)
+            .child(TreeItem::new(
+                documents_id,
+                format!("Documents ({})", company.document_count),
+            ))
+        })
+        .collect()
 }
 
 impl ExplorerPanel {
     pub fn new(companies: &[CompanyItem], cx: &mut Context<Self>) -> Self {
         let mut target_by_id = HashMap::new();
-        let mut items = Vec::new();
-
-        let mut is_first_company = true;
-
-        for company in companies {
-            let inv_target = WorkspaceTab::new(
-                company.company.id.clone(),
-                company.company.name.clone(),
-                CompanyItemKind::Invoices,
-            );
-            let doc_target = WorkspaceTab::new(
-                company.company.id.clone(),
-                company.company.name.clone(),
-                CompanyItemKind::Documents,
-            );
-            let inv_id = node_id(&inv_target);
-            let doc_id = node_id(&doc_target);
-
-            target_by_id.insert(inv_id.clone(), inv_target);
-            target_by_id.insert(doc_id.clone(), doc_target);
-
-            let company_item = TreeItem::new(
-                format!("company:{}", company.company.id),
-                company.company.name.clone(),
-            )
-            .expanded(is_first_company)
-            .child(TreeItem::new(
-                inv_id,
-                format!("Hóa đơn ({})", company.invoice_count),
-            ))
-            .child(TreeItem::new(
-                doc_id,
-                format!("Documents ({})", company.document_count),
-            ));
-
-            items.push(company_item);
-
-            is_first_company = false;
-        }
+        let items = tree_items(companies, &mut target_by_id, None);
 
         let current_selection = Rc::new(RefCell::new(None));
+        let targets = Rc::new(RefCell::new(target_by_id));
         let tree_state = cx.new(|cx| TreeState::new(cx).items(items));
 
         let current_sel = current_selection.clone();
-        let targets = target_by_id.clone();
+        let observed_targets = targets.clone();
         let subscription = cx.observe(&tree_state, move |_, state, cx| {
             let selected_id = state.read(cx).selected_item().map(|item| item.id.clone());
             if selected_id != *current_sel.borrow() {
                 *current_sel.borrow_mut() = selected_id.clone();
-                if let Some(target) = selected_id.as_ref().and_then(|id| targets.get(id)) {
-                    cx.emit(OpenTabRequested(target.clone()));
+                let target = selected_id
+                    .as_ref()
+                    .and_then(|id| observed_targets.borrow().get(id).cloned());
+                if let Some(target) = target {
+                    cx.emit(OpenTabRequested(target));
                 }
             }
         });
@@ -93,14 +136,50 @@ impl ExplorerPanel {
             focus_handle: cx.focus_handle(),
             tree_state,
             current_selection,
+            targets,
+            companies: companies
+                .iter()
+                .map(|item| (item.company.id.clone(), item.company.clone()))
+                .collect(),
             _selection_subscription: subscription,
         }
+    }
+
+    /// Rebuilds the tree after the company list changed. The active row is
+    /// kept when it still exists, and `expand` opens a company (a new one, or
+    /// the one that was just edited).
+    pub fn set_companies(
+        &mut self,
+        companies: &[CompanyItem],
+        expand: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut targets = HashMap::new();
+        let items = tree_items(companies, &mut targets, expand);
+        *self.targets.borrow_mut() = targets;
+        self.companies = companies
+            .iter()
+            .map(|item| (item.company.id.clone(), item.company.clone()))
+            .collect();
+
+        let selected = self.current_selection.borrow().clone();
+        self.tree_state.update(cx, |state, cx| {
+            state.set_items(items, cx);
+            let index = selected.and_then(|id| state.index_of(&id));
+            state.set_selected_index(index, cx);
+        });
     }
 
     /// The row the explorer currently shows as selected, if any.
     #[cfg(test)]
     pub(crate) fn selected_row(&self) -> Option<SharedString> {
         self.current_selection.borrow().clone()
+    }
+
+    /// Whether the tree currently shows a row with this id.
+    #[cfg(test)]
+    pub(crate) fn has_row(&self, id: &str, cx: &App) -> bool {
+        self.tree_state.read(cx).index_of(&id.into()).is_some()
     }
 
     pub fn set_active_target(&mut self, target: Option<&WorkspaceTab>, cx: &mut Context<Self>) {
@@ -118,81 +197,124 @@ impl ExplorerPanel {
 }
 
 impl Render for ExplorerPanel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Tree::new(&self.tree_state, move |ix, entry, selected, _window, cx| {
-            let theme = cx.theme();
-            let is_folder = entry.is_folder();
-            let depth = entry.depth();
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = cx.entity();
+        let companies = self.companies.clone();
 
-            let chevron = if is_folder {
-                Icon::new(if entry.is_expanded() {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .xsmall()
-                .text_color(theme.muted_foreground)
-                .into_any_element()
-            } else {
-                div().w(px(14.)).flex_shrink_0().into_any_element()
-            };
+        v_flex()
+            .size_full()
+            .child(
+                h_flex().px_2().pt_2().pb_1().child(
+                    Button::new("new-company")
+                        .small()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::Plus)
+                        .label("Công ty mới")
+                        .tooltip("Thêm công ty và đặt mật khẩu máy chủ")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(NewCompanyRequested))),
+                ),
+            )
+            .child(div().flex_1().min_h_0().child(Tree::new(
+                &self.tree_state,
+                move |ix, entry, selected, _window, cx| {
+                    let theme = cx.theme();
+                    let is_folder = entry.is_folder();
+                    let depth = entry.depth();
+                    let company = (depth == 0)
+                        .then(|| entry.item().id.strip_prefix("company:"))
+                        .flatten()
+                        .and_then(|id| companies.get(id).cloned());
 
-            let icon = if depth == 0 {
-                Icon::new(IconName::Building2)
-                    .small()
-                    .text_color(theme.primary)
-                    .into_any_element()
-            } else if entry.item().id.ends_with(":invoices") {
-                Icon::new(IconName::FileText)
-                    .small()
-                    .text_color(if selected {
-                        theme.primary
+                    let chevron = if is_folder {
+                        Icon::new(if entry.is_expanded() {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(theme.muted_foreground)
+                        .into_any_element()
                     } else {
-                        theme.muted_foreground
-                    })
-                    .into_any_element()
-            } else {
-                Icon::new(IconName::File)
-                    .small()
-                    .text_color(if selected {
-                        theme.primary
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .into_any_element()
-            };
+                        div().w(px(14.)).flex_shrink_0().into_any_element()
+                    };
 
-            ListItem::new(ix)
-                .selected(selected)
-                .w_full()
-                .py_0p5()
-                .px_1()
-                .child(
-                    h_flex()
+                    let icon = if depth == 0 {
+                        Icon::new(IconName::Building2)
+                            .small()
+                            .text_color(theme.primary)
+                            .into_any_element()
+                    } else if entry.item().id.ends_with(":invoices") {
+                        Icon::new(IconName::FileText)
+                            .small()
+                            .text_color(if selected {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::File)
+                            .small()
+                            .text_color(if selected {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .into_any_element()
+                    };
+
+                    ListItem::new(ix)
+                        .selected(selected)
                         .w_full()
-                        .gap_1p5()
-                        .items_center()
-                        .pl(px(6. + 16. * depth as f32))
-                        .child(chevron)
-                        .child(icon)
+                        .py_0p5()
+                        .px_1()
                         .child(
-                            div()
-                                .text_sm()
-                                .text_color(if selected || depth == 0 {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .font_weight(if depth == 0 {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .truncate()
-                                .child(entry.item().label.clone()),
-                        ),
-                )
-        })
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .items_center()
+                                .pl(px(6. + 16. * depth as f32))
+                                .child(chevron)
+                                .child(icon)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(if selected || depth == 0 {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .font_weight(if depth == 0 {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .truncate()
+                                        .child(entry.item().label.clone()),
+                                )
+                                .when_some(company, |row, company| {
+                                    let panel = panel.clone();
+                                    let label = format!("Sửa thông tin {}", company.name);
+                                    let company_clicked = company.clone();
+                                    row.child(div().flex_1()).child(
+                                        Button::new(format!("edit-company-{}", company.id))
+                                            .xsmall()
+                                            .with_variant(ButtonVariant::Ghost)
+                                            .icon(IconName::Settings)
+                                            .tooltip("Tên, mật khẩu máy chủ, tự động đồng bộ")
+                                            .accessibility_label(label)
+                                            .on_click(move |_, _, cx| {
+                                                panel.update(cx, |_, cx| {
+                                                    cx.emit(EditCompanyRequested(
+                                                        company_clicked.clone(),
+                                                    ))
+                                                })
+                                            }),
+                                    )
+                                }),
+                        )
+                },
+            )))
     }
 }
 
@@ -235,9 +357,60 @@ impl Panel for ExplorerPanel {
 
 impl EventEmitter<PanelEvent> for ExplorerPanel {}
 impl EventEmitter<OpenTabRequested> for ExplorerPanel {}
+impl EventEmitter<NewCompanyRequested> for ExplorerPanel {}
+impl EventEmitter<EditCompanyRequested> for ExplorerPanel {}
 
 impl Focusable for ExplorerPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{invoices_node_id, node_id, tree_items};
+    use crate::application::WorkspaceTab;
+    use crate::domain::{Company, CompanyItem, CompanyItemKind, InvoiceSide};
+    use std::collections::HashMap;
+
+    fn group(sold: usize, purchase: usize, documents: usize) -> CompanyItem {
+        CompanyItem {
+            company: Company::new("c1", "Acme"),
+            sold_count: sold,
+            purchase_count: purchase,
+            document_count: documents,
+        }
+    }
+
+    #[test]
+    fn a_company_lists_the_two_books_under_invoices() {
+        let mut targets = HashMap::new();
+        let items = tree_items(&[group(12, 34, 5)], &mut targets, None);
+
+        assert_eq!(items.len(), 1, "one company");
+        let company = &items[0];
+        assert_eq!(company.label, "Acme");
+        let invoices = &company.children[0];
+        assert_eq!(invoices.id, invoices_node_id("c1"));
+        assert_eq!(invoices.label, "Hóa đơn (46)");
+        assert_eq!(invoices.children.len(), 2, "the two books, not one table");
+        assert_eq!(invoices.children[0].label, "Hóa đơn Bán ra (12)");
+        assert_eq!(invoices.children[1].label, "Hóa đơn Mua vào (34)");
+        assert_eq!(company.children[1].label, "Documents (5)");
+
+        // Each book opens its own tab; the folders above them open none.
+        let sold = WorkspaceTab::new("c1", "Acme", CompanyItemKind::Invoices(InvoiceSide::Sold));
+        let purchase = WorkspaceTab::new(
+            "c1",
+            "Acme",
+            CompanyItemKind::Invoices(InvoiceSide::Purchase),
+        );
+        assert_eq!(targets[&node_id(&sold)], sold);
+        assert_eq!(targets[&node_id(&purchase)], purchase);
+        assert_eq!(
+            targets.len(),
+            3,
+            "two books and the documents row, nothing for the folders"
+        );
     }
 }

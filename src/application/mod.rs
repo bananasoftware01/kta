@@ -1,4 +1,11 @@
-use crate::domain::{Company, CompanyItem, CompanyItemKind, Document, Invoice};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use chrono::NaiveDateTime;
+
+use crate::domain::{
+    Company, CompanyItem, CompanyItemKind, DateRange, Document, Invoice, InvoiceSide,
+    InvoiceStatus, RangeCoverage,
+};
 
 /// Why a port call failed. Adapters map their own errors into this.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,21 +19,185 @@ impl std::fmt::Display for RepositoryError {
 
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
 
-/// Port for listing companies. Implemented by the infrastructure layer.
+/// Port for reading and storing companies. Implemented by the infrastructure layer.
 pub trait CompanyRepository {
     fn list(&self) -> RepositoryResult<Vec<Company>>;
+
+    /// Stores a company, creating it when its id is empty, and returns what was
+    /// stored so the caller gets the assigned id.
+    fn save(&self, company: Company) -> RepositoryResult<Company>;
 }
 
-/// Port for a company's invoices. `list` is only called when a tab opens.
+/// What an invoice tab asks for. Filtering happens in the store, so a company
+/// with a hundred thousand invoices never has to be loaded into memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvoiceQuery {
+    pub company_id: String,
+    /// The days to show, one day to one year.
+    pub range: DateRange,
+    /// Empty = both sides.
+    pub sides: Vec<InvoiceSide>,
+    /// Empty = every status.
+    pub statuses: Vec<InvoiceStatus>,
+    /// Matched against number, symbol, partner name and partner tax code.
+    pub search: String,
+}
+
+impl InvoiceQuery {
+    pub fn range(company_id: impl Into<String>, range: DateRange) -> Self {
+        Self {
+            company_id: company_id.into(),
+            range,
+            sides: Vec::new(),
+            statuses: Vec::new(),
+            search: String::new(),
+        }
+    }
+}
+
+/// One tab's worth of invoices: the rows to draw, plus the totals of everything
+/// the filter matched (not just the rows that fit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvoicePage {
+    pub rows: Vec<Invoice>,
+    /// How many invoices the filter matched.
+    pub total: usize,
+    /// Sum of every matched invoice, in whole đồng.
+    pub total_vnd: u64,
+    /// Set when `total` exceeded the row cap, so the table says so instead of
+    /// silently dropping the tail.
+    pub truncated: bool,
+    /// How much of the queried range the store has actually read.
+    pub coverage: RangeCoverage,
+}
+
+/// Port for reading a company's invoices. Queries run when a tab opens or its
+/// filter changes.
 pub trait InvoiceRepository {
     fn count(&self, company_id: &str) -> RepositoryResult<usize>;
-    fn list(&self, company_id: &str) -> RepositoryResult<Vec<Invoice>>;
+    /// One book's size, for the explorer's two invoice rows.
+    fn count_side(&self, company_id: &str, side: InvoiceSide) -> RepositoryResult<usize>;
+    /// Rows, filtered totals, and how much of the range this book has locally.
+    fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage>;
 }
 
 /// Port for a company's documents. `list` is only called when a tab opens.
 pub trait DocumentRepository {
     fn count(&self, company_id: &str) -> RepositoryResult<usize>;
     fn list(&self, company_id: &str) -> RepositoryResult<Vec<Document>>;
+}
+
+/// Counters a read publishes while it runs.
+///
+/// Plain atomics: the portal is slow, so the tab polls these to show that
+/// something is happening, and the read never waits on the UI to make progress.
+#[derive(Debug, Default)]
+pub struct FetchProgress {
+    pages: AtomicUsize,
+    invoices: AtomicUsize,
+    details: AtomicUsize,
+    details_total: AtomicUsize,
+    /// Rows the portal says this range holds. Used for the progress bar only;
+    /// paging never trusts it.
+    expected: AtomicUsize,
+}
+
+impl FetchProgress {
+    pub fn pages(&self) -> usize {
+        self.pages.load(Ordering::Relaxed)
+    }
+
+    pub fn invoices(&self) -> usize {
+        self.invoices.load(Ordering::Relaxed)
+    }
+
+    /// One page arrived, carrying `invoices` rows.
+    pub fn add_page(&self, invoices: usize) {
+        self.pages.fetch_add(1, Ordering::Relaxed);
+        self.invoices.fetch_add(invoices, Ordering::Relaxed);
+    }
+
+    /// How many rows the range holds, as the portal reported it on its first
+    /// page. `0` while unknown. A progress estimate, never a paging decision.
+    pub fn expected(&self) -> usize {
+        self.expected.load(Ordering::Relaxed)
+    }
+
+    pub fn set_expected(&self, expected: usize) {
+        self.expected.fetch_max(expected, Ordering::Relaxed);
+    }
+
+    /// How much of the list has arrived, when a denominator is known.
+    pub fn list_fraction(&self) -> Option<f32> {
+        let expected = self.expected();
+        (expected > 0).then(|| (self.invoices() as f32 / expected as f32).min(1.0))
+    }
+
+    /// Details read so far, and how many the pass set out to read.
+    pub fn details(&self) -> (usize, usize) {
+        (
+            self.details.load(Ordering::Relaxed),
+            self.details_total.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_details_total(&self, total: usize) {
+        self.details_total.store(total, Ordering::Relaxed);
+    }
+
+    pub fn add_detail(&self) {
+        self.details.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What reading one range did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeFetch {
+    /// Rows written (new and updated).
+    pub invoices: usize,
+    /// Local time of the read.
+    pub at: NaiveDateTime,
+}
+
+/// Port that reads a company's invoices from the tax portal into the local store.
+///
+/// The unit is a day range: the portal accepts any `from..to`, so a single day, a
+/// quarter or a year all cost the same kind of request.
+pub trait InvoiceSync {
+    /// Reads one book of one range, records the days it covered, and keeps
+    /// `progress` moving while it works. `stop` is checked between pages, so
+    /// cancelling does not wait for a whole range.
+    ///
+    /// One book per call: the two books of a tax account are separate tables and
+    /// separate jobs, so a user who only needs sales does not pay for purchases.
+    fn fetch(
+        &self,
+        company: &Company,
+        side: InvoiceSide,
+        range: DateRange,
+        progress: &FetchProgress,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> RepositoryResult<RangeFetch>;
+
+    /// Reads the details (line items) of one book's invoices in `range` that have
+    /// none yet.
+    ///
+    /// One invoice at a time: the detail endpoint is the slowest one the portal
+    /// serves. `stop` is checked between invoices, so a new read or a closed app
+    /// ends the pass and the rest stays queued for next time.
+    fn fetch_details(
+        &self,
+        company: &Company,
+        side: InvoiceSide,
+        range: DateRange,
+        progress: &FetchProgress,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> RepositoryResult<usize>;
+
+    /// The books whose current month is stale enough to read again by
+    /// themselves. Only the current month is refreshed automatically: older
+    /// months change rarely and are read on request.
+    fn due(&self, company: &Company, now: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>>;
 }
 
 /// An open tab in the database workspace representing an item (invoices or documents) of a company.
@@ -61,6 +232,7 @@ impl WorkspaceTab {
 /// Open tabs and their panels are the view's state; this type only knows what
 /// the data source can answer.
 pub struct Workspace {
+    company_repo: Box<dyn CompanyRepository>,
     invoice_repo: Box<dyn InvoiceRepository>,
     document_repo: Box<dyn DocumentRepository>,
     groups: Vec<CompanyItem>,
@@ -73,22 +245,32 @@ impl Workspace {
         invoice_repo: Box<dyn InvoiceRepository>,
         document_repo: Box<dyn DocumentRepository>,
     ) -> Self {
-        // The company list is a snapshot, so the port is used here and dropped.
         match company_repo.list() {
             Ok(companies) => Self {
                 groups: CompanyItem::build_groups(
                     &companies,
                     // Badges are cosmetic: a failed count shows 0. The table
                     // reports the real error when the tab is opened.
-                    |company_id| invoice_repo.count(company_id).unwrap_or(0),
+                    |company_id| {
+                        invoice_repo
+                            .count_side(company_id, InvoiceSide::Sold)
+                            .unwrap_or(0)
+                    },
+                    |company_id| {
+                        invoice_repo
+                            .count_side(company_id, InvoiceSide::Purchase)
+                            .unwrap_or(0)
+                    },
                     |company_id| document_repo.count(company_id).unwrap_or(0),
                 ),
+                company_repo,
                 invoice_repo,
                 document_repo,
                 error: None,
             },
             Err(error) => Self {
                 groups: Vec::new(),
+                company_repo,
                 invoice_repo,
                 document_repo,
                 error: Some(error),
@@ -96,8 +278,56 @@ impl Workspace {
         }
     }
 
+    /// Stores a company (new or renamed, with its settings) and keeps the
+    /// explorer snapshot in step.
+    pub fn save_company(&mut self, company: Company) -> RepositoryResult<Company> {
+        let stored = self.company_repo.save(company)?;
+        match self
+            .groups
+            .iter_mut()
+            .find(|group| group.company.id == stored.id)
+        {
+            Some(group) => group.company = stored.clone(),
+            None => self.groups.push(CompanyItem {
+                company: stored.clone(),
+                sold_count: self
+                    .invoice_repo
+                    .count_side(&stored.id, InvoiceSide::Sold)
+                    .unwrap_or(0),
+                purchase_count: self
+                    .invoice_repo
+                    .count_side(&stored.id, InvoiceSide::Purchase)
+                    .unwrap_or(0),
+                document_count: self.document_repo.count(&stored.id).unwrap_or(0),
+            }),
+        }
+        Ok(stored)
+    }
+
     pub fn groups(&self) -> &[CompanyItem] {
         &self.groups
+    }
+
+    pub fn company(&self, company_id: &str) -> Option<&Company> {
+        self.groups
+            .iter()
+            .find(|group| group.company.id == company_id)
+            .map(|group| &group.company)
+    }
+
+    /// Re-reads the sidebar counts, so a company's badges follow an import.
+    pub fn refresh_counts(&mut self) {
+        for group in &mut self.groups {
+            group.sold_count = self
+                .invoice_repo
+                .count_side(&group.company.id, InvoiceSide::Sold)
+                .unwrap_or(0);
+            group.purchase_count = self
+                .invoice_repo
+                .count_side(&group.company.id, InvoiceSide::Purchase)
+                .unwrap_or(0);
+            group.document_count = self.document_repo.count(&group.company.id).unwrap_or(0);
+        }
     }
 
     /// Set when the company list could not be read at startup.
@@ -105,9 +335,10 @@ impl Workspace {
         self.error.as_ref()
     }
 
-    /// Fetch a company's invoices. Called only when a tab is opened.
-    pub fn invoices_for_company(&self, company_id: &str) -> RepositoryResult<Vec<Invoice>> {
-        self.invoice_repo.list(company_id)
+    /// One filtered page of a company's invoices, with the coverage of its range.
+    /// Called when a tab opens and again whenever its period or filter changes.
+    pub fn query_invoices(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
+        self.invoice_repo.query(query)
     }
 
     /// Fetch a company's documents. Called only when a tab is opened.
@@ -136,18 +367,34 @@ mod tests {
             }
             Ok(vec![Company::new("c1", "Acme"), Company::new("c2", "Beta")])
         }
+
+        fn save(&self, company: Company) -> RepositoryResult<Company> {
+            if self.fail {
+                return Err(RepositoryError("db down".into()));
+            }
+            Ok(company)
+        }
     }
 
     impl InvoiceRepository for MockRepo {
         fn count(&self, _: &str) -> RepositoryResult<usize> {
             Ok(0)
         }
-        fn list(&self, _: &str) -> RepositoryResult<Vec<Invoice>> {
+        fn count_side(&self, _: &str, _: InvoiceSide) -> RepositoryResult<usize> {
+            Ok(0)
+        }
+        fn query(&self, _: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
             if self.fail {
                 return Err(RepositoryError("db down".into()));
             }
             self.invoice_loads.set(self.invoice_loads.get() + 1);
-            Ok(vec![])
+            Ok(InvoicePage {
+                rows: Vec::new(),
+                total: 0,
+                total_vnd: 0,
+                truncated: false,
+                coverage: RangeCoverage::default(),
+            })
         }
     }
 
@@ -201,7 +448,15 @@ mod tests {
     #[test]
     fn item_lists_load_only_when_requested() {
         let (workspace, invoice_loads, document_loads) = workspace();
-        workspace.invoices_for_company("c1").unwrap();
+        workspace
+            .query_invoices(&InvoiceQuery::range(
+                "c1",
+                DateRange::new(
+                    chrono::NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+                    chrono::NaiveDate::from_ymd_opt(2025, 3, 31).unwrap(),
+                ),
+            ))
+            .unwrap();
         assert_eq!(invoice_loads.get(), 1);
         assert_eq!(document_loads.get(), 0);
         workspace.documents_for_company("c1").unwrap();
@@ -216,10 +471,53 @@ mod tests {
     }
 
     #[test]
+    fn saved_company_is_stored_and_the_explorer_snapshot_follows() {
+        let (mut workspace, _, _) = workspace();
+
+        let mut renamed = workspace.groups()[0].company.clone();
+        renamed.name = "Acme Việt Nam".into();
+        renamed.settings.tax_code = "0101248141".into();
+        renamed.settings.invoices.account.username = "hddt-user".into();
+        workspace.save_company(renamed).unwrap();
+        assert_eq!(workspace.groups().len(), 2);
+        assert_eq!(workspace.groups()[0].company.name, "Acme Việt Nam");
+        assert_eq!(
+            workspace.groups()[0].company.settings.tax_code,
+            "0101248141"
+        );
+        assert_eq!(
+            workspace.groups()[0]
+                .company
+                .settings
+                .invoices
+                .account
+                .username,
+            "hddt-user"
+        );
+
+        assert!(workspace.save_company(Company::new("c3", "Gamma")).is_ok());
+        assert_eq!(workspace.groups().len(), 3);
+        assert_eq!(workspace.groups()[2].company.name, "Gamma");
+    }
+
+    #[test]
+    fn save_failure_is_returned_and_leaves_the_snapshot_alone() {
+        let mut workspace = failing_workspace();
+        assert!(workspace.save_company(Company::new("c1", "Acme")).is_err());
+        assert!(workspace.groups().is_empty());
+    }
+
+    #[test]
     fn item_failure_is_returned_to_the_caller() {
         let workspace = failing_workspace();
         assert_eq!(
-            workspace.invoices_for_company("c1"),
+            workspace.query_invoices(&InvoiceQuery::range(
+                "c1",
+                DateRange::new(
+                    chrono::NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+                    chrono::NaiveDate::from_ymd_opt(2025, 3, 31).unwrap(),
+                ),
+            )),
             Err(RepositoryError("db down".into()))
         );
         assert_eq!(

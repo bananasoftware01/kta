@@ -1,41 +1,75 @@
 use std::rc::Rc;
 
-use crate::domain::{Invoice, InvoiceStatus, format_vnd};
+use crate::application::InvoicePage;
+use crate::domain::{Invoice, InvoiceSide, InvoiceStatus, format_vnd};
 use gpui_kit::base::h_flex;
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 pub struct InvoiceTableDelegate {
     data: Rc<[Invoice]>,
+    /// Every invoice the filter matched, which can exceed the rows loaded.
+    total: usize,
+    /// Sum of every matched invoice, in whole đồng.
+    total_vnd: u64,
+    /// The filter matched more rows than the store loads into the table.
+    truncated: bool,
     columns: Vec<Column>,
 }
 
+/// The partner column names the other party: for a purchase invoice that is the
+/// seller, for a sold invoice the buyer.
+fn partner_column(side: InvoiceSide) -> &'static str {
+    match side {
+        InvoiceSide::Sold => "Người mua",
+        InvoiceSide::Purchase => "Người bán",
+    }
+}
+
 impl InvoiceTableDelegate {
-    pub fn new(data: Vec<Invoice>) -> Self {
+    /// `side` is the book this table holds: it decides nothing about the rows,
+    /// only that the partner column names the other party correctly — a purchase
+    /// invoice's partner is the seller, a sold invoice's is the buyer.
+    pub fn new(page: InvoicePage, side: InvoiceSide) -> Self {
         Self {
-            data: data.into(),
+            data: page.rows.into(),
+            total: page.total,
+            total_vnd: page.total_vnd,
+            truncated: page.truncated,
             columns: vec![
                 Column::new("number", "Số HĐ").width(90.),
                 Column::new("symbol", "Ký hiệu").width(90.),
                 Column::new("issued_on", "Ngày lập").width(110.),
-                Column::new("partner", "Bên bán / Bên mua").width(340.),
+                Column::new("partner", partner_column(side)).width(320.),
                 Column::new("total", "Tổng tiền").width(130.).text_right(),
                 Column::new("status", "Trạng thái").width(190.),
-                Column::new("tax_xml", "Bản thuế / XML").width(140.),
-                Column::new("pdf", "PDF gốc").width(100.),
+                // Whether this invoice's detail is on disk; the list arrives
+                // first and the details fill in behind it.
+                Column::new("detail", "Chi tiết").width(90.),
             ],
         }
     }
 
+    /// Rows handed to the table (virtualized, so this is not "how much the user
+    /// sees at once").
     pub fn count(&self) -> usize {
         self.data.len()
     }
 
-    /// Header total in whole đồng, so it can never round.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// Header total in whole đồng, so it can never round. Comes from the same
+    /// filter as the rows, so it stays true when the table is capped.
     pub fn total_vnd(&self) -> u64 {
-        self.data.iter().map(|invoice| invoice.total_vnd).sum()
+        self.total_vnd
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 }
 
@@ -104,9 +138,25 @@ impl TableDelegate for InvoiceTableDelegate {
                 .font_weight(FontWeight::MEDIUM)
                 .child(format_vnd(row.total_vnd))
                 .into_any_element(),
-            // Display-only placeholders: demo rows have no backing files.
-            "tax_xml" => div().text_xs().child("— / —").into_any_element(),
-            "pdf" => div().text_xs().child("Chưa tải").into_any_element(),
+            "detail" => {
+                let theme = cx.theme();
+                if row.detail_loaded {
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .text_xs()
+                        .text_color(theme.success)
+                        .child(Icon::new(IconName::Check).xsmall())
+                        .child("Đã tải")
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("—")
+                        .into_any_element()
+                }
+            }
             _ => div().into_any_element(),
         }
     }
@@ -116,37 +166,47 @@ impl TableDelegate for InvoiceTableDelegate {
 mod tests {
     // No `use super::*`: that glob pulls GPUI's `test` attribute in, which
     // shadows Rust's `#[test]`.
-    use super::{InvoiceTableDelegate, format_vnd};
-    use crate::domain::{Invoice, InvoiceStatus};
-    use chrono::NaiveDate;
+    use super::{InvoicePage, InvoiceTableDelegate, partner_column};
+    use crate::domain::{Invoice, InvoiceSide, RangeCoverage};
 
-    fn invoice(total_vnd: u64) -> Invoice {
-        Invoice {
-            id: "id".into(),
-            company_id: "c1".into(),
-            number: "1000".into(),
-            symbol: "K25THA".into(),
-            issued_on: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
-            partner_name: "CÔNG TY MOCK A".into(),
-            partner_tax_code: "0109744141".into(),
-            status: InvoiceStatus::New,
+    fn page(rows: Vec<Invoice>, total: usize, total_vnd: u64) -> InvoicePage {
+        InvoicePage {
+            truncated: total > rows.len(),
+            rows,
+            total,
             total_vnd,
+            coverage: RangeCoverage::default(),
         }
     }
 
     #[test]
-    fn header_total_sums_whole_dong() {
-        let delegate =
-            InvoiceTableDelegate::new(vec![invoice(1_100_000), invoice(2_200_000), invoice(0)]);
-        assert_eq!(delegate.count(), 3);
-        assert_eq!(delegate.total_vnd(), 3_300_000);
-        assert_eq!(format_vnd(delegate.total_vnd()), "3.300.000");
+    fn the_partner_column_names_the_other_party() {
+        assert_eq!(partner_column(InvoiceSide::Purchase), "Người bán");
+        assert_eq!(partner_column(InvoiceSide::Sold), "Người mua");
     }
 
-    #[test]
-    fn empty_table_totals_to_zero() {
-        let delegate = InvoiceTableDelegate::new(vec![]);
-        assert_eq!(delegate.count(), 0);
-        assert_eq!(delegate.total_vnd(), 0);
+    /// The table is one book now, so a "Loại" column would repeat the tab title.
+    #[gpui_kit::test]
+    fn the_table_has_no_side_column(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::table::TableDelegate as _;
+
+        let delegate = InvoiceTableDelegate::new(page(vec![], 0, 0), InvoiceSide::Purchase);
+        let columns: Vec<String> = cx.update(|cx| {
+            (0..delegate.columns_count(cx))
+                .map(|index| delegate.column(index, cx).name.to_string())
+                .collect()
+        });
+        assert_eq!(
+            columns,
+            vec![
+                "Số HĐ",
+                "Ký hiệu",
+                "Ngày lập",
+                "Người bán",
+                "Tổng tiền",
+                "Trạng thái",
+                "Chi tiết",
+            ]
+        );
     }
 }

@@ -1,0 +1,608 @@
+//! hoadondientu (GDT) client: log in, then read a company's invoice lists.
+//!
+//! Everything runs in-process against the public tax portal, the same endpoints
+//! the old Next.js app proxied. The portal is slow and rate limited, so pages are
+//! fetched one at a time, paced by how the portal is currently answering.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use chrono::NaiveDate;
+use serde_json::Value;
+
+use crate::application::FetchProgress;
+use crate::domain::{DateRange, Invoice, InvoiceSide, InvoiceStatus};
+
+use super::captcha;
+use super::sqlite::PendingDetail;
+
+const BASE_URL: &str = "https://hoadondientu.gdt.gov.vn/api";
+/// Rows asked per list request. The old app used 25, which is four times as many
+/// requests for the same month, so we ask for more and fall back to 25 if the
+/// portal refuses the page size.
+const PAGE_SIZE: usize = 100;
+/// What to fall back to when a request with `PAGE_SIZE` fails.
+const FALLBACK_PAGE_SIZE: usize = 25;
+/// A year of invoices never needs this many pages; it only stops a loop bug.
+const MAX_PAGES: usize = 500;
+
+/// Pause between list requests, adapted to how the portal is answering: quick
+/// while it keeps up, patient as soon as it pushes back. The old app used a flat
+/// 1.2s, which is most of the wall clock on a big month.
+struct Pace {
+    wait: Duration,
+}
+
+impl Pace {
+    const START: Duration = Duration::from_millis(250);
+    const FASTEST: Duration = Duration::from_millis(120);
+    const SLOWEST: Duration = Duration::from_millis(4000);
+
+    fn new() -> Self {
+        Self { wait: Self::START }
+    }
+
+    fn rest(&self) {
+        std::thread::sleep(self.wait);
+    }
+
+    /// The portal answered; ask a little sooner next time.
+    fn went_well(&mut self) {
+        self.wait = self.wait.mul_f32(0.8).max(Self::FASTEST);
+    }
+
+    /// The portal pushed back; wait twice as long next time.
+    fn back_off(&mut self) {
+        self.wait = (self.wait * 2).min(Self::SLOWEST);
+    }
+}
+
+impl InvoiceSide {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Sold => "sold",
+            Self::Purchase => "purchase",
+        }
+    }
+
+    /// The `action` header the portal expects for this search screen.
+    fn action(self) -> &'static str {
+        match self {
+            Self::Sold => "Tìm kiếm (hóa đơn bán ra)",
+            Self::Purchase => "Tìm kiếm (hóa đơn mua vào)",
+        }
+    }
+}
+
+/// Why a portal call failed, as the user reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GdtError(pub String);
+
+impl std::fmt::Display for GdtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+type GdtResult<T> = Result<T, GdtError>;
+
+pub struct GdtClient {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl Default for GdtClient {
+    fn default() -> Self {
+        Self::new(BASE_URL)
+    }
+}
+
+impl GdtClient {
+    pub fn new(base: impl Into<String>) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(60)))
+            // Read the portal's own message instead of surfacing a bare status.
+            .http_status_as_error(false)
+            .build();
+        Self {
+            base: base.into(),
+            agent: config.into(),
+        }
+    }
+
+    /// Logs in with an auto-solved captcha and returns the session token.
+    ///
+    /// Only a captcha or overload failure is retried: retrying bad credentials
+    /// locks the user's tax account.
+    pub fn login(&self, username: &str, password: &str) -> GdtResult<String> {
+        let mut last_error = GdtError("Đăng nhập không thành công".into());
+        for attempt in 0..3 {
+            let (key, value) = self.solved_captcha()?;
+            let body = serde_json::json!({
+                "username": username.trim(),
+                "password": password,
+                "ckey": key,
+                "cvalue": value,
+            })
+            .to_string();
+            let (status, text) = self.post_json(
+                &format!("{}/security-taxpayer/authenticate", self.base),
+                &body,
+            )?;
+            let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if (200..300).contains(&status) {
+                let token = json["token"].as_str().unwrap_or_default().to_string();
+                if !token.is_empty() {
+                    return Ok(token);
+                }
+            }
+            last_error = GdtError(portal_message(&json, &text, status));
+            if !is_retryable(&last_error.0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500 * (attempt + 1) as u64));
+        }
+        Err(last_error)
+    }
+
+    /// Every invoice of `side` issued between `from` and `to`, all pages.
+    /// Every invoice of `side` issued in `range`, all pages.
+    ///
+    /// The portal accepts any day range, so a single day is one request and a
+    /// quarter is simply a wider one; no month-sized chunking is needed here.
+    pub fn invoices(
+        &self,
+        token: &str,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+        progress: &FetchProgress,
+        stop: &AtomicBool,
+    ) -> GdtResult<Vec<Invoice>> {
+        let search = format!(
+            "tdlap=ge={}T00:00:00;tdlap=le={}T23:59:59",
+            range.from.format("%d/%m/%Y"),
+            range.to.format("%d/%m/%Y"),
+        );
+        let action = percent_encode(side.action());
+        let base = format!(
+            "{}/query/invoices/{}?sort=tdlap:desc",
+            self.base,
+            side.path()
+        );
+
+        let mut invoices = Vec::new();
+        let mut state: Option<String> = None;
+        let mut pace = Pace::new();
+        let mut size = PAGE_SIZE;
+
+        for page in 0..MAX_PAGES {
+            if stop.load(Ordering::Relaxed) {
+                return Err(GdtError("Đã hủy".into()));
+            }
+            let page_url = match &state {
+                Some(state) => format!("{base}&size={size}&search={search}&state={state}"),
+                None => format!("{base}&size={size}&search={search}"),
+            };
+            let headers = [
+                ("authorization", format!("Bearer {token}")),
+                ("end-point", "/tra-cuu/tra-cuu-hoa-don".to_string()),
+                ("action", action.clone()),
+            ];
+            let (status, text) = self.get(&page_url, &headers)?;
+            let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+
+            if !(200..300).contains(&status) {
+                let message = portal_message(&json, &text, status);
+                if size > FALLBACK_PAGE_SIZE {
+                    // Try this page again with the page size the old app used.
+                    pace.back_off();
+                    pace.rest();
+                    size = FALLBACK_PAGE_SIZE;
+                    continue;
+                }
+                return Err(GdtError(message));
+            }
+            // An answer without `datas` is the portal's error shape, not an
+            // empty range, so it must not be written as "no invoices".
+            let Some(rows) = json["datas"].as_array().cloned() else {
+                return Err(GdtError(portal_message(&json, &text, status)));
+            };
+            // The portal's own count, for the progress bar. It is an estimate:
+            // paging follows `state`, never this number.
+            if let Some(total) = json["total"].as_u64() {
+                progress.set_expected(total as usize);
+            }
+            let mut page_rows = 0;
+            invoices.extend(rows.iter().filter_map(|row| {
+                page_rows += 1;
+                invoice_from_row(company_id, row, side)
+            }));
+            progress.add_page(page_rows);
+            state = json["state"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if state.is_none() {
+                return Ok(invoices);
+            }
+            pace.went_well();
+            if page + 1 < MAX_PAGES {
+                pace.rest();
+            }
+        }
+        Err(GdtError(
+            "Hệ thống thuế trả về quá nhiều trang hóa đơn".into(),
+        ))
+    }
+
+    /// One invoice's detail (line items, totals, tax) as the portal sends it.
+    ///
+    /// The detail endpoint identifies an invoice by seller MST, symbol, number
+    /// and mẫu số, which is why those four are stored with every row.
+    pub fn detail(&self, token: &str, invoice: &PendingDetail) -> GdtResult<String> {
+        let url = format!(
+            "{}/query/invoices/detail?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
+            self.base,
+            percent_encode(&invoice.seller_tax_code),
+            percent_encode(&invoice.symbol),
+            percent_encode(&invoice.number),
+            percent_encode(&invoice.symbol_template),
+        );
+        let (status, text) = self.get(
+            &url,
+            &[
+                ("authorization", format!("Bearer {token}")),
+                ("end-point", "/tra-cuu/tra-cuu-hoa-don".to_string()),
+                ("action", percent_encode("Xem chi tiết")),
+            ],
+        )?;
+        let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !(200..300).contains(&status)
+            || json.get("message").is_some()
+            || json.get("error").is_some()
+        {
+            return Err(GdtError(portal_message(&json, &text, status)));
+        }
+        Ok(text)
+    }
+
+    /// A captcha the bundled model can read, retried while it cannot.
+    fn solved_captcha(&self) -> GdtResult<(String, String)> {
+        for attempt in 0..6 {
+            let (status, text) = self.get(&format!("{}/captcha", self.base), &[])?;
+            if !(200..300).contains(&status) {
+                return Err(GdtError(format!("Lỗi khi tải mã xác nhận ({status})")));
+            }
+            let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let key = json["key"].as_str().unwrap_or_default();
+            if let Some(solved) = json["content"].as_str().and_then(captcha::solve) {
+                return Ok((key.to_string(), solved));
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        Err(GdtError(
+            "Không đọc được mã xác nhận của hệ thống thuế".into(),
+        ))
+    }
+
+    /// GET with the headers every portal endpoint expects, plus `extra`.
+    fn get(&self, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, String)> {
+        let mut request = portal_headers(self.agent.get(url));
+        for (name, value) in extra {
+            request = request.header(*name, value.as_str());
+        }
+        let mut response = request.call().map_err(net)?;
+        Ok((
+            response.status().as_u16(),
+            response.body_mut().read_to_string().map_err(net)?,
+        ))
+    }
+
+    fn post_json(&self, url: &str, body: &str) -> GdtResult<(u16, String)> {
+        let request = portal_headers(self.agent.post(url))
+            .header("content-type", "application/json;charset=UTF-8")
+            .header("referer", "https://hoadondientu.gdt.gov.vn/")
+            .header("origin", "https://hoadondientu.gdt.gov.vn");
+        let mut response = request.send(body).map_err(net)?;
+        Ok((
+            response.status().as_u16(),
+            response.body_mut().read_to_string().map_err(net)?,
+        ))
+    }
+}
+
+fn portal_headers<B>(request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+    request
+        .header("accept", "application/json, text/plain, */*")
+        .header("request-id", request_id())
+        .header("end-point", "/")
+}
+
+fn net(error: ureq::Error) -> GdtError {
+    GdtError(format!("Không kết nối được hệ thống thuế: {error}"))
+}
+
+/// The portal answers `{message}` or `{error}`; anything else is shown raw.
+fn portal_message(json: &Value, text: &str, status: u16) -> String {
+    for key in ["message", "error"] {
+        if let Some(message) = json[key].as_str().filter(|m| !m.trim().is_empty()) {
+            return message.to_string();
+        }
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        format!("Lỗi hệ thống thuế ({status})")
+    } else {
+        text.to_string()
+    }
+}
+
+/// The session token was missing, rejected or expired: log in again and retry.
+pub fn is_auth_error(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "phiên",
+        "hết hạn",
+        "chưa đăng nhập",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// Captcha and overload failures are worth another try; credentials are not.
+fn is_retryable(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "captcha",
+        "mã xác thực",
+        "mã xác nhận",
+        "429",
+        "quá tải",
+        "too many requests",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// One list row as the domain invoice. Rows without a number or a date are
+/// skipped: nothing in the table could identify them.
+fn invoice_from_row(company_id: &str, row: &Value, side: InvoiceSide) -> Option<Invoice> {
+    let number = text(row, "shdon");
+    let symbol = text(row, "khhdon");
+    let issued_on = date(&text(row, "tdlap"))?;
+    // The partner is whoever is on the other side of the trade.
+    let (partner_name, partner_tax_code) = match side {
+        InvoiceSide::Sold => (text(row, "nmten"), text(row, "nmmst")),
+        InvoiceSide::Purchase => (text(row, "nbten"), text(row, "nbmst")),
+    };
+    let symbol_template = match text(row, "khmshdon") {
+        template if !template.is_empty() => template,
+        // The old app's fallback: the leading digit of the symbol is the mẫu số.
+        _ => match symbol.chars().next() {
+            Some(first) if first.is_ascii_digit() => first.to_string(),
+            _ => "1".to_string(),
+        },
+    };
+    let id = match text(row, "id") {
+        id if !id.is_empty() => id,
+        _ => format!("{}-{}-{}", text(row, "nbmst"), symbol, number),
+    };
+    Some(Invoice {
+        id,
+        company_id: company_id.to_string(),
+        side,
+        number,
+        symbol,
+        symbol_template,
+        seller_tax_code: text(row, "nbmst"),
+        issued_on,
+        partner_name,
+        partner_tax_code,
+        status: status(row["tthai"].as_i64().unwrap_or(1)),
+        total_vnd: row["tgtttbso"].as_f64().unwrap_or(0.0).max(0.0).round() as u64,
+        detail_loaded: false,
+    })
+}
+
+fn text(row: &Value, key: &str) -> String {
+    match &row[key] {
+        Value::String(value) => value.trim().to_string(),
+        Value::Number(value) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `tdlap` is ISO (`2025-01-31T10:00:00`) or a Vietnamese date.
+fn date(value: &str) -> Option<NaiveDate> {
+    let head: String = value.chars().take(10).collect();
+    NaiveDate::parse_from_str(&head, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(&head, "%d/%m/%Y"))
+        .ok()
+}
+
+/// `tthai`: 1 new, 2 replacement, 3 adjustment, 4 replaced, 5 adjusted, 6 cancelled.
+fn status(tthai: i64) -> InvoiceStatus {
+    match tthai {
+        2 => InvoiceStatus::Replacement,
+        3 => InvoiceStatus::Adjustment,
+        4 => InvoiceStatus::Replaced,
+        5 => InvoiceStatus::Adjusted,
+        6 => InvoiceStatus::Cancelled,
+        _ => InvoiceStatus::New,
+    }
+}
+
+/// Random-ish request id in UUID shape; the portal only needs it to differ.
+fn request_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or_default();
+    let hex = format!(
+        "{nanos:016x}{:016x}",
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    format!(
+        "{}-{}-4{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[16..20],
+        &hex[20..32],
+    )
+}
+
+/// `encodeURIComponent`, which is what the old app sent as the `action` header.
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => encoded.push(byte as char),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Shape of one `datas` row from `/api/query/invoices/{sold,purchase}`.
+    fn row() -> Value {
+        json!({
+            "id": "6f1b2c3d-0000-4000-8000-00000000abcd",
+            "nbmst": "0101248141",
+            "nbten": "CÔNG TY BÁN",
+            "nmmst": "0304043037",
+            "nmten": "CÔNG TY MUA",
+            "shdon": 12345,
+            "khhdon": "1C25TAA",
+            "tdlap": "2025-01-31T10:20:30",
+            "tgtttbso": 1100000.0,
+            "tthai": 3,
+        })
+    }
+
+    #[test]
+    fn a_purchase_row_keeps_the_seller_as_the_partner() {
+        let invoice = invoice_from_row("c1", &row(), InvoiceSide::Purchase).expect("mapped");
+        assert_eq!(invoice.id, "6f1b2c3d-0000-4000-8000-00000000abcd");
+        assert_eq!(invoice.company_id, "c1");
+        assert_eq!(invoice.number, "12345");
+        assert_eq!(invoice.symbol, "1C25TAA");
+        assert_eq!(
+            invoice.issued_on,
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap()
+        );
+        assert_eq!(invoice.partner_name, "CÔNG TY BÁN");
+        assert_eq!(invoice.partner_tax_code, "0101248141");
+        assert_eq!(invoice.status, InvoiceStatus::Adjustment);
+        assert_eq!(invoice.total_vnd, 1_100_000);
+    }
+
+    #[test]
+    fn a_sold_row_keeps_the_buyer_as_the_partner() {
+        let invoice = invoice_from_row("c1", &row(), InvoiceSide::Sold).expect("mapped");
+        assert_eq!(invoice.partner_name, "CÔNG TY MUA");
+        assert_eq!(invoice.partner_tax_code, "0304043037");
+    }
+
+    #[test]
+    fn a_row_without_a_date_cannot_be_shown() {
+        let mut row = row();
+        row["tdlap"] = json!("");
+        assert!(invoice_from_row("c1", &row, InvoiceSide::Purchase).is_none());
+    }
+
+    #[test]
+    fn a_row_without_an_id_falls_back_to_its_numbers() {
+        let mut row = row();
+        row["id"] = json!(null);
+        let invoice = invoice_from_row("c1", &row, InvoiceSide::Purchase).expect("mapped");
+        assert_eq!(invoice.id, "0101248141-1C25TAA-12345");
+    }
+
+    #[test]
+    fn every_invoice_status_code_maps_to_a_label() {
+        let statuses: Vec<InvoiceStatus> = (1..=6).map(status).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                InvoiceStatus::New,
+                InvoiceStatus::Replacement,
+                InvoiceStatus::Adjustment,
+                InvoiceStatus::Replaced,
+                InvoiceStatus::Adjusted,
+                InvoiceStatus::Cancelled,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_action_header_is_percent_encoded() {
+        assert_eq!(
+            percent_encode("Tìm kiếm (hóa đơn bán ra)"),
+            "T%C3%ACm%20ki%E1%BA%BFm%20(h%C3%B3a%20%C4%91%C6%A1n%20b%C3%A1n%20ra)"
+        );
+    }
+
+    #[test]
+    #[ignore = "calls the live tax portal"]
+    fn a_login_with_an_unknown_account_comes_back_with_the_portals_message() {
+        let client = GdtClient::default();
+        let started = std::time::Instant::now();
+        let error = client
+            .login("kta-does-not-exist-9f3a", "wrong-password")
+            .expect_err("the portal cannot accept this account");
+        println!("login error in {:?}: {error}", started.elapsed());
+        assert!(!error.0.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "a failed login must come back quickly"
+        );
+    }
+
+    #[test]
+    #[ignore = "calls the live tax portal"]
+    fn the_portal_answers_with_a_captcha_this_client_can_read() {
+        let (key, value) = GdtClient::default().solved_captcha().expect("captcha");
+        assert_eq!(key.len(), 24);
+        assert_eq!(value.len(), 6);
+        assert!(!value.contains('.'));
+    }
+
+    #[test]
+    fn an_expired_session_is_told_apart_from_a_bad_password() {
+        assert!(is_auth_error("401 Unauthorized"));
+        assert!(is_auth_error("Phiên làm việc đã hết hạn"));
+        assert!(!is_auth_error("Tên đăng nhập hoặc mật khẩu không đúng"));
+    }
+
+    #[test]
+    fn only_captcha_and_overload_answers_are_retried() {
+        assert!(is_retryable("Mã xác nhận không đúng"));
+        assert!(is_retryable("429 Too Many Requests"));
+        assert!(!is_retryable("Tên đăng nhập hoặc mật khẩu không đúng"));
+    }
+}
