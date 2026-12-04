@@ -97,7 +97,7 @@ pub enum ExportSheet {
     InvoiceList,
     /// `DS san pham` — every line, invoice repeated.
     ProductList,
-    /// `Bang ke VAT` — one row per invoice and tax rate.
+    /// `Bảng kê vat` — one row per invoice and tax rate.
     VatSummary,
 }
 
@@ -126,7 +126,7 @@ impl ExportSheet {
             Self::InvoiceDetail => "Hoa don Chi tiet SP",
             Self::InvoiceList => "Tong Hop HD",
             Self::ProductList => "DS san pham",
-            Self::VatSummary => "Bang ke VAT",
+            Self::VatSummary => "Bảng kê vat",
         }
     }
 
@@ -144,12 +144,14 @@ impl ExportSheet {
 /// the presentation layer never touches a spreadsheet library.
 pub trait ExcelExport: Send + Sync {
     /// The workbook for one filtered list, holding only `sheets`, with whatever
-    /// details are stored for those invoices.
+    /// details are stored for those invoices. The company is the invoice's own
+    /// side: an invoice without a stored detail still knows who issued it.
     fn workbook(
         &self,
         invoices: &[(Invoice, Option<InvoiceDetail>)],
         range: DateRange,
         sheets: &[ExportSheet],
+        company: &Company,
     ) -> RepositoryResult<Vec<u8>>;
 }
 

@@ -7,7 +7,9 @@ mod invoice;
 mod range;
 
 pub use company::{Account, Company, CompanySettings, DocumentSync, InvoiceSync, toggle_type};
-pub use detail::{DetailItem, InvoiceDetail, Party, TaxGroup};
+pub use detail::{
+    DetailExport, DetailItem, InvoiceDetail, Party, TaxGroup, parse_tax_rate, printed_number,
+};
 pub use document::{Document, DocumentStatus, DocumentType};
 pub use files::{
     KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, invoice_file_path, invoice_folder, part,

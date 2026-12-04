@@ -96,7 +96,7 @@ impl TableDelegate for DetailItemsDelegate {
             "rate" => div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(item.tax_rate.clone())
+                .child(item.tax_label())
                 .into_any_element(),
             "amount" => h_flex()
                 .justify_end()

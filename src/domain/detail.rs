@@ -8,7 +8,7 @@
 //! an official HTML rendition can be built from this later.
 
 use chrono::{NaiveDate, TimeDelta};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::invoice::format_vnd;
 
@@ -38,6 +38,46 @@ pub struct InvoiceDetail {
     pub total_words: String,
     pub signed_by: Option<String>,
     pub signed_at: Option<String>,
+    /// The rest of what the old app's spreadsheet read off the same JSON, kept so
+    /// an export of this invoice matches the one the old app wrote.
+    pub export: DetailExport,
+}
+
+/// The invoice facts only the export needs.
+///
+/// Money is `Option` because the old app wrote the invoice's own figure and left
+/// the cell empty when the invoice carried none — a zero would be a claim the
+/// invoice does not make.
+#[derive(Clone, Default)]
+pub struct DetailExport {
+    /// `tgia`.
+    pub exchange_rate: f64,
+    /// `tgtcthue`, `tgtthue`, `tgtttbso` as stored: the export writes the
+    /// invoice's own figures, not sums it worked out for itself.
+    pub before_tax: Option<f64>,
+    pub tax: Option<f64>,
+    pub total: Option<f64>,
+    /// `tgtphi`.
+    pub fee: Option<f64>,
+    /// `ttcktmai`, the invoice's own discount total (not the sum of its lines).
+    pub discount_total: Option<f64>,
+    /// `ttxly` as the old app printed it (`Đã cấp mã hóa đơn`).
+    pub check_result: String,
+    /// `nmcmnd`: the buyer's ID when the buyer is not a company.
+    pub buyer_ident: String,
+    /// The seller's name and both addresses exactly as stored, spaces and all:
+    /// the export is the invoice's own text, not a tidied version of it.
+    pub seller_name: String,
+    pub seller_address: String,
+    pub buyer_address: String,
+    /// `dvtte` as stored, empty when the invoice has none.
+    pub currency: String,
+    pub branch_name: String,
+    pub branch_address: String,
+    pub branch_tax_code: String,
+    /// `Mẫu số: 1, Ký hiệu: C26TAA, Số: 00000179, Ngày: 01/12/2026` for the
+    /// invoice this one replaces or adjusts.
+    pub related: String,
 }
 
 #[derive(Clone)]
@@ -53,16 +93,30 @@ pub struct Party {
 pub struct DetailItem {
     pub stt: u32,
     pub name: String,
+    /// `mhhdvu`.
+    pub code: String,
     pub unit: String,
     pub quantity: f64,
+    /// The line printed no `sluong`: the export leaves the cell empty rather
+    /// than claiming a quantity of zero.
+    pub quantity_absent: bool,
     pub price: f64,
     /// `ltsuat` as printed, e.g. `8%`, `KCT`.
     pub tax_rate: String,
+    /// `tsuat`: the same rate as a fraction, which some lines carry instead.
+    pub rate: f64,
     pub amount: f64,
     pub tax: f64,
     pub discount: f64,
-    /// 1 hàng hóa, 2 khuyến mại, 3 chiết khấu, 4 ghi chú.
+    /// 1 hàng hóa, 2 khuyến mại, 3 chiết khấu, 4 ghi chú, 5 hàng hoá đặc trưng,
+    /// 99 tổng tiền phí; 0 when the line does not say.
     pub kind: u32,
+    /// `ttkhac` on one line (`SortOrder: 1, UnitPrice: 1111111`).
+    pub other: String,
+    /// `tthhdtrung` on one line (vehicle, transport, e-commerce details).
+    pub kind_of_goods: String,
+    /// The `GChu` note from `ttkhac`, printed after the name.
+    pub note: String,
 }
 
 #[derive(Clone)]
@@ -73,13 +127,39 @@ pub struct TaxGroup {
 }
 
 impl DetailItem {
-    /// `Hàng hóa, dịch vụ` unless the line is a promotion, discount or note.
+    /// `Tính chất`, as the old app printed it; empty when the line does not say.
     pub fn kind_label(&self) -> &'static str {
         match self.kind {
+            1 => "Hàng hóa, dịch vụ",
             2 => "Khuyến mại",
-            3 => "Chiết khấu",
-            4 => "Ghi chú",
-            _ => "Hàng hóa, dịch vụ",
+            3 => "Chiết khấu thương mại",
+            4 => "Ghi chú, diễn giải",
+            5 => "Hàng hoá đặc trưng",
+            99 => "Tổng tiền phí",
+            _ => "",
+        }
+    }
+
+    /// The rate as the invoice prints it, derived from `tsuat` when the line has
+    /// no printed rate.
+    pub fn tax_label(&self) -> String {
+        if !self.tax_rate.is_empty() {
+            return self.tax_rate.clone();
+        }
+        let rate = self.rate();
+        if rate > 0.0 {
+            format!("{}%", (rate * 100.0).round())
+        } else {
+            String::new()
+        }
+    }
+
+    /// The rate as a fraction (`0.08`), 0 when the line has none.
+    pub fn rate(&self) -> f64 {
+        if self.rate > 0.0 {
+            self.rate
+        } else {
+            parse_tax_rate(&self.tax_rate)
         }
     }
 }
@@ -97,7 +177,7 @@ impl InvoiceDetail {
             return None;
         }
 
-        let items: Vec<DetailItem> = object
+        let raw_items: Vec<TaxRaw> = object
             .get("hdhhdvu")
             .and_then(Value::as_array)
             .map(|rows| {
@@ -108,7 +188,7 @@ impl InvoiceDetail {
             })
             .unwrap_or_default();
 
-        let tax_groups = object
+        let tax_groups: Vec<TaxGroup> = object
             .get("thttltsuat")
             .and_then(Value::as_array)
             .map(|rows| {
@@ -121,6 +201,15 @@ impl InvoiceDetail {
                     .collect()
             })
             .unwrap_or_default();
+
+        let mut items: Vec<DetailItem> = raw_items.iter().map(|row| row.item.clone()).collect();
+        apply_item_taxes(
+            &mut items,
+            &raw_items,
+            &tax_groups,
+            optional_number(object.get("tgtthue")),
+            number(object.get("tgtcthue")),
+        );
 
         let before_tax = object
             .get("tgtcthue")
@@ -156,7 +245,7 @@ impl InvoiceDetail {
                 person: String::new(),
             },
             buyer: Party {
-                name: text(object.get("nmten")),
+                name: buyer_name(object),
                 tax_code: text(object.get("nmmst")),
                 address: text(object.get("nmdchi")),
                 person: text(object.get("nmtnmua")),
@@ -169,6 +258,24 @@ impl InvoiceDetail {
             total_words: text(object.get("tgtttbchu")),
             signed_by: signer(&text(object.get("nbcks"))),
             signed_at: signed_at(&text(object.get("nky"))),
+            export: DetailExport {
+                exchange_rate: number(object.get("tgia")),
+                before_tax: optional_number(object.get("tgtcthue")),
+                tax: optional_number(object.get("tgtthue")),
+                total: optional_number(object.get("tgtttbso")),
+                fee: optional_number(object.get("tgtphi")),
+                discount_total: optional_number(object.get("ttcktmai")),
+                check_result: check_result(&text(object.get("ttxly"))),
+                buyer_ident: text(object.get("nmcmnd")),
+                seller_name: raw(object.get("nbten")),
+                seller_address: raw(object.get("nbdchi")),
+                buyer_address: raw(object.get("nmdchi")),
+                currency: text(object.get("dvtte")),
+                branch_name: branch(object).0,
+                branch_address: branch(object).1,
+                branch_tax_code: branch(object).2,
+                related: related(object),
+            },
         })
     }
 
@@ -254,7 +361,7 @@ th{background:#f2f2f2;font-weight:600;text-align:left}\
                 escape(&item.unit),
                 Self::quantity(item.quantity),
                 Self::money(item.price),
-                escape(&item.tax_rate),
+                escape(&item.tax_label()),
                 Self::money(item.amount),
             ));
         }
@@ -325,57 +432,544 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn item(row: &Value, index: usize) -> DetailItem {
+/// One line before its tax is worked out: the portal leaves `tthue` empty and
+/// the old app computed it from the rate, then balanced the result against the
+/// invoice's own tax summary.
+struct TaxRaw {
+    item: DetailItem,
+    /// `tthue` as stored; `None` when the line has none.
+    given: Option<f64>,
+    /// `tsuat` as a fraction, 0 when the line has none.
+    rate: f64,
+    /// The tax taken from `ttkhac` (`Tiền thuế`, `VATAmount`, ...).
+    from_other: Option<f64>,
+}
+
+fn item(row: &Value, index: usize) -> TaxRaw {
     let stt = row
         .get("stt")
         .map(|value| number(Some(value)) as u32)
         .unwrap_or(0);
-    DetailItem {
-        stt: if stt == 0 { index as u32 + 1 } else { stt },
-        name: text(row.get("ten")),
-        unit: text(row.get("dvtinh")),
-        quantity: number(row.get("sluong")),
-        price: number(row.get("dgia")),
-        tax_rate: rate(row),
-        amount: number(row.get("thtien")),
-        tax: number(row.get("tthue")),
-        discount: number(row.get("stckhau")),
-        kind: row
-            .get("tchat")
-            .map(|value| number(Some(value)) as u32)
-            .unwrap_or(1),
+    let note = row
+        .get("ttkhac")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| text(row.get("ttruong")) == "GChu")
+                .map(|row| text(row.get("dlieu")))
+        })
+        .unwrap_or_default();
+    TaxRaw {
+        item: DetailItem {
+            stt: if stt == 0 { index as u32 + 1 } else { stt },
+            name: text(row.get("ten")),
+            code: text(row.get("mhhdvu")),
+            unit: text(row.get("dvtinh")),
+            quantity: number(row.get("sluong")),
+            quantity_absent: optional_number(row.get("sluong")).is_none(),
+            price: number(row.get("dgia")),
+            tax_rate: text(row.get("ltsuat")),
+            rate: number(row.get("tsuat")),
+            amount: number(row.get("thtien")),
+            tax: 0.0,
+            discount: number(row.get("stckhau")),
+            kind: row
+                .get("tchat")
+                .map(|value| number(Some(value)) as u32)
+                .unwrap_or(0),
+            other: other_info(row.get("ttkhac")),
+            kind_of_goods: transport_info(row.get("tthhdtrung")),
+            note,
+        },
+        given: optional_number(row.get("tthue")),
+        rate: number(row.get("tsuat")),
+        from_other: row
+            .get("ttkhac")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| {
+                        [
+                            "Tiền thuế",
+                            "VATAmount",
+                            "TThue",
+                            "TongTien_Thue",
+                            "Tiền thuế dòng (Tiền thuế GTGT)",
+                        ]
+                        .contains(&text(row.get("ttruong")).as_str())
+                    })
+                    .and_then(|row| optional_number(row.get("dlieu")))
+            }),
     }
 }
 
-/// `ltsuat` is printed as the invoice prints it (`8%`, `KCT`); `tsuat` is the
-/// same rate as a fraction, used only when the label is missing.
-fn rate(row: &Value) -> String {
-    let label = text(row.get("ltsuat"));
-    if !label.is_empty() {
-        return label;
+/// The tax each line carries: the invoice's own figure when it has one, else the
+/// rate applied to the line, then moved by a đồng or two so the lines add up to
+/// the invoice's tax summary.
+fn apply_item_taxes(
+    items: &mut [DetailItem],
+    raw: &[TaxRaw],
+    groups: &[TaxGroup],
+    // The invoice's own tax; `None` when it states none, and then the lines are
+    // left as they are.
+    invoice_tax: Option<f64>,
+    invoice_before_tax: f64,
+) {
+    for (item, raw) in items.iter_mut().zip(raw) {
+        if let Some(given) = raw.given {
+            item.tax = given;
+            continue;
+        }
+        let mut rate = if raw.rate > 0.0 {
+            raw.rate
+        } else {
+            parse_tax_rate(&item.tax_rate)
+        };
+        let mut calculated_khac = false;
+        if rate <= 0.0 && is_other_rate(&item.tax_rate) {
+            let khac = khac_rate(&item.tax_rate, groups).unwrap_or_else(|| match invoice_tax {
+                Some(tax) if invoice_before_tax > 0.0 => tax / invoice_before_tax,
+                _ => 0.0,
+            });
+            if khac > 0.0 {
+                rate = khac;
+                calculated_khac = true;
+            };
+        }
+        let from_other = raw.from_other.unwrap_or(0.0);
+        let product = item.amount * rate;
+        item.tax = if from_other != 0.0 {
+            from_other
+        } else if calculated_khac {
+            product.round()
+        } else {
+            product.floor()
+        };
     }
-    let fraction = number(row.get("tsuat"));
-    if fraction > 0.0 {
-        format!("{}%", InvoiceDetail::quantity(fraction * 100.0))
-    } else {
-        String::new()
+
+    // Balancing only makes sense when both sides describe the same set of rates.
+    let nonzero_tax_groups: Vec<&TaxGroup> =
+        groups.iter().filter(|group| group.tax != 0.0).collect();
+    let item_groups: Vec<(String, Vec<usize>)> = group_indexes(items);
+    let nonzero_item_groups: Vec<&(String, Vec<usize>)> = item_groups
+        .iter()
+        .filter(|(_, rows)| {
+            rows.iter().any(|index| raw[*index].rate > 0.0)
+                || rows
+                    .iter()
+                    .map(|index| items[*index].tax)
+                    .sum::<f64>()
+                    .abs()
+                    > 0.0
+        })
+        .collect();
+    let overlaps = |left: &str, right: &str| {
+        left == right || (left.starts_with("KHAC") && right.starts_with("KHAC"))
+    };
+    let tax_groups_covered = !nonzero_tax_groups.is_empty()
+        && nonzero_tax_groups.iter().all(|group| {
+            let key = rate_key(&group.rate);
+            item_groups
+                .iter()
+                .any(|(item_key, _)| overlaps(&key, item_key))
+        });
+    let item_groups_covered = !nonzero_item_groups.is_empty()
+        && nonzero_item_groups.iter().all(|(item_key, _)| {
+            nonzero_tax_groups
+                .iter()
+                .any(|group| overlaps(&rate_key(&group.rate), item_key))
+        });
+
+    let mut balanced = false;
+    if tax_groups_covered && item_groups_covered {
+        for group in groups {
+            let key = rate_key(&group.rate);
+            let rows = item_groups
+                .iter()
+                .find(|(item_key, _)| overlaps(&key, item_key))
+                .map(|(_, rows)| rows);
+            let Some(rows) = rows else { continue };
+            if rows.is_empty() {
+                continue;
+            }
+            balanced = true;
+            let total: f64 = rows.iter().map(|index| items[*index].tax).sum();
+            if total != group.tax {
+                let last = rows[rows.len() - 1];
+                items[last].tax += group.tax - total;
+            }
+        }
     }
+
+    // Nothing matched the summary, so the invoice's own total wins on the last line.
+    if let (false, Some(invoice_tax), false) = (balanced, invoice_tax, items.is_empty()) {
+        let total: f64 = items.iter().map(|item| item.tax).sum();
+        if total != invoice_tax {
+            let last = items.len() - 1;
+            items[last].tax += invoice_tax - total;
+        }
+    }
+}
+
+fn group_indexes(items: &[DetailItem]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let key = rate_key(&item.tax_rate);
+        match groups.iter_mut().find(|(other, _)| *other == key) {
+            Some((_, rows)) => rows.push(index),
+            None => groups.push((key, vec![index])),
+        }
+    }
+    groups
+}
+
+/// `KHAC`, `KHAC: 5%` — a rate the invoice itself does not print.
+fn is_other_rate(label: &str) -> bool {
+    let key = rate_key(label);
+    !key.is_empty() && (key == "KHAC" || key.starts_with("KHAC:"))
+}
+
+/// The rate implied by the invoice's own tax summary for an unprintable label.
+fn khac_rate(label: &str, groups: &[TaxGroup]) -> Option<f64> {
+    let key = rate_key(label);
+    let group = groups.iter().find(|group| {
+        let other = rate_key(&group.rate);
+        other == key || (key.starts_with("KHAC") && other.starts_with("KHAC"))
+    })?;
+    (group.amount > 0.0).then(|| group.tax / group.amount)
+}
+
+/// `8%` and `8 %` are the same rate when grouping and matching.
+fn rate_key(rate: &str) -> String {
+    rate.trim()
+        .to_uppercase()
+        .chars()
+        .filter(|character| character.is_alphanumeric() || "%.:-".contains(*character))
+        .collect()
+}
+
+/// `TSuat`/`LTSuat` as a fraction: `8%` → `0.08`, `KCT` → `0`.
+pub fn parse_tax_rate(text: &str) -> f64 {
+    let lower = text.trim().to_lowercase();
+    if ["kct", "kknt", "ktt", "khong"].contains(&lower.as_str())
+        || lower.contains("không chịu thuế")
+        || lower.contains("không tính thuế")
+        || lower.contains("không kê khai")
+    {
+        return 0.0;
+    }
+    let characters: Vec<char> = lower.chars().collect();
+    let mut index = 0;
+    while index < characters.len() {
+        if !characters[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < characters.len() && characters[index].is_ascii_digit() {
+            index += 1;
+        }
+        let mut number: String = characters[start..index].iter().collect();
+        if index + 1 < characters.len()
+            && (characters[index] == '.' || characters[index] == ',')
+            && characters[index + 1].is_ascii_digit()
+        {
+            index += 1;
+            let fraction = index;
+            while index < characters.len() && characters[index].is_ascii_digit() {
+                index += 1;
+            }
+            number.push('.');
+            number.extend(characters[fraction..index].iter());
+        }
+        let value: f64 = number.parse().unwrap_or(0.0);
+        if characters[index.min(characters.len() - 1)] == '%' {
+            return value / 100.0;
+        }
+        return if value > 1.0 { value / 100.0 } else { value };
+    }
+    0.0
+}
+
+/// The buyer's name: `nmten`, else the individual (`nmtnmua`), else whatever the
+/// invoice's own extra fields call them.
+fn buyer_name(object: &Map<String, Value>) -> String {
+    let named = text(object.get("nmten"));
+    if !named.is_empty() {
+        return named;
+    }
+    let person = text(object.get("nmtnmua"));
+    if !person.is_empty() {
+        return person;
+    }
+    let fields = ["nmttkhac", "ttkhac"];
+    for field in fields {
+        let found = object
+            .get(field)
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| {
+                        [
+                            "hotennguoimua",
+                            "tennmhang",
+                            "hvtnmhang",
+                            "nguoimuahang",
+                            "buyername",
+                            "customername",
+                            "tenkhachhang",
+                            "tenkh",
+                        ]
+                        .contains(&text(row.get("ttruong")).to_lowercase().as_str())
+                    })
+                    .map(|row| text(row.get("dlieu")))
+            });
+        if let Some(name) = found.filter(|name| !name.is_empty()) {
+            return name;
+        }
+    }
+    String::new()
+}
+
+/// `ttxly` as the old app printed it: the portal's codes are not readable.
+fn check_result(value: &str) -> String {
+    match value {
+        "0" => "Tổng cục Thuế đã nhận",
+        "1" => "Đang tiến hành kiểm tra điều kiện cấp mã",
+        "2" => "CQT từ chối hóa đơn theo từng lần phát sinh",
+        "3" => "Hóa đơn đủ điều kiện cấp mã",
+        "4" => "Hóa đơn không đủ điều kiện cấp mã",
+        "5" => "Đã cấp mã hóa đơn",
+        "6" => "Tổng cục thuế đã nhận không mã",
+        "7" => "Đã kiểm tra định kỳ HĐĐT không có mã",
+        "8" => "Tổng cục thuế đã nhận hóa đơn có mã khởi tạo từ máy tính tiền",
+        other => other,
+    }
+    .to_string()
+}
+
+/// `Tên chi nhánh`, `Địa chỉ chi nhánh`, `MST chi nhánh` as the invoice's own
+/// extra fields name them.
+fn branch(object: &Map<String, Value>) -> (String, String, String) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for field in ["nbttkhac", "ttkhac", "cttkhac", "nmttkhac", "ttttkhac"] {
+        for row in object
+            .get(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let key = text(row.get("ttruong"));
+            if !key.is_empty() {
+                pairs.push((branch_key(&key), text(row.get("dlieu"))));
+            }
+        }
+    }
+
+    let pick = |names: &[&str]| {
+        pairs
+            .iter()
+            .find(|(key, value)| !value.is_empty() && names.contains(&key.as_str()))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    };
+    let mut name = pick(&[
+        "tencn",
+        "tenchinhanh",
+        "tendvcn",
+        "donvibanhang",
+        "tenchinhanhnguoiban",
+    ]);
+    let mut address = pick(&[
+        "diachicn",
+        "diachichinhanh",
+        "dchicn",
+        "diachichinhanhnguoiban",
+    ]);
+    let mut tax_code = pick(&["mstcn", "mstchinhanh", "masothuecn", "masothuechinhanh"]);
+
+    if address.is_empty() && !name.is_empty() {
+        address = pick(&["diachi"]);
+    }
+    if tax_code.is_empty() {
+        let candidate = pick(&["masothue"]);
+        if is_branch_tax_code(&candidate) {
+            tax_code = candidate;
+        }
+    }
+    if name.is_empty() {
+        let unit = pick(&["tdvi"]);
+        if unit.to_lowercase().contains("chi nhánh") || unit.to_lowercase().contains("cn") {
+            name = unit;
+        }
+    }
+    let seller_tax_code = text(object.get("nbmst"));
+    let seller_name = text(object.get("nbten"));
+    if tax_code.is_empty()
+        && is_branch_tax_code(&seller_tax_code)
+        && (!name.is_empty() || seller_name.to_lowercase().contains("chi nhánh"))
+    {
+        tax_code = seller_tax_code;
+    }
+    if name.is_empty() && seller_name.to_lowercase().contains("chi nhánh") {
+        name = seller_name.clone();
+        if address.is_empty() {
+            address = text(object.get("nbdchi"));
+        }
+    }
+    (name, address, tax_code)
+}
+
+fn branch_key(key: &str) -> String {
+    key.to_lowercase()
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect()
+}
+
+fn is_branch_tax_code(value: &str) -> bool {
+    let digits: String = value
+        .chars()
+        .filter(|character| character.is_ascii_digit())
+        .collect();
+    let shape: String = value
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    digits.len() == 13 && (shape.contains('-') || shape.len() == 13)
+}
+
+/// The invoice this one replaces or adjusts, as one line.
+fn related(object: &Map<String, Value>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let template = raw(object.get("khmshdgoc"));
+    if !template.is_empty() {
+        parts.push(format!("Mẫu số: {template}"));
+    }
+    let symbol = raw(object.get("khhdgoc"));
+    if !symbol.is_empty() {
+        parts.push(format!("Ký hiệu: {symbol}"));
+    }
+    // A number is padded to the eight digits an invoice number allows; text is
+    // the number as printed and is kept.
+    match object.get("shdgoc") {
+        Some(Value::Number(_)) => parts.push(format!(
+            "Số: {}",
+            printed_number(&raw(object.get("shdgoc")))
+        )),
+        value => {
+            let printed = raw(value);
+            if !printed.is_empty() {
+                parts.push(format!("Số: {printed}"));
+            }
+        }
+    }
+    let day = raw(object.get("tdlhdgoc"));
+    if !day.is_empty() {
+        let printed = date(&day)
+            .map(|day| day.format("%d/%m/%Y").to_string())
+            .unwrap_or(day.clone());
+        parts.push(format!("Ngày: {printed}"));
+    }
+    let reason = raw(object.get("gchdgoc"));
+    if !reason.is_empty() {
+        parts.push(format!("Lý do: {reason}"));
+    }
+    parts.join(", ")
+}
+
+/// `ttkhac` on one line, skipping the fields that only repeat the amounts.
+fn other_info(value: Option<&Value>) -> String {
+    let Some(rows) = value.and_then(Value::as_array) else {
+        return value.map(|value| raw(Some(value))).unwrap_or_default();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for row in rows {
+        let field = raw(row.get("ttruong"));
+        let content = raw(row.get("dlieu"));
+        if field.is_empty() || content.is_empty() {
+            continue;
+        }
+        let lower = field.to_lowercase();
+        if ["vat", "amount", "thuế", "tổng"]
+            .iter()
+            .any(|word| lower.contains(word))
+        {
+            continue;
+        }
+        parts.push(format!("{field}: {content}"));
+    }
+    parts.join(", ")
+}
+
+/// `tthhdtrung` on one line: what kind of transport the invoice is for, then the
+/// plate/frame/engine numbers.
+fn transport_info(value: Option<&Value>) -> String {
+    let Some(rows) = value.and_then(Value::as_array) else {
+        return value.map(|value| raw(Some(value))).unwrap_or_default();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for row in rows {
+        let kind = raw(row.get("lhhdtrung"));
+        if !kind.is_empty() {
+            let label = match kind.as_str() {
+                "1" => "Xe ô tô, mô tô".to_string(),
+                "2" => "Dịch vụ vận chuyển".to_string(),
+                "3" => "Dịch vụ vận chuyển trên nền tảng số, TMĐT".to_string(),
+                _ => kind.clone(),
+            };
+            if !lines.contains(&label) {
+                lines.push(label);
+            }
+        }
+        let field = raw(row.get("ttruong"));
+        let content = raw(row.get("dlieu"));
+        if !field.is_empty() && !content.is_empty() {
+            let label = match field.as_str() {
+                "BKSPTVChuyen" => "BKS phương tiện vận chuyển".to_string(),
+                "SKhung" => "Số khung".to_string(),
+                "SMay" => "Số máy".to_string(),
+                _ => field,
+            };
+            lines.push(format!("{label} : {content}"));
+        } else if !content.is_empty() {
+            lines.push(content);
+        }
+    }
+    lines.join("\n")
+}
+
+/// A number the invoice prints, zero-padded to the eight digits it allows.
+pub fn printed_number(value: &str) -> String {
+    value
+        .parse::<u64>()
+        .map(|number| format!("{number:08}"))
+        .unwrap_or_else(|_| value.to_string())
 }
 
 fn text(value: Option<&Value>) -> String {
+    raw(value).trim().to_string()
+}
+
+/// The value as stored, without tidying it.
+fn raw(value: Option<&Value>) -> String {
     match value {
-        Some(Value::String(value)) => value.trim().to_string(),
+        Some(Value::String(value)) => value.clone(),
         Some(Value::Number(value)) => value.to_string(),
         _ => String::new(),
     }
 }
 
-fn number(value: Option<&Value>) -> f64 {
+fn optional_number(value: Option<&Value>) -> Option<f64> {
     match value {
-        Some(Value::Number(value)) => value.as_f64().unwrap_or(0.0),
-        Some(Value::String(value)) => value.replace(',', ".").trim().parse().unwrap_or(0.0),
-        _ => 0.0,
+        Some(Value::Number(value)) => value.as_f64(),
+        Some(Value::String(value)) => value.replace(',', ".").trim().parse().ok(),
+        _ => None,
     }
+}
+
+fn number(value: Option<&Value>) -> f64 {
+    optional_number(value).unwrap_or(0.0)
 }
 
 /// `htttoan` is a printed method (`TM/CK`) on some rows and a bare code (`9`)
@@ -468,7 +1062,8 @@ mod tests {
         assert_eq!(detail.issued_on.unwrap().to_string(), "2026-08-14");
         assert_eq!(detail.items.len(), 2);
         assert_eq!(
-            detail.items[1].tax_rate, "10%",
+            detail.items[1].tax_label(),
+            "10%",
             "a fraction prints as a rate"
         );
         assert_eq!(detail.items[1].kind_label(), "Khuyến mại");

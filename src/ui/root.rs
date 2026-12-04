@@ -1035,6 +1035,13 @@ impl Root {
                 return;
             }
         };
+        let company = self
+            .workspace
+            .company(&tab.company_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::domain::Company::new(tab.company_id.clone(), tab.company_name.clone())
+            });
         let name = format!(
             "{}-{}-{}_den_{}.xlsx",
             slug(&tab.company_name),
@@ -1053,7 +1060,7 @@ impl Root {
                 return;
             };
             let built = cx
-                .background_spawn(async move { excel.workbook(&pairs, range, &sheets) })
+                .background_spawn(async move { excel.workbook(&pairs, range, &sheets, &company) })
                 .await;
             root.update(cx, |root, cx| match built {
                 Ok(bytes) => match std::fs::write(&path, bytes) {

@@ -1,21 +1,26 @@
 //! Excel export: one workbook, four sheets, straight from the store.
 //!
-//! The sheets mirror the old app's, minus what kta cannot know (branches,
-//! related invoices, validity checks):
+//! The sheets are the old app's, column for column, so a file exported here
+//! reads the same as one exported there: the same rows, the same figures, the
+//! same invoice number padding and the same fallbacks when a figure is missing.
 //!
 //! - `Hoa don Chi tiet SP` — one row per invoice line, the invoice written on
 //!   its first line only.
 //! - `Tong Hop HD` — one row per invoice, with its first line as the note.
 //! - `DS san pham` — one row per line, invoice identity repeated.
-//! - `Bảng kê VAT` — one row per invoice and tax rate.
+//! - `Bảng kê vat` — one row per invoice and tax rate.
 //!
 //! `rows()` returns plain cells so the shape of each sheet is testable without
 //! reading a spreadsheet back.
 
+use chrono::NaiveDate;
 use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Workbook, XlsxError};
 
 use crate::application::{ExcelExport, ExportSheet, RepositoryError, RepositoryResult};
-use crate::domain::{DateRange, Invoice, InvoiceDetail, InvoiceSide};
+use crate::domain::{
+    Company, DateRange, DetailExport, DetailItem, Invoice, InvoiceDetail, InvoiceSide, TaxGroup,
+    printed_number,
+};
 
 /// The port implementation the composition root hands to the UI.
 pub struct ExcelExporter;
@@ -26,8 +31,9 @@ impl ExcelExport for ExcelExporter {
         invoices: &[(Invoice, Option<InvoiceDetail>)],
         range: DateRange,
         sheets: &[ExportSheet],
+        company: &Company,
     ) -> RepositoryResult<Vec<u8>> {
-        build(invoices, range, sheets)
+        build(invoices, range, sheets, company)
             .map_err(|error| RepositoryError(format!("Không tạo được tệp Excel: {error}")))
     }
 }
@@ -41,6 +47,8 @@ pub enum Cell {
     Money(f64),
     /// Quantities, rates and counters.
     Number(f64),
+    /// A real date, so the column sorts and filters as a date.
+    Date(NaiveDate),
 }
 
 /// One sheet, ready to be written.
@@ -50,16 +58,240 @@ pub struct Table {
     title: &'static str,
     header: &'static [&'static str],
     rows: Vec<Vec<Cell>>,
-    /// Columns that hold money: formatted, and summed in the total row.
+    /// Columns that hold money: numbered with thousands separators.
     money: &'static [usize],
+    /// Columns summed in the total row.
+    totals: &'static [usize],
     /// Columns that read better centred (codes, dates, counters).
     centered: &'static [usize],
+}
+
+/// What one invoice and its stored detail say, read the way the old app's
+/// spreadsheet read the portal's JSON.
+struct Facts<'a> {
+    invoice: &'a Invoice,
+    detail: Option<&'a InvoiceDetail>,
+    /// The exporting company: the invoice's own side, which the list row names
+    /// but the detail only sometimes does.
+    company: &'a Company,
+}
+
+impl<'a> Facts<'a> {
+    fn new(invoice: &'a Invoice, detail: Option<&'a InvoiceDetail>, company: &'a Company) -> Self {
+        Self {
+            invoice,
+            detail,
+            company,
+        }
+    }
+
+    /// The detail's own facts; a page without a stored detail still exports,
+    /// with the figures the list row carried.
+    fn export(&self) -> Option<&DetailExport> {
+        self.detail.map(|detail| &detail.export)
+    }
+
+    fn number(&self) -> String {
+        let printed = self
+            .detail
+            .map(|detail| detail.number.clone())
+            .filter(|number| !number.is_empty())
+            .unwrap_or_else(|| self.invoice.number.clone());
+        printed_number(&printed)
+    }
+
+    fn symbol(&self) -> String {
+        self.detail
+            .map(|detail| detail.symbol.clone())
+            .filter(|symbol| !symbol.is_empty())
+            .unwrap_or_else(|| self.invoice.symbol.clone())
+    }
+
+    /// Mẫu số (`hdon`, the template) — `1` for the common form.
+    fn template(&self) -> String {
+        self.invoice.symbol_template.clone()
+    }
+
+    fn date(&self) -> NaiveDate {
+        self.invoice.issued_on
+    }
+
+    fn seller_tax_code(&self) -> String {
+        self.detail
+            .map(|detail| detail.seller.tax_code.clone())
+            .filter(|code| !code.is_empty())
+            .unwrap_or_else(|| self.invoice.seller_tax_code.clone())
+    }
+
+    fn seller_name(&self) -> String {
+        match self.export() {
+            Some(export) if !export.seller_name.is_empty() => export.seller_name.clone(),
+            _ if self.invoice.side == InvoiceSide::Purchase => self.invoice.partner_name.clone(),
+            _ => self.company.name.clone(),
+        }
+    }
+
+    fn seller_address(&self) -> String {
+        self.export()
+            .map(|export| export.seller_address.clone())
+            .unwrap_or_default()
+    }
+
+    /// `nmmst || nmcmnd`: an individual buyer has an ID number, not a tax code.
+    fn buyer_tax_code(&self) -> String {
+        let detail = self.detail;
+        let stored = detail
+            .map(|detail| {
+                if detail.buyer.tax_code.is_empty() {
+                    detail.export.buyer_ident.clone()
+                } else {
+                    detail.buyer.tax_code.clone()
+                }
+            })
+            .filter(|code| !code.is_empty());
+        match (stored, self.invoice.side) {
+            (Some(code), _) => code,
+            (None, InvoiceSide::Sold) => self.invoice.partner_tax_code.clone(),
+            (None, InvoiceSide::Purchase) => self.company.settings.tax_code.clone(),
+        }
+    }
+
+    fn buyer_name(&self) -> String {
+        let stored = self
+            .detail
+            .map(|detail| detail.buyer.name.clone())
+            .filter(|name| !name.is_empty());
+        match (stored, self.invoice.side) {
+            (Some(name), _) => name,
+            (None, InvoiceSide::Sold) => self.invoice.partner_name.clone(),
+            (None, InvoiceSide::Purchase) => self.company.name.clone(),
+        }
+    }
+
+    fn buyer_address(&self) -> String {
+        self.export()
+            .map(|export| export.buyer_address.clone())
+            .unwrap_or_default()
+    }
+
+    /// The other side of the trade: the seller in a purchase book, the buyer in
+    /// a sold one.
+    fn counterparty_tax_code(&self) -> String {
+        match self.invoice.side {
+            InvoiceSide::Purchase => self.seller_tax_code(),
+            InvoiceSide::Sold => self.buyer_tax_code(),
+        }
+    }
+
+    fn counterparty_name(&self) -> String {
+        match self.invoice.side {
+            InvoiceSide::Purchase => self.seller_name(),
+            InvoiceSide::Sold => self.buyer_name(),
+        }
+    }
+
+    fn before_tax(&self) -> Option<f64> {
+        self.export().and_then(|export| export.before_tax)
+    }
+
+    /// The invoice's tax; `0` when it states none, which is what the old app
+    /// wrote and what the total row then sums.
+    fn tax(&self) -> f64 {
+        self.export().and_then(|export| export.tax).unwrap_or(0.0)
+    }
+
+    fn discount(&self) -> Option<f64> {
+        self.export().and_then(|export| export.discount_total)
+    }
+
+    fn fee(&self) -> Option<f64> {
+        self.export().and_then(|export| export.fee)
+    }
+
+    /// `tgtttbso`, falling back to the pre-tax total like the old app did.
+    fn total(&self) -> f64 {
+        let stated = self.export().and_then(|export| export.total);
+        match stated.or(self.before_tax()) {
+            Some(total) => total,
+            // Without a detail the list row's payable total is all there is.
+            None => self.invoice.total_vnd as f64,
+        }
+    }
+
+    fn currency(&self) -> String {
+        self.export()
+            .map(|export| export.currency.clone())
+            .unwrap_or_default()
+    }
+
+    /// `tgia`, and 1 when the invoice trades in đồng like every other.
+    fn exchange_rate(&self) -> f64 {
+        match self.export().map(|export| export.exchange_rate) {
+            Some(rate) if rate > 0.0 => rate,
+            _ => 1.0,
+        }
+    }
+
+    /// `tgia` as stored: the products sheet kept the invoice's own figure and
+    /// left the cell empty when it carried none.
+    fn stored_exchange_rate(&self) -> Option<f64> {
+        self.export()
+            .map(|export| export.exchange_rate)
+            .filter(|rate| *rate > 0.0)
+    }
+
+    fn status(&self) -> String {
+        self.invoice.status.to_string()
+    }
+
+    fn check_result(&self) -> String {
+        self.export()
+            .map(|export| export.check_result.clone())
+            .unwrap_or_default()
+    }
+
+    fn related(&self) -> String {
+        self.export()
+            .map(|export| export.related.clone())
+            .unwrap_or_default()
+    }
+
+    fn branch(&self) -> (String, String, String) {
+        match self.export() {
+            Some(export) => (
+                export.branch_name.clone(),
+                export.branch_address.clone(),
+                export.branch_tax_code.clone(),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        }
+    }
+
+    fn items(&self) -> &[DetailItem] {
+        self.detail
+            .map(|detail| detail.items.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The note the old app printed: the first line's name.
+    fn note(&self) -> String {
+        self.items().first().map(product_name).unwrap_or_default()
+    }
+}
+
+/// The line's name with the invoice's own `GChu` note after it.
+fn product_name(item: &DetailItem) -> String {
+    if item.note.is_empty() {
+        item.name.clone()
+    } else {
+        format!("{} {}", item.name, item.note)
+    }
 }
 
 // ---------------------------------------------------------------- detail sheet
 
 const DETAIL_TITLE: &str = "DANH SÁCH CHI TIẾT HÓA ĐƠN (kèm sản phẩm)";
-const DETAIL_HEADER: [&str; 30] = [
+const DETAIL_HEADER: [&str; 33] = [
     "STT",
     "MẪU SỐ",
     "KÝ HIỆU HÓA ĐƠN",
@@ -90,68 +322,83 @@ const DETAIL_HEADER: [&str; 30] = [
     "THUẾ SUẤT",
     "THÀNH TIỀN",
     "TIỀN THUẾ",
+    "Tên chi nhánh",
+    "Địa chỉ chi nhánh",
+    "MST chi nhánh",
 ];
-const DETAIL_MONEY: [usize; 6] = [11, 12, 13, 15, 28, 29];
+const DETAIL_MONEY: [usize; 8] = [11, 12, 13, 14, 15, 26, 28, 29];
+const DETAIL_TOTALS: [usize; 7] = [11, 12, 13, 14, 15, 28, 29];
 const DETAIL_CENTERED: [usize; 6] = [1, 2, 3, 4, 17, 18];
 
 /// The detail sheet's rows: the invoice on its first line, the item on every
 /// line. An invoice with no stored lines still gets one row, so it is never
 /// silently missing from the export.
-pub fn detail_rows(invoices: &[(Invoice, Option<InvoiceDetail>)]) -> Vec<Vec<Cell>> {
+pub fn detail_rows(
+    invoices: &[(Invoice, Option<InvoiceDetail>)],
+    company: &Company,
+) -> Vec<Vec<Cell>> {
     let mut rows = Vec::new();
     for (index, (invoice, detail)) in invoices.iter().enumerate() {
-        let empty = Vec::new();
-        let items = detail
-            .as_ref()
-            .map(|detail| &detail.items)
-            .unwrap_or(&empty);
-        let lines = items.len().max(1);
+        let facts = Facts::new(invoice, detail.as_ref(), company);
+        let items = facts.items();
+        let groups = if items.is_empty() {
+            invoice_groups(detail.as_ref())
+        } else {
+            Vec::new()
+        };
+        let lines = if items.is_empty() { 1 } else { items.len() };
 
         for line in 0..lines {
             let mut row = vec![Cell::Empty; DETAIL_HEADER.len()];
             if line == 0 {
-                let parties = parties(invoice, detail.as_ref());
+                let (branch_name, branch_address, branch_tax_code) = facts.branch();
                 row[0] = Cell::Number((index + 1) as f64);
-                row[1] = Cell::Text(invoice.symbol_template.clone());
-                row[2] = Cell::Text(invoice.symbol.clone());
-                row[3] = Cell::Text(invoice.number.clone());
-                row[4] = Cell::Text(invoice.issued_on.format("%d/%m/%Y").to_string());
-                row[5] = Cell::Text(parties.seller_tax_code);
-                row[6] = Cell::Text(parties.seller_name);
-                row[7] = Cell::Text(parties.seller_address);
-                row[8] = Cell::Text(parties.buyer_tax_code);
-                row[9] = Cell::Text(parties.buyer_name);
-                row[10] = Cell::Text(parties.buyer_address);
-                row[11] = detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(detail.before_tax))
-                    .unwrap_or(Cell::Empty);
-                row[12] = detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(detail.tax))
-                    .unwrap_or(Cell::Empty);
-                row[13] = detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(discount(detail)))
-                    .unwrap_or(Cell::Empty);
-                row[15] = detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(detail.total))
-                    .unwrap_or(Cell::Money(invoice.total_vnd as f64));
-                row[16] = Cell::Text(currency(detail.as_ref()));
-                row[17] = Cell::Number(1.);
-                row[18] = Cell::Text(invoice.status.to_string());
+                row[1] = number_or_blank(&facts.template());
+                row[2] = text(&facts.symbol());
+                row[3] = text(&facts.number());
+                row[4] = Cell::Date(facts.date());
+                row[5] = text(&facts.seller_tax_code());
+                row[6] = text(&facts.seller_name());
+                row[7] = text(&facts.seller_address());
+                row[8] = text(&facts.buyer_tax_code());
+                row[9] = text(&facts.buyer_name());
+                row[10] = text(&facts.buyer_address());
+                row[11] = money(facts.before_tax());
+                row[12] = Cell::Money(facts.tax());
+                row[13] = money(facts.discount());
+                row[14] = money(facts.fee());
+                row[15] = Cell::Money(facts.total());
+                row[16] = text(&facts.currency());
+                row[17] = Cell::Number(facts.exchange_rate());
+                row[18] = text(&facts.status());
+                row[19] = text(&facts.check_result());
+                row[20] = text(&facts.related());
+                row[30] = text(&branch_name);
+                row[31] = text(&branch_address);
+                row[32] = text(&branch_tax_code);
             }
 
             if let Some(item) = items.get(line) {
-                row[21] = Cell::Text(item.kind_label().to_string());
-                row[23] = Cell::Text(item.name.clone());
-                row[24] = Cell::Text(item.unit.clone());
-                row[25] = Cell::Number(item.quantity);
+                row[21] = text(item.kind_label());
+                row[22] = text(&item.code);
+                row[23] = text(&product_name(item));
+                row[24] = text(&item.unit);
+                row[25] = if item.quantity_absent {
+                    Cell::Empty
+                } else {
+                    Cell::Number(item.quantity)
+                };
                 row[26] = Cell::Money(item.price);
-                row[27] = Cell::Text(item.tax_rate.clone());
-                row[28] = Cell::Money(item.amount);
-                row[29] = Cell::Money(item.tax);
+                row[27] = text(&item.tax_rate);
+                row[28] = Cell::Money(signed(item.kind, item.amount));
+                row[29] = Cell::Money(signed(item.kind, item.tax));
+            } else if groups.len() > 1 && line < groups.len() {
+                // A detail page without lines: one row per rate the invoice states.
+                let group = &groups[line];
+                row[23] = text(&format!("Thuế suất {}", group.rate));
+                row[27] = text(&group.rate);
+                row[28] = Cell::Money(group.amount);
+                row[29] = Cell::Money(group.tax);
             }
             rows.push(row);
         }
@@ -162,69 +409,72 @@ pub fn detail_rows(invoices: &[(Invoice, Option<InvoiceDetail>)]) -> Vec<Vec<Cel
 // --------------------------------------------------------------- summary sheet
 
 const SUMMARY_TITLE: &str = "TỔNG HỢP HÓA ĐƠN";
-const SUMMARY_HEADER: [&str; 14] = [
-    "NGÀY HÓA ĐƠN - SỐ HÓA ĐƠN - MST",
-    "SỐ HÓA ĐƠN",
-    "NGÀY HÓA ĐƠN",
-    "MST ĐỐI TÁC",
-    "TÊN ĐỐI TÁC",
-    "GIÁ TRỊ CHƯA CÓ THUẾ",
-    "CHIẾT KHẤU",
-    "TỔNG TIỀN PHÍ",
-    "THUẾ GTGT",
-    "TỔNG THANH TOÁN",
-    "ĐƠN VỊ TIỀN TỆ",
-    "TỶ GIÁ",
-    "TRẠNG THÁI HÓA ĐƠN",
-    "DIỄN GIẢI",
+/// The old app titled the two party columns after the side being exported.
+const SUMMARY_HEADER_PURCHASE: [&str; 14] = [
+    "Ngày hóa đơn - số hóa đơn - MST",
+    "Số hóa đơn",
+    "Ngày hóa đơn",
+    "MST người bán",
+    "Tên người bán",
+    "Giá trị chưa có thuế",
+    "Chiết khấu",
+    "Tổng tiền phí",
+    "Thuế GTGT",
+    "Tổng thanh toán",
+    "Đơn vị tiền tệ",
+    "Tỷ giá",
+    "Trạng thái hóa đơn",
+    "Diễn giải",
+];
+const SUMMARY_HEADER_SOLD: [&str; 14] = [
+    "Ngày hóa đơn - số hóa đơn - MST",
+    "Số hóa đơn",
+    "Ngày hóa đơn",
+    "MST người mua",
+    "Tên người mua",
+    "Giá trị chưa có thuế",
+    "Chiết khấu",
+    "Tổng tiền phí",
+    "Thuế GTGT",
+    "Tổng thanh toán",
+    "Đơn vị tiền tệ",
+    "Tỷ giá",
+    "Trạng thái hóa đơn",
+    "Diễn giải",
 ];
 const SUMMARY_MONEY: [usize; 5] = [5, 6, 7, 8, 9];
 const SUMMARY_CENTERED: [usize; 4] = [1, 2, 11, 12];
 
 /// One row per invoice; the first line of the invoice is the note, which is
 /// what the old app's `DIỄN GIẢI` column held.
-pub fn summary_rows(invoices: &[(Invoice, Option<InvoiceDetail>)]) -> Vec<Vec<Cell>> {
+pub fn summary_rows(
+    invoices: &[(Invoice, Option<InvoiceDetail>)],
+    company: &Company,
+) -> Vec<Vec<Cell>> {
     invoices
         .iter()
         .map(|(invoice, detail)| {
-            let parties = parties(invoice, detail.as_ref());
-            let date = invoice.issued_on.format("%d/%m/%Y").to_string();
-            let note = detail
-                .as_ref()
-                .and_then(|detail| detail.items.first())
-                .map(|item| item.name.clone())
-                .unwrap_or_default();
-
+            let facts = Facts::new(invoice, detail.as_ref(), company);
+            let date = day_text(facts.date());
             vec![
                 Cell::Text(format!(
                     "{date}-{}-{}",
-                    invoice.number, parties.counterparty_tax_code
+                    facts.number(),
+                    facts.counterparty_tax_code()
                 )),
-                Cell::Text(invoice.number.clone()),
-                Cell::Text(date),
-                Cell::Text(parties.counterparty_tax_code),
-                Cell::Text(parties.counterparty_name),
-                detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(detail.before_tax))
-                    .unwrap_or(Cell::Empty),
-                detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(discount(detail)))
-                    .unwrap_or(Cell::Empty),
-                Cell::Empty,
-                detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(detail.tax))
-                    .unwrap_or(Cell::Empty),
-                detail
-                    .as_ref()
-                    .map(|detail| Cell::Money(detail.total))
-                    .unwrap_or(Cell::Money(invoice.total_vnd as f64)),
-                Cell::Text(currency(detail.as_ref())),
-                Cell::Number(1.),
-                Cell::Text(invoice.status.to_string()),
-                Cell::Text(note),
+                Cell::Text(facts.number()),
+                Cell::Date(facts.date()),
+                text(&facts.counterparty_tax_code()),
+                text(&facts.counterparty_name()),
+                money(facts.before_tax()),
+                money(facts.discount()),
+                money(facts.fee()),
+                Cell::Money(facts.tax()),
+                Cell::Money(facts.total()),
+                text(&facts.currency()),
+                Cell::Number(facts.exchange_rate()),
+                text(&facts.status()),
+                text(&facts.note()),
             ]
         })
         .collect()
@@ -233,7 +483,7 @@ pub fn summary_rows(invoices: &[(Invoice, Option<InvoiceDetail>)]) -> Vec<Vec<Ce
 // --------------------------------------------------------------- products sheet
 
 const PRODUCT_TITLE: &str = "DANH SÁCH SẢN PHẨM";
-const PRODUCT_HEADER: [&str; 25] = [
+const PRODUCT_HEADER: [&str; 30] = [
     "STT",
     "MẪU SỐ",
     "KÝ HIỆU HÓA ĐƠN",
@@ -248,7 +498,10 @@ const PRODUCT_HEADER: [&str; 25] = [
     "ĐƠN VỊ TIỀN TỆ",
     "TỶ GIÁ",
     "TRẠNG THÁI HÓA ĐƠN",
+    "KẾT QUẢ KIỂM TRA HÓA ĐƠN",
+    "HÓA ĐƠN LIÊN QUAN",
     "TÍNH CHẤT",
+    "MÃ HÀNG",
     "TÊN HÀNG HÓA, DỊCH VỤ",
     "ĐƠN VỊ TÍNH",
     "SỐ LƯỢNG",
@@ -256,51 +509,63 @@ const PRODUCT_HEADER: [&str; 25] = [
     "THUẾ SUẤT",
     "THÀNH TIỀN",
     "TIỀN THUẾ",
-    "TỔNG TIỀN THANH TOÁN",
-    "TỔNG TIỀN CHƯA THUẾ",
-    "TỔNG TIỀN THUẾ",
+    "THÔNG TIN KHÁC",
+    "Loại hàng hoá đặc trưng",
+    "Tên chi nhánh",
+    "Địa chỉ chi nhánh",
+    "MST chi nhánh",
 ];
-const PRODUCT_MONEY: [usize; 5] = [18, 20, 21, 22, 23];
+const PRODUCT_MONEY: [usize; 3] = [21, 23, 24];
 const PRODUCT_CENTERED: [usize; 6] = [1, 2, 3, 4, 11, 12];
 
 /// Every line of every invoice, with the invoice repeated, so the sheet can be
 /// filtered and pivoted on any invoice field.
-pub fn product_rows(invoices: &[(Invoice, Option<InvoiceDetail>)]) -> Vec<Vec<Cell>> {
+pub fn product_rows(
+    invoices: &[(Invoice, Option<InvoiceDetail>)],
+    company: &Company,
+) -> Vec<Vec<Cell>> {
     let mut rows = Vec::new();
     let mut counter = 0;
     for (invoice, detail) in invoices {
-        let Some(detail) = detail else {
-            continue;
-        };
-        let parties = parties(invoice, Some(detail));
-        for item in &detail.items {
+        let facts = Facts::new(invoice, detail.as_ref(), company);
+        let (branch_name, branch_address, branch_tax_code) = facts.branch();
+        for item in facts.items() {
             counter += 1;
             rows.push(vec![
                 Cell::Number(counter as f64),
-                Cell::Text(invoice.symbol_template.clone()),
-                Cell::Text(invoice.symbol.clone()),
-                Cell::Text(invoice.number.clone()),
-                Cell::Text(invoice.issued_on.format("%d/%m/%Y").to_string()),
-                Cell::Text(parties.seller_tax_code.clone()),
-                Cell::Text(parties.seller_name.clone()),
-                Cell::Text(parties.seller_address.clone()),
-                Cell::Text(parties.buyer_tax_code.clone()),
-                Cell::Text(parties.buyer_name.clone()),
-                Cell::Text(parties.buyer_address.clone()),
-                Cell::Text(currency(Some(detail))),
-                Cell::Number(1.),
-                Cell::Text(invoice.status.to_string()),
-                Cell::Text(item.kind_label().to_string()),
-                Cell::Text(item.name.clone()),
-                Cell::Text(item.unit.clone()),
-                Cell::Number(item.quantity),
+                number_or_blank(&facts.template()),
+                text(&facts.symbol()),
+                text(&facts.number()),
+                Cell::Date(facts.date()),
+                text(&facts.seller_tax_code()),
+                text(&facts.seller_name()),
+                text(&facts.seller_address()),
+                text(&facts.buyer_tax_code()),
+                text(&facts.buyer_name()),
+                text(&facts.buyer_address()),
+                text(&facts.currency()),
+                money(facts.stored_exchange_rate()),
+                text(&facts.status()),
+                text(&facts.check_result()),
+                text(&facts.related()),
+                text(item.kind_label()),
+                text(&item.code),
+                text(&product_name(item)),
+                text(&item.unit),
+                if item.quantity_absent {
+                    Cell::Empty
+                } else {
+                    Cell::Number(item.quantity)
+                },
                 Cell::Money(item.price),
-                Cell::Text(item.tax_rate.clone()),
-                Cell::Money(item.amount),
-                Cell::Money(item.tax),
-                Cell::Money(detail.total),
-                Cell::Money(detail.before_tax),
-                Cell::Money(detail.tax),
+                text(&item.tax_rate),
+                Cell::Money(signed(item.kind, item.amount)),
+                Cell::Money(signed(item.kind, item.tax)),
+                text(&item.other),
+                text(&item.kind_of_goods),
+                text(&branch_name),
+                text(&branch_address),
+                text(&branch_tax_code),
             ]);
         }
     }
@@ -310,7 +575,7 @@ pub fn product_rows(invoices: &[(Invoice, Option<InvoiceDetail>)]) -> Vec<Vec<Ce
 // -------------------------------------------------------------------- vat sheet
 
 const VAT_TITLE: &str = "BẢNG KÊ THUẾ GTGT";
-const VAT_HEADER: [&str; 17] = [
+const VAT_HEADER: [&str; 20] = [
     "STT",
     "MẪU SỐ",
     "KÝ HIỆU HÓA ĐƠN",
@@ -323,63 +588,284 @@ const VAT_HEADER: [&str; 17] = [
     "TÊN NGƯỜI MUA",
     "ĐỊA CHỈ NGƯỜI MUA",
     "ĐƠN VỊ TIỀN TỆ",
+    "TỶ GIÁ",
     "TRẠNG THÁI HÓA ĐƠN",
+    "KẾT QUẢ KIỂM TRA HÓA ĐƠN",
+    "HÓA ĐƠN LIÊN QUAN",
     "THUẾ SUẤT",
     "TIỀN CHƯA THUẾ",
     "TIỀN THUẾ",
     "TỔNG TIỀN",
 ];
-const VAT_MONEY: [usize; 3] = [14, 15, 16];
-const VAT_CENTERED: [usize; 5] = [1, 2, 3, 4, 13];
+const VAT_MONEY: [usize; 3] = [17, 18, 19];
+const VAT_CENTERED: [usize; 5] = [1, 2, 3, 4, 12];
 
 /// One row per invoice and tax rate — the shape a VAT return is read from.
-pub fn vat_rows(invoices: &[(Invoice, Option<InvoiceDetail>)]) -> Vec<Vec<Cell>> {
+pub fn vat_rows(
+    invoices: &[(Invoice, Option<InvoiceDetail>)],
+    company: &Company,
+) -> Vec<Vec<Cell>> {
     let mut rows = Vec::new();
-    for (index, (invoice, detail)) in invoices.iter().enumerate() {
-        let parties = parties(invoice, detail.as_ref());
-        let identity = |row: &mut Vec<Cell>| {
-            row[0] = Cell::Number((index + 1) as f64);
-            row[1] = Cell::Text(invoice.symbol_template.clone());
-            row[2] = Cell::Text(invoice.symbol.clone());
-            row[3] = Cell::Text(invoice.number.clone());
-            row[4] = Cell::Text(invoice.issued_on.format("%d/%m/%Y").to_string());
-            row[5] = Cell::Text(parties.seller_tax_code.clone());
-            row[6] = Cell::Text(parties.seller_name.clone());
-            row[7] = Cell::Text(parties.seller_address.clone());
-            row[8] = Cell::Text(parties.buyer_tax_code.clone());
-            row[9] = Cell::Text(parties.buyer_name.clone());
-            row[10] = Cell::Text(parties.buyer_address.clone());
-            row[11] = Cell::Text(currency(detail.as_ref()));
-            row[12] = Cell::Text(invoice.status.to_string());
-        };
-
-        let groups = detail
-            .as_ref()
-            .map(|detail| detail.tax_groups.clone())
-            .unwrap_or_default();
-        if groups.is_empty() {
-            let mut row = vec![Cell::Empty; VAT_HEADER.len()];
-            identity(&mut row);
-            if let Some(detail) = detail {
-                row[14] = Cell::Money(detail.before_tax);
-                row[15] = Cell::Money(detail.tax);
-                row[16] = Cell::Money(detail.total);
-            }
-            rows.push(row);
-            continue;
-        }
-
-        for group in groups {
-            let mut row = vec![Cell::Empty; VAT_HEADER.len()];
-            identity(&mut row);
-            row[13] = Cell::Text(group.rate);
-            row[14] = Cell::Money(group.amount);
-            row[15] = Cell::Money(group.tax);
-            row[16] = Cell::Money(group.amount + group.tax);
-            rows.push(row);
+    let mut counter = 0;
+    for (invoice, detail) in invoices {
+        let facts = Facts::new(invoice, detail.as_ref(), company);
+        for group in vat_groups(detail.as_ref()) {
+            counter += 1;
+            let currency = facts.currency();
+            rows.push(vec![
+                Cell::Number(counter as f64),
+                number_or_blank(&facts.template()),
+                text(&facts.symbol()),
+                text(&facts.number()),
+                Cell::Date(facts.date()),
+                text(&facts.seller_tax_code()),
+                text(&facts.seller_name()),
+                text(&facts.seller_address()),
+                text(&facts.buyer_tax_code()),
+                text(&facts.buyer_name()),
+                text(&facts.buyer_address()),
+                text(if currency.is_empty() {
+                    "VND"
+                } else {
+                    &currency
+                }),
+                Cell::Number(facts.exchange_rate()),
+                text(&facts.status()),
+                text(&facts.check_result()),
+                text(&facts.related()),
+                text(&group.rate),
+                Cell::Money(group.amount),
+                Cell::Money(group.tax),
+                Cell::Money(group.amount + group.tax),
+            ]);
         }
     }
     rows
+}
+
+// ------------------------------------------------------------------ tax groups
+
+/// The rate a display group prints: the invoice's own label, or `0%`.
+fn display_rate(label: &str) -> String {
+    if label.trim().is_empty() {
+        "0%".to_string()
+    } else {
+        label.to_string()
+    }
+}
+
+/// The invoice's stated rates, with the amount worked out from the tax when the
+/// invoice only states the tax. Used for a detail page that has no lines.
+fn invoice_groups(detail: Option<&InvoiceDetail>) -> Vec<TaxGroup> {
+    let Some(detail) = detail else {
+        return Vec::new();
+    };
+    let rate = |group: &TaxGroup| display_rate(&group.rate);
+    let stated = |group: &TaxGroup| group.tax != 0.0 || group.amount != 0.0;
+    let meaningful: Vec<&TaxGroup> = detail
+        .tax_groups
+        .iter()
+        .filter(|group| stated(group))
+        .collect();
+    let active: Vec<&TaxGroup> = if meaningful.is_empty() {
+        detail.tax_groups.iter().collect()
+    } else {
+        meaningful
+    };
+    let before_tax = detail.export.before_tax.unwrap_or(0.0);
+
+    if active.is_empty() {
+        let tax = detail.export.tax.unwrap_or(0.0);
+        let label = if tax > 0.0 && before_tax > 0.0 {
+            format!("{}%", (tax / before_tax * 100.0).round())
+        } else {
+            "0%".to_string()
+        };
+        return vec![TaxGroup {
+            rate: label,
+            amount: before_tax,
+            tax,
+        }];
+    }
+
+    let stated_total: f64 = active.iter().map(|group| group.amount).sum();
+    if (before_tax == 0.0 || (stated_total - before_tax).abs() <= 1.0) && active.len() > 1 {
+        return active
+            .iter()
+            .map(|group| TaxGroup {
+                rate: rate(group),
+                amount: group.amount,
+                tax: group.tax,
+            })
+            .collect();
+    }
+
+    // Only the tax is trustworthy, so the amount is derived from it and the
+    // rounding difference lands on the largest group.
+    let mut calculated = 0.0;
+    let mut groups: Vec<TaxGroup> = Vec::new();
+    for group in &active {
+        let fraction = crate::domain::parse_tax_rate(&group.rate);
+        let amount = if fraction > 0.0 && group.tax != 0.0 {
+            let amount = (group.tax / fraction).round();
+            calculated += amount;
+            amount
+        } else {
+            0.0
+        };
+        groups.push(TaxGroup {
+            rate: rate(group),
+            amount,
+            tax: group.tax,
+        });
+    }
+    if let Some(zero) = groups
+        .iter_mut()
+        .find(|group| crate::domain::parse_tax_rate(&group.rate) == 0.0)
+    {
+        zero.amount = (before_tax - calculated).max(0.0);
+        calculated += zero.amount;
+    }
+    if before_tax > 0.0 && !groups.is_empty() {
+        let difference = before_tax - calculated;
+        if difference != 0.0 {
+            let largest = groups
+                .iter_mut()
+                .fold(None::<&mut TaxGroup>, |largest, group| match largest {
+                    Some(current) if current.amount >= group.amount => Some(current),
+                    _ => Some(group),
+                });
+            if let Some(largest) = largest {
+                largest.amount += difference;
+            }
+        }
+    }
+    let keep_empty = groups.len() == 1;
+    groups.retain(|group| keep_empty || group.amount != 0.0 || group.tax != 0.0);
+    groups
+}
+
+/// The rates a VAT return is read from: the lines grouped by rate, matched
+/// against the invoice's own summary so the tax is the invoice's figure.
+fn vat_groups(detail: Option<&InvoiceDetail>) -> Vec<TaxGroup> {
+    let Some(detail) = detail else {
+        // Without a stored detail the invoice still gets its row: the old app
+        // took the figures from the list row, and there is no rate to name, so
+        // the row is the invoice's identity and a 0% line.
+        return vec![TaxGroup {
+            rate: "0%".to_string(),
+            amount: 0.0,
+            tax: 0.0,
+        }];
+    };
+    let lines: Vec<&DetailItem> = detail
+        .items
+        .iter()
+        .filter(|item| !(item.kind == 4 && item.amount == 0.0 && item.tax == 0.0))
+        .collect();
+
+    let mut item_groups: Vec<TaxGroup> = Vec::new();
+    for item in &lines {
+        let rate = display_rate(&item.tax_label());
+        let key = rate_key(&rate);
+        // A discount or a credit note leaves the invoice's total in the negative,
+        // and the group it lands in has to carry that sign.
+        let is_discount = item.kind == 3 || item.amount < 0.0 || item.tax < 0.0;
+        let amount = if is_discount {
+            -item.amount.abs()
+        } else {
+            item.amount.abs()
+        };
+        let fraction = item.rate();
+        let tax = if item.tax != 0.0 {
+            if is_discount {
+                -item.tax.abs()
+            } else {
+                item.tax.abs()
+            }
+        } else if fraction > 0.0 && amount != 0.0 {
+            (amount * fraction).round()
+        } else {
+            0.0
+        };
+        match item_groups
+            .iter_mut()
+            .find(|group| rate_key(&group.rate) == key)
+        {
+            Some(group) => {
+                group.amount += amount;
+                group.tax += tax;
+            }
+            None => item_groups.push(TaxGroup { rate, amount, tax }),
+        }
+    }
+
+    let stated = |group: &TaxGroup| group.tax != 0.0 || group.amount != 0.0;
+    let meaningful: Vec<&TaxGroup> = detail
+        .tax_groups
+        .iter()
+        .filter(|group| stated(group))
+        .collect();
+    let active: Vec<&TaxGroup> = if meaningful.is_empty() {
+        detail.tax_groups.iter().collect()
+    } else {
+        meaningful
+    };
+    let matches = |left: &str, right: &str| {
+        left == right || (left.starts_with("KHAC") && right.starts_with("KHAC"))
+    };
+    let unrepresented = active.iter().filter(|group| group.tax != 0.0).any(|group| {
+        let key = rate_key(&group.rate);
+        !item_groups
+            .iter()
+            .any(|item| matches(&key, &rate_key(&item.rate)))
+    });
+
+    if !item_groups.is_empty() && !unrepresented {
+        for group in item_groups.iter_mut() {
+            let key = rate_key(&group.rate);
+            let stated = active
+                .iter()
+                .find(|other| matches(&key, &rate_key(&other.rate)));
+            let Some(stated) = stated else {
+                if group.rate_fraction() > 0.0 {
+                    group.tax = (group.amount * group.rate_fraction()).round();
+                } else {
+                    group.tax = 0.0;
+                }
+                continue;
+            };
+            let rounded = (group.amount * group.rate_fraction()).round();
+            if (stated.amount - group.amount).abs() <= 1.0 {
+                group.tax = stated.tax;
+            } else if group.rate_fraction() > 0.0 {
+                if group.tax == 0.0 || (group.tax - rounded).abs() > 2.0 {
+                    group.tax = rounded;
+                }
+            } else {
+                group.tax = 0.0;
+            }
+        }
+        return item_groups;
+    }
+
+    invoice_groups(Some(detail))
+}
+
+/// `8%` and `8 %` are the same rate when grouping.
+fn rate_key(rate: &str) -> String {
+    rate.trim()
+        .to_uppercase()
+        .chars()
+        .filter(|character| character.is_alphanumeric() || "%.:-".contains(*character))
+        .collect()
+}
+
+impl TaxGroup {
+    /// The group's rate as a fraction (`0.08`).
+    fn rate_fraction(&self) -> f64 {
+        crate::domain::parse_tax_rate(&self.rate)
+    }
 }
 
 // ---------------------------------------------------------------------- writing
@@ -390,13 +876,16 @@ pub fn build(
     invoices: &[(Invoice, Option<InvoiceDetail>)],
     range: DateRange,
     sheets: &[ExportSheet],
+    company: &Company,
 ) -> Result<Vec<u8>, XlsxError> {
     let mut invoices = invoices.to_vec();
     invoices.sort_by(|left, right| {
-        (left.0.issued_on, &left.0.number).cmp(&(right.0.issued_on, &right.0.number))
+        let left_key = (left.0.issued_on, number_value(&left.0.number));
+        let right_key = (right.0.issued_on, number_value(&right.0.number));
+        left_key.cmp(&right_key)
     });
 
-    let tables: Vec<Table> = tables(&invoices, sheets);
+    let tables: Vec<Table> = tables(&invoices, sheets, company);
     let mut workbook = Workbook::new();
     for table in &tables {
         write_table(&mut workbook, table, range)?;
@@ -404,9 +893,19 @@ pub fn build(
     workbook.save_to_buffer()
 }
 
+/// The invoice number as a number, which is how the old app ordered same-day
+/// invoices (`00000179` and `179` are the same invoice).
+fn number_value(number: &str) -> i64 {
+    number.trim().parse().unwrap_or(i64::MAX)
+}
+
 /// The chosen sheets, in the order the old app wrote them. An empty selection
 /// still writes the invoice list, so an export is never an empty file.
-pub fn tables(invoices: &[(Invoice, Option<InvoiceDetail>)], sheets: &[ExportSheet]) -> Vec<Table> {
+pub fn tables(
+    invoices: &[(Invoice, Option<InvoiceDetail>)],
+    sheets: &[ExportSheet],
+    company: &Company,
+) -> Vec<Table> {
     let wanted = |sheet: ExportSheet| sheets.is_empty() || sheets.contains(&sheet);
     let mut tables = Vec::new();
     if wanted(ExportSheet::InvoiceDetail) {
@@ -414,18 +913,28 @@ pub fn tables(invoices: &[(Invoice, Option<InvoiceDetail>)], sheets: &[ExportShe
             name: ExportSheet::InvoiceDetail.sheet_name(),
             title: DETAIL_TITLE,
             header: &DETAIL_HEADER,
-            rows: detail_rows(invoices),
+            rows: detail_rows(invoices, company),
             money: &DETAIL_MONEY,
+            totals: &DETAIL_TOTALS,
             centered: &DETAIL_CENTERED,
         });
     }
     if wanted(ExportSheet::InvoiceList) {
+        // The party columns are named after the side being exported.
+        let purchased = invoices
+            .first()
+            .is_none_or(|(invoice, _)| invoice.side == InvoiceSide::Purchase);
         tables.push(Table {
             name: ExportSheet::InvoiceList.sheet_name(),
             title: SUMMARY_TITLE,
-            header: &SUMMARY_HEADER,
-            rows: summary_rows(invoices),
+            header: if purchased {
+                &SUMMARY_HEADER_PURCHASE
+            } else {
+                &SUMMARY_HEADER_SOLD
+            },
+            rows: summary_rows(invoices, company),
             money: &SUMMARY_MONEY,
+            totals: &SUMMARY_MONEY,
             centered: &SUMMARY_CENTERED,
         });
     }
@@ -434,8 +943,9 @@ pub fn tables(invoices: &[(Invoice, Option<InvoiceDetail>)], sheets: &[ExportShe
             name: ExportSheet::ProductList.sheet_name(),
             title: PRODUCT_TITLE,
             header: &PRODUCT_HEADER,
-            rows: product_rows(invoices),
+            rows: product_rows(invoices, company),
             money: &PRODUCT_MONEY,
+            totals: &PRODUCT_MONEY,
             centered: &PRODUCT_CENTERED,
         });
     }
@@ -444,8 +954,9 @@ pub fn tables(invoices: &[(Invoice, Option<InvoiceDetail>)], sheets: &[ExportShe
             name: ExportSheet::VatSummary.sheet_name(),
             title: VAT_TITLE,
             header: &VAT_HEADER,
-            rows: vat_rows(invoices),
+            rows: vat_rows(invoices, company),
             money: &VAT_MONEY,
+            totals: &VAT_MONEY,
             centered: &VAT_CENTERED,
         });
     }
@@ -474,6 +985,10 @@ fn write_table(workbook: &mut Workbook, table: &Table, range: DateRange) -> Resu
     let centered = Format::new()
         .set_border(FormatBorder::Thin)
         .set_align(FormatAlign::Center);
+    let date = Format::new()
+        .set_border(FormatBorder::Thin)
+        .set_align(FormatAlign::Center)
+        .set_num_format("dd/mm/yyyy");
     let money = Format::new()
         .set_border(FormatBorder::Thin)
         .set_num_format("#,##0");
@@ -482,12 +997,14 @@ fn write_table(workbook: &mut Workbook, table: &Table, range: DateRange) -> Resu
         .set_border(FormatBorder::Thin)
         .set_num_format("#,##0");
 
-    let last = (table.header.len() - 1) as u16;
-    sheet.merge_range(0, 0, 0, last, table.title, &title)?;
+    // Rows 2 and 3 hold the title and the period, above the header, and the old
+    // app spanned them over the first ten columns only.
+    let last = (table.header.len().min(10) - 1) as u16;
+    sheet.merge_range(1, 0, 1, last, table.title, &title)?;
     sheet.merge_range(
-        1,
+        2,
         0,
-        1,
+        2,
         last,
         &format!(
             "Từ ngày {} đến ngày {}",
@@ -511,32 +1028,48 @@ fn write_table(workbook: &mut Workbook, table: &Table, range: DateRange) -> Resu
 
     for (offset, row) in table.rows.iter().enumerate() {
         let index = (offset + 4) as u32;
-        for (column, cell) in row.iter().enumerate() {
+        // Written per header column, not per row cell, so a row shorter than its
+        // header still gets its grid: an empty cell is written blank with the
+        // column's format, otherwise it would have no border.
+        for column in 0..table.header.len() {
             let column16 = column as u16;
-            match cell {
-                Cell::Empty => {}
+            let format = if table.money.contains(&column) {
+                &money
+            } else if table.centered.contains(&column) {
+                &centered
+            } else {
+                &text
+            };
+            match row.get(column).unwrap_or(&Cell::Empty) {
+                Cell::Empty => {
+                    sheet.write_blank(index, column16, format)?;
+                }
                 Cell::Text(value) => {
-                    let format = if table.centered.contains(&column) {
-                        &centered
-                    } else {
-                        &text
-                    };
                     sheet.write_string_with_format(index, column16, value, format)?;
                 }
                 Cell::Money(value) => {
-                    sheet.write_number_with_format(index, column16, *value, &money)?;
+                    sheet.write_number_with_format(index, column16, *value, format)?;
                 }
                 Cell::Number(value) => {
-                    sheet.write_number_with_format(index, column16, *value, &centered)?;
+                    sheet.write_number_with_format(index, column16, *value, format)?;
+                }
+                Cell::Date(value) => {
+                    sheet.write_number_with_format(index, column16, serial(*value), &date)?;
                 }
             }
         }
     }
 
     let totals_row = (table.rows.len() + 4) as u32;
-    if !table.money.is_empty() {
-        sheet.write_string_with_format(totals_row, 0, "TỔNG CỘNG", &total)?;
-        for column in table.money {
+    if !table.totals.is_empty() {
+        for column in 0..table.header.len() {
+            if column == 0 {
+                sheet.write_string_with_format(totals_row, 0, "TỔNG CỘNG", &total)?;
+            } else {
+                sheet.write_blank(totals_row, column as u16, &total)?;
+            }
+        }
+        for column in table.totals {
             let sum: f64 = table
                 .rows
                 .iter()
@@ -561,83 +1094,58 @@ fn write_table(workbook: &mut Workbook, table: &Table, range: DateRange) -> Resu
     Ok(())
 }
 
-// ------------------------------------------------------------------------ bits
-
-struct Parties {
-    seller_tax_code: String,
-    seller_name: String,
-    seller_address: String,
-    buyer_tax_code: String,
-    buyer_name: String,
-    buyer_address: String,
-    /// The other side of the trade: the seller in a purchase book, the buyer in
-    /// a sold one.
-    counterparty_tax_code: String,
-    counterparty_name: String,
+/// A date as a spreadsheet serial number, counting days from 1899-12-30.
+fn serial(day: NaiveDate) -> f64 {
+    let epoch = NaiveDate::from_ymd_opt(1899, 12, 30).expect("the spreadsheet epoch");
+    (day - epoch).num_days() as f64
 }
 
-/// Both parties of one invoice: the stored detail knows them, a row without one
-/// falls back to what the list itself carried.
-fn parties(invoice: &Invoice, detail: Option<&InvoiceDetail>) -> Parties {
-    let pick = |value: Option<String>, fallback: &str| {
-        value
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| fallback.to_string())
-    };
-    let seller_name = pick(
-        detail.map(|detail| detail.seller.name.clone()),
-        match invoice.side {
-            InvoiceSide::Purchase => &invoice.partner_name,
-            InvoiceSide::Sold => "",
-        },
-    );
-    let buyer_name = pick(
-        detail.map(|detail| detail.buyer.name.clone()),
-        match invoice.side {
-            InvoiceSide::Sold => &invoice.partner_name,
-            InvoiceSide::Purchase => "",
-        },
-    );
-    let (counterparty_tax_code, counterparty_name) = match invoice.side {
-        InvoiceSide::Purchase => (invoice.seller_tax_code.clone(), seller_name.clone()),
-        InvoiceSide::Sold => (invoice.partner_tax_code.clone(), buyer_name.clone()),
-    };
+/// `dd/mm/yyyy` for text cells that carry a date.
+fn day_text(day: NaiveDate) -> String {
+    day.format("%d/%m/%Y").to_string()
+}
 
-    Parties {
-        seller_tax_code: invoice.seller_tax_code.clone(),
-        seller_name,
-        seller_address: pick(detail.map(|detail| detail.seller.address.clone()), ""),
-        buyer_tax_code: pick(
-            detail.map(|detail| detail.buyer.tax_code.clone()),
-            match invoice.side {
-                InvoiceSide::Sold => &invoice.partner_tax_code,
-                InvoiceSide::Purchase => "",
-            },
-        ),
-        buyer_name,
-        buyer_address: pick(detail.map(|detail| detail.buyer.address.clone()), ""),
-        counterparty_tax_code,
-        counterparty_name,
+fn text(value: &str) -> Cell {
+    if value.is_empty() {
+        Cell::Empty
+    } else {
+        Cell::Text(value.to_string())
     }
 }
 
-fn discount(detail: &InvoiceDetail) -> f64 {
-    detail.items.iter().map(|item| item.discount).sum()
+fn money(value: Option<f64>) -> Cell {
+    value.map(Cell::Money).unwrap_or(Cell::Empty)
 }
 
-fn currency(detail: Option<&InvoiceDetail>) -> String {
-    detail
-        .map(|detail| detail.currency.clone())
-        .filter(|currency| !currency.is_empty())
-        .unwrap_or_else(|| "VND".into())
+/// A printed code that is really a number (`1` for mẫu số 01) goes in as a
+/// number, which is how the old app wrote it.
+fn number_or_blank(value: &str) -> Cell {
+    match value.trim().parse::<f64>() {
+        Ok(number) => Cell::Number(number),
+        Err(_) => text(value),
+    }
+}
+
+/// A discount line is negative on the invoice; it is written with its sign.
+fn signed(kind: u32, value: f64) -> f64 {
+    if kind == 3 { -value } else { value }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, build, detail_rows, product_rows, summary_rows, tables, vat_rows};
+    use super::{
+        Cell, DETAIL_HEADER, build, detail_rows, product_rows, summary_rows, tables, vat_rows,
+    };
     use crate::application::ExportSheet;
-    use crate::domain::{DateRange, Invoice, InvoiceDetail, InvoiceSide, InvoiceStatus};
+    use crate::domain::{Company, DateRange, Invoice, InvoiceDetail, InvoiceSide, InvoiceStatus};
     use chrono::NaiveDate;
+
+    /// The exporting company: the invoice's own side.
+    fn company() -> Company {
+        let mut company = Company::new("c1", "CÔNG TY BÁN");
+        company.settings.tax_code = "0106180909".into();
+        company
+    }
 
     fn invoice(number: &str) -> Invoice {
         Invoice {
@@ -663,8 +1171,8 @@ mod tests {
             r#"{"shdon": 783, "khhdon": "C26TLV", "nbmst": "0106180909",
                 "nbten": "CÔNG TY BÁN", "nbdchi": "Hà Nội",
                 "nmmst": "2803238388", "nmten": "CÔNG TY MUA", "nmdchi": "Thanh Hóa",
-                "tdlap": "2026-08-14T00:00:00Z",
-                "tgtcthue": 1111111, "tgtthue": 88889, "tgtttbso": 1200000,
+                "tdlap": "2026-08-13T17:00:00Z", "ttxly": 5, "tgia": 1,
+                "tgtcthue": 1111111, "ttcktmai": 0, "tgtthue": 88889, "tgtttbso": 1200000,
                 "hdhhdvu": [
                     {"stt": 1, "ten": "A", "dvtinh": "Gói", "sluong": 1, "dgia": 1111111,
                      "ltsuat": "8%", "thtien": 1111111, "tthue": 88889, "stckhau": 0},
@@ -677,60 +1185,74 @@ mod tests {
 
     #[test]
     fn the_detail_sheet_writes_the_invoice_once_per_invoice() {
-        let rows = detail_rows(&[(invoice("783"), Some(detail()))]);
+        let rows = detail_rows(&[(invoice("783"), Some(detail()))], &company());
         assert_eq!(rows.len(), 2, "one row per item");
-        assert_eq!(rows[0][3], Cell::Text("783".into()));
+        assert_eq!(rows[0][3], Cell::Text("00000783".into()));
         assert_eq!(rows[0][6], Cell::Text("CÔNG TY BÁN".into()));
         assert_eq!(rows[0][11], Cell::Money(1_111_111.));
+        assert_eq!(rows[0][19], Cell::Text("Đã cấp mã hóa đơn".into()));
         assert_eq!(rows[1][3], Cell::Empty, "the invoice is not repeated");
         assert_eq!(rows[1][23], Cell::Text("B".into()));
         assert_eq!(rows[1][28], Cell::Money(1000.));
+        // The lines are moved to add up to the invoice's own tax summary, so the
+        // 80 written on the second line lands where the invoice says it does.
+        assert_eq!(rows[1][29], Cell::Money(0.));
     }
 
     #[test]
     fn the_summary_sheet_has_one_row_and_the_first_line_as_its_note() {
-        let rows = summary_rows(&[(invoice("783"), Some(detail()))]);
+        let rows = summary_rows(&[(invoice("783"), Some(detail()))], &company());
         assert_eq!(rows.len(), 1);
-        assert!(matches!(&rows[0][0], Cell::Text(value) if value.ends_with("783-0106180909")));
+        assert!(
+            matches!(&rows[0][0], Cell::Text(value) if value.ends_with("00000783-0106180909")),
+            "date - number - tax code: {:?}",
+            rows[0][0]
+        );
         assert_eq!(rows[0][13], Cell::Text("A".into()), "the note is item 1");
         assert_eq!(rows[0][9], Cell::Money(1_200_000.));
     }
 
     #[test]
     fn the_product_sheet_is_one_row_per_line_with_the_invoice_repeated() {
-        let rows = product_rows(&[(invoice("783"), Some(detail()))]);
+        let rows = product_rows(&[(invoice("783"), Some(detail()))], &company());
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0][3], Cell::Text("783".into()));
-        assert_eq!(rows[1][3], Cell::Text("783".into()), "repeated here");
-        assert_eq!(rows[1][15], Cell::Text("B".into()));
+        assert_eq!(rows[0][3], Cell::Text("00000783".into()));
+        assert_eq!(rows[1][3], Cell::Text("00000783".into()), "repeated here");
+        assert_eq!(rows[1][18], Cell::Text("B".into()));
         // An invoice without a detail contributes no products.
-        assert!(product_rows(&[(invoice("42"), None)]).is_empty());
+        assert!(product_rows(&[(invoice("42"), None)], &company()).is_empty());
     }
 
     #[test]
     fn the_vat_sheet_is_one_row_per_rate() {
-        let rows = vat_rows(&[(invoice("783"), Some(detail()))]);
+        let rows = vat_rows(&[(invoice("783"), Some(detail()))], &company());
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][13], Cell::Text("8%".into()));
-        assert_eq!(rows[0][14], Cell::Money(1_111_111.));
+        assert_eq!(rows[0][16], Cell::Text("8%".into()));
+        // The lines' own amounts are kept, and their tax is recomputed because
+        // they do not add up to the invoice's summary line.
+        assert_eq!(rows[0][17], Cell::Money(1_112_111.));
+        assert_eq!(rows[0][18], Cell::Money(88_969.));
 
-        // A row without a tax breakdown still gets its totals.
-        let rows = vat_rows(&[(invoice("42"), None)]);
+        // A row without a detail still gets one line, with nothing to report.
+        let rows = vat_rows(&[(invoice("42"), None)], &company());
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][16], Cell::Empty);
+        assert_eq!(rows[0][16], Cell::Text("0%".into()));
     }
 
     #[test]
     fn only_the_chosen_sheets_are_built() {
         let pairs = [(invoice("783"), Some(detail()))];
-        assert_eq!(tables(&pairs, &ExportSheet::ALL).len(), 4);
-        assert_eq!(tables(&pairs, &[ExportSheet::InvoiceList]).len(), 1);
+        assert_eq!(tables(&pairs, &ExportSheet::ALL, &company()).len(), 4);
         assert_eq!(
-            tables(&pairs, &[ExportSheet::InvoiceList])[0].name,
+            tables(&pairs, &[ExportSheet::InvoiceList], &company()).len(),
+            1
+        );
+        assert_eq!(
+            tables(&pairs, &[ExportSheet::InvoiceList], &company())[0].name,
             "Tong Hop HD"
         );
         // Nothing chosen means the invoice list, never an empty workbook.
-        assert_eq!(tables(&pairs, &[]).len(), 4);
+        assert_eq!(tables(&pairs, &[], &company()).len(), 4);
     }
 
     #[test]
@@ -743,9 +1265,48 @@ mod tests {
             &[(invoice("783"), Some(detail()))],
             range,
             &ExportSheet::ALL,
+            &company(),
         )
         .expect("workbook");
         assert!(bytes.starts_with(b"PK"), "xlsx is a zip");
         assert!(bytes.len() > 8_000, "four sheets, not one empty file");
+    }
+
+    /// A cell a row leaves empty must still be written, or it has no border and
+    /// the sheet's grid is full of holes.
+    #[test]
+    fn every_data_cell_is_written_even_when_empty() {
+        use std::io::Read;
+
+        let range = DateRange::new(
+            NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 8, 31).unwrap(),
+        );
+        let bytes = build(
+            &[(invoice("783"), Some(detail()))],
+            range,
+            &[ExportSheet::InvoiceDetail],
+            &company(),
+        )
+        .expect("workbook");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip");
+        let mut xml = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .expect("detail sheet")
+            .read_to_string(&mut xml)
+            .expect("xml");
+
+        let row = |number: &str| {
+            xml.split(&format!("<row r=\"{number}\""))
+                .nth(1)
+                .and_then(|row| row.split("</row>").next())
+                .expect("row")
+                .to_string()
+        };
+        // Row 6 is the invoice's second line: the identity columns are empty
+        // there, and row 7 is the total, which is only summed in money columns.
+        assert_eq!(row("6").matches("<c ").count(), DETAIL_HEADER.len());
+        assert_eq!(row("7").matches("<c ").count(), DETAIL_HEADER.len());
     }
 }
