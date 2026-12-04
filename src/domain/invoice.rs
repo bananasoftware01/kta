@@ -56,6 +56,10 @@ pub struct Invoice {
     /// The invoice's detail (line items) is on disk. A read-side projection of
     /// the detail store, never written together with the row.
     pub detail_loaded: bool,
+    /// Where the original file sits, relative to the file store root. Also a
+    /// read-side projection: the file is the record, this is how the table
+    /// reaches it.
+    pub file_path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

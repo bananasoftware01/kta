@@ -200,7 +200,6 @@ impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = cx.entity();
         let companies = self.companies.clone();
-
         v_flex()
             .size_full()
             .child(

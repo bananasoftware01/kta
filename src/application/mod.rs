@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::NaiveDateTime;
 
 use crate::domain::{
-    Company, CompanyItem, CompanyItemKind, DateRange, Document, Invoice, InvoiceSide,
-    InvoiceStatus, RangeCoverage,
+    Company, CompanyItem, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail,
+    InvoiceSide, InvoiceStatus, RangeCoverage,
 };
 
 /// Why a port call failed. Adapters map their own errors into this.
@@ -79,6 +80,77 @@ pub trait InvoiceRepository {
     fn count_side(&self, company_id: &str, side: InvoiceSide) -> RepositoryResult<usize>;
     /// Rows, filtered totals, and how much of the range this book has locally.
     fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage>;
+    /// One invoice's stored detail JSON, or `None` when it has not been read.
+    fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>>;
+    /// Every row one filter matches, for an export. Unlike `query`, nothing is
+    /// capped, so the file holds everything the tab's filter covers.
+    fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>>;
+}
+
+/// One sheet of an Excel export. The names are the old app's `excelOptions`,
+/// kept in the same vocabulary so the two read the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportSheet {
+    /// `Hoa don Chi tiet SP` — one row per invoice line.
+    InvoiceDetail,
+    /// `Tong Hop HD` — one row per invoice.
+    InvoiceList,
+    /// `DS san pham` — every line, invoice repeated.
+    ProductList,
+    /// `Bang ke VAT` — one row per invoice and tax rate.
+    VatSummary,
+}
+
+impl ExportSheet {
+    /// In the order the old app listed them.
+    pub const ALL: [Self; 4] = [
+        Self::InvoiceDetail,
+        Self::InvoiceList,
+        Self::ProductList,
+        Self::VatSummary,
+    ];
+
+    /// The label the old app used, so the option reads the same here.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InvoiceDetail => "Chi tiết sản phẩm",
+            Self::InvoiceList => "DS hóa đơn",
+            Self::ProductList => "DS sản phẩm",
+            Self::VatSummary => "Bảng kê VAT",
+        }
+    }
+
+    /// The sheet it writes.
+    pub fn sheet_name(self) -> &'static str {
+        match self {
+            Self::InvoiceDetail => "Hoa don Chi tiet SP",
+            Self::InvoiceList => "Tong Hop HD",
+            Self::ProductList => "DS san pham",
+            Self::VatSummary => "Bang ke VAT",
+        }
+    }
+
+    /// Whether the sheet is empty without an invoice's stored detail, which is
+    /// what the dialog warns about.
+    pub fn needs_detail(self) -> bool {
+        matches!(
+            self,
+            Self::InvoiceDetail | Self::ProductList | Self::VatSummary
+        )
+    }
+}
+
+/// Port for writing an Excel file. Implemented by the infrastructure layer, so
+/// the presentation layer never touches a spreadsheet library.
+pub trait ExcelExport: Send + Sync {
+    /// The workbook for one filtered list, holding only `sheets`, with whatever
+    /// details are stored for those invoices.
+    fn workbook(
+        &self,
+        invoices: &[(Invoice, Option<InvoiceDetail>)],
+        range: DateRange,
+        sheets: &[ExportSheet],
+    ) -> RepositoryResult<Vec<u8>>;
 }
 
 /// Port for a company's documents. `list` is only called when a tab opens.
@@ -180,7 +252,7 @@ pub trait InvoiceSync {
     ) -> RepositoryResult<RangeFetch>;
 
     /// Reads the details (line items) of one book's invoices in `range` that have
-    /// none yet.
+    /// none yet, or of the single invoice `only` names.
     ///
     /// One invoice at a time: the detail endpoint is the slowest one the portal
     /// serves. `stop` is checked between invoices, so a new read or a closed app
@@ -190,6 +262,7 @@ pub trait InvoiceSync {
         company: &Company,
         side: InvoiceSide,
         range: DateRange,
+        only: Option<&str>,
         progress: &FetchProgress,
         stop: &std::sync::atomic::AtomicBool,
     ) -> RepositoryResult<usize>;
@@ -335,6 +408,31 @@ impl Workspace {
         self.error.as_ref()
     }
 
+    /// One invoice's stored detail, for the detail view.
+    pub fn invoice_detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
+        self.invoice_repo.detail(invoice_id)
+    }
+
+    /// Every row one filter matches, for an export.
+    pub fn all_invoices(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
+        self.invoice_repo.all(query)
+    }
+
+    /// The stored details of `invoices`, parsed and keyed by invoice id.
+    pub fn invoice_details(&self, invoices: &[Invoice]) -> HashMap<String, InvoiceDetail> {
+        invoices
+            .iter()
+            .filter_map(|invoice| {
+                self.invoice_repo
+                    .detail(&invoice.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|json| InvoiceDetail::from_json(&json))
+                    .map(|detail| (invoice.id.clone(), detail))
+            })
+            .collect()
+    }
+
     /// One filtered page of a company's invoices, with the coverage of its range.
     /// Called when a tab opens and again whenever its period or filter changes.
     pub fn query_invoices(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
@@ -382,6 +480,12 @@ mod tests {
         }
         fn count_side(&self, _: &str, _: InvoiceSide) -> RepositoryResult<usize> {
             Ok(0)
+        }
+        fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
+            Ok(None)
+        }
+        fn all(&self, _: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
+            Ok(Vec::new())
         }
         fn query(&self, _: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
             if self.fail {

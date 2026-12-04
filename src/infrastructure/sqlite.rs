@@ -22,7 +22,7 @@ use crate::domain::{
 
 /// Schema version. `PRAGMA user_version` tracks it, and `migrate` upgrades
 /// what an older install left behind.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Hard cap on the rows one tab draws. The table is virtualized, so this is
 /// about memory and query time, not rendering; the header still reports the
@@ -66,6 +66,17 @@ CREATE TABLE IF NOT EXISTS invoice_details (
     data       TEXT NOT NULL,
     at         TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS invoice_files (
+    invoice_id TEXT PRIMARY KEY,
+    company_id TEXT NOT NULL,
+    side       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    sha256     TEXT NOT NULL,
+    bytes      INTEGER NOT NULL,
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS invoice_files_by_company ON invoice_files (company_id, side);
 CREATE TABLE IF NOT EXISTS invoice_coverage (
     company_id TEXT NOT NULL,
     side       TEXT NOT NULL,
@@ -78,7 +89,8 @@ CREATE TABLE IF NOT EXISTS invoice_coverage (
 /// Timestamp format for stored dates, shared by every table.
 const TIME: &str = "%Y-%m-%dT%H:%M:%S";
 
-/// What the detail endpoint needs to identify one invoice again.
+/// What the detail and XML endpoints need to identify one invoice again, plus
+/// the facts the file layout needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDetail {
     pub invoice_id: String,
@@ -86,6 +98,26 @@ pub struct PendingDetail {
     pub symbol: String,
     pub number: String,
     pub symbol_template: String,
+    pub issued_on: NaiveDate,
+    /// The portal's JSON detail is already stored for this row.
+    pub has_detail: bool,
+}
+
+/// One row of the file index: where an invoice's bytes live and what they are.
+#[derive(Clone, Debug)]
+pub struct InvoiceFile {
+    pub invoice_id: String,
+    pub company_id: String,
+    pub side: InvoiceSide,
+    /// `xml` for the portal's original, `json` when the portal has no original
+    /// and the JSON detail is the only record. Derived files are never indexed
+    /// with either of those two.
+    pub kind: String,
+    /// Relative to the file store root.
+    pub path: String,
+    pub sha256: String,
+    pub bytes: i64,
+    pub at: NaiveDateTime,
 }
 
 #[derive(Clone)]
@@ -218,8 +250,9 @@ impl SqliteRepository {
         Ok(())
     }
 
-    /// Invoices of `range` whose detail is still missing, newest first.
-    pub fn pending_details(
+    /// Invoices of `range` with no file on disk yet, newest first. A row that
+    /// has its JSON detail but no file only needs the XML.
+    pub fn pending_files(
         &self,
         company_id: &str,
         side: InvoiceSide,
@@ -228,10 +261,12 @@ impl SqliteRepository {
         let connection = self.connection()?;
         let mut statement = connection
             .prepare(
-                "SELECT i.id, i.seller_tax_code, i.symbol, i.number, i.symbol_template
+                "SELECT i.id, i.seller_tax_code, i.symbol, i.number, i.symbol_template,
+                        i.issued_on,
+                        EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id)
                  FROM invoices i
                  WHERE i.company_id = ?1 AND i.side = ?2 AND i.issued_on BETWEEN ?3 AND ?4
-                   AND NOT EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id)
+                   AND NOT EXISTS (SELECT 1 FROM invoice_files f WHERE f.invoice_id = i.id)
                  ORDER BY i.issued_on DESC, i.rowid DESC",
             )
             .map_err(sql_error)?;
@@ -250,6 +285,9 @@ impl SqliteRepository {
                         symbol: row.get(2)?,
                         number: row.get(3)?,
                         symbol_template: row.get(4)?,
+                        issued_on: NaiveDate::parse_from_str(&row.get::<_, String>(5)?, "%Y-%m-%d")
+                            .unwrap_or_default(),
+                        has_detail: row.get(6)?,
                     })
                 },
             )
@@ -278,7 +316,63 @@ impl SqliteRepository {
         Ok(())
     }
 
-    pub fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
+    /// Indexes one file. Writing it twice keeps one row.
+    pub fn save_file(&self, file: &InvoiceFile) -> RepositoryResult<()> {
+        self.connection()?
+            .execute(
+                "INSERT INTO invoice_files (invoice_id, company_id, side, kind, path, sha256, bytes, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(invoice_id) DO UPDATE SET
+                    kind = excluded.kind, path = excluded.path, sha256 = excluded.sha256,
+                    bytes = excluded.bytes, at = excluded.at",
+                params![
+                    file.invoice_id,
+                    file.company_id,
+                    file.side.as_str(),
+                    file.kind,
+                    file.path,
+                    file.sha256,
+                    file.bytes,
+                    file.at.format(TIME).to_string(),
+                ],
+            )
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
+    /// Every indexed file of one company, for the startup check.
+    pub fn files_of(&self, company_id: &str) -> RepositoryResult<Vec<InvoiceFile>> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT invoice_id, company_id, side, kind, path, sha256, bytes, at
+                 FROM invoice_files WHERE company_id = ?1",
+            )
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map(params![company_id], |row| {
+                Ok(InvoiceFile {
+                    invoice_id: row.get(0)?,
+                    company_id: row.get(1)?,
+                    side: InvoiceSide::parse(&row.get::<_, String>(2)?)
+                        .unwrap_or(InvoiceSide::Purchase),
+                    kind: row.get(3)?,
+                    path: row.get(4)?,
+                    sha256: row.get(5)?,
+                    bytes: row.get(6)?,
+                    at: NaiveDateTime::parse_from_str(&row.get::<_, String>(7)?, TIME)
+                        .unwrap_or_default(),
+                })
+            })
+            .map_err(sql_error)?;
+        let mut files = Vec::new();
+        for row in rows {
+            files.push(row.map_err(sql_error)?);
+        }
+        Ok(files)
+    }
+
+    pub fn detail_json(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
         self.connection()?
             .query_row(
                 "SELECT data FROM invoice_details WHERE invoice_id = ?1",
@@ -384,6 +478,74 @@ impl SqliteRepository {
             .map_err(sql_error)?;
         Ok(connection)
     }
+
+    fn select(
+        &self,
+        filter: &str,
+        values: Vec<Value>,
+        company_id: &str,
+        limit: Option<usize>,
+    ) -> RepositoryResult<Vec<Invoice>> {
+        let connection = self.connection()?;
+        let limit = limit
+            .map(|limit| format!(" LIMIT {limit}"))
+            .unwrap_or_default();
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT i.id, i.side, i.number, i.symbol, i.symbol_template, i.seller_tax_code,
+                        i.issued_on, i.partner_name, i.partner_tax_code, i.status, i.total_vnd,
+                        EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id),
+                        f.path
+                 FROM invoices i
+                 LEFT JOIN invoice_files f ON f.invoice_id = i.id
+                 WHERE {filter}
+                 ORDER BY i.issued_on DESC, i.rowid DESC{limit}"
+            ))
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map(params_from_iter(values), |row| {
+                Ok(RawInvoice {
+                    id: row.get(0)?,
+                    side: row.get(1)?,
+                    number: row.get(2)?,
+                    symbol: row.get(3)?,
+                    symbol_template: row.get(4)?,
+                    seller_tax_code: row.get(5)?,
+                    issued_on: row.get(6)?,
+                    partner_name: row.get(7)?,
+                    partner_tax_code: row.get(8)?,
+                    status: row.get(9)?,
+                    total_vnd: row.get(10)?,
+                    detail_loaded: row.get(11)?,
+                    file_path: row.get(12)?,
+                })
+            })
+            .map_err(sql_error)?;
+
+        let mut invoices = Vec::new();
+        for row in rows {
+            let row = row.map_err(sql_error)?;
+            invoices.push(Invoice {
+                id: row.id,
+                company_id: company_id.to_string(),
+                side: InvoiceSide::parse(&row.side).unwrap_or(InvoiceSide::Purchase),
+                number: row.number,
+                symbol: row.symbol,
+                symbol_template: row.symbol_template,
+                seller_tax_code: row.seller_tax_code,
+                issued_on: NaiveDate::parse_from_str(&row.issued_on, "%Y-%m-%d").map_err(
+                    |error| RepositoryError(format!("Ngày lập hóa đơn không đọc được: {error}")),
+                )?,
+                partner_name: row.partner_name,
+                partner_tax_code: row.partner_tax_code,
+                status: InvoiceStatus::parse(&row.status).unwrap_or(InvoiceStatus::New),
+                total_vnd: row.total_vnd.max(0) as u64,
+                detail_loaded: row.detail_loaded,
+                file_path: row.file_path,
+            });
+        }
+        Ok(invoices)
+    }
 }
 
 impl CompanyRepository for SqliteRepository {
@@ -451,41 +613,18 @@ impl InvoiceRepository for SqliteRepository {
 
     /// Filters in SQL: the totals cover every matching row, the rows themselves
     /// stop at `MAX_ROWS`.
+    fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
+        self.detail_json(invoice_id)
+    }
+
+    fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
+        let (filter, values) = invoice_filter(query);
+        self.select(&filter, values, &query.company_id, None)
+    }
+
     fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
         let connection = self.connection()?;
-        let mut conditions = vec!["i.company_id = ?".to_string()];
-        let mut values = vec![Value::Text(query.company_id.clone())];
-
-        conditions.push("i.issued_on BETWEEN ? AND ?".into());
-        values.push(Value::Text(RangeCoverage::day_key(query.range.from)));
-        values.push(Value::Text(RangeCoverage::day_key(query.range.to)));
-        if !query.sides.is_empty() {
-            conditions.push(format!("i.side IN ({})", placeholders(query.sides.len())));
-            values.extend(
-                query
-                    .sides
-                    .iter()
-                    .map(|side| Value::Text(side.as_str().to_string())),
-            );
-        }
-        if !query.statuses.is_empty() {
-            conditions.push(format!(
-                "status IN ({})",
-                placeholders(query.statuses.len())
-            ));
-            values.extend(
-                query
-                    .statuses
-                    .iter()
-                    .map(|status| Value::Text(status.as_str().to_string())),
-            );
-        }
-        let search = query.search.trim().to_lowercase();
-        if !search.is_empty() {
-            conditions.push("i.search_text LIKE ?".into());
-            values.push(Value::Text(format!("%{search}%")));
-        }
-        let filter = conditions.join(" AND ");
+        let (filter, values) = invoice_filter(query);
 
         let (total, total_vnd) = connection
             .query_row(
@@ -497,56 +636,7 @@ impl InvoiceRepository for SqliteRepository {
             )
             .map_err(sql_error)?;
 
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT i.id, i.side, i.number, i.symbol, i.symbol_template, i.seller_tax_code,
-                        i.issued_on, i.partner_name, i.partner_tax_code, i.status, i.total_vnd,
-                        EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id)
-                 FROM invoices i WHERE {filter}
-                 ORDER BY i.issued_on DESC, i.rowid DESC
-                 LIMIT {MAX_ROWS}"
-            ))
-            .map_err(sql_error)?;
-        let rows = statement
-            .query_map(params_from_iter(values), |row| {
-                Ok(RawInvoice {
-                    id: row.get(0)?,
-                    side: row.get(1)?,
-                    number: row.get(2)?,
-                    symbol: row.get(3)?,
-                    symbol_template: row.get(4)?,
-                    seller_tax_code: row.get(5)?,
-                    issued_on: row.get(6)?,
-                    partner_name: row.get(7)?,
-                    partner_tax_code: row.get(8)?,
-                    status: row.get(9)?,
-                    total_vnd: row.get(10)?,
-                    detail_loaded: row.get(11)?,
-                })
-            })
-            .map_err(sql_error)?;
-
-        let mut invoices = Vec::new();
-        for row in rows {
-            let row = row.map_err(sql_error)?;
-            invoices.push(Invoice {
-                id: row.id,
-                company_id: query.company_id.clone(),
-                side: InvoiceSide::parse(&row.side).unwrap_or(InvoiceSide::Purchase),
-                number: row.number,
-                symbol: row.symbol,
-                symbol_template: row.symbol_template,
-                seller_tax_code: row.seller_tax_code,
-                issued_on: NaiveDate::parse_from_str(&row.issued_on, "%Y-%m-%d").map_err(
-                    |error| RepositoryError(format!("Ngày lập hóa đơn không đọc được: {error}")),
-                )?,
-                partner_name: row.partner_name,
-                partner_tax_code: row.partner_tax_code,
-                status: InvoiceStatus::parse(&row.status).unwrap_or(InvoiceStatus::New),
-                total_vnd: row.total_vnd.max(0) as u64,
-                detail_loaded: row.detail_loaded,
-            });
-        }
+        let invoices = self.select(&filter, values, &query.company_id, Some(MAX_ROWS))?;
 
         let total = total.max(0) as usize;
         Ok(InvoicePage {
@@ -617,6 +707,45 @@ impl DocumentRepository for SqliteRepository {
 }
 
 /// `?` placeholders for an `IN` list.
+/// The `WHERE` clause and its values for one tab's filter, shared by the paged
+/// query and the export.
+fn invoice_filter(query: &InvoiceQuery) -> (String, Vec<Value>) {
+    let mut conditions = vec!["i.company_id = ?".to_string()];
+    let mut values = vec![Value::Text(query.company_id.clone())];
+
+    conditions.push("i.issued_on BETWEEN ? AND ?".into());
+    values.push(Value::Text(RangeCoverage::day_key(query.range.from)));
+    values.push(Value::Text(RangeCoverage::day_key(query.range.to)));
+    if !query.sides.is_empty() {
+        conditions.push(format!("i.side IN ({})", placeholders(query.sides.len())));
+        values.extend(
+            query
+                .sides
+                .iter()
+                .map(|side| Value::Text(side.as_str().to_string())),
+        );
+    }
+    if !query.statuses.is_empty() {
+        conditions.push(format!(
+            "status IN ({})",
+            placeholders(query.statuses.len())
+        ));
+        values.extend(
+            query
+                .statuses
+                .iter()
+                .map(|status| Value::Text(status.as_str().to_string())),
+        );
+    }
+    let search = query.search.trim().to_lowercase();
+    if !search.is_empty() {
+        conditions.push("i.search_text LIKE ?".into());
+        values.push(Value::Text(format!("%{search}%")));
+    }
+    let filter = conditions.join(" AND ");
+    (filter, values)
+}
+
 fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
 }
@@ -652,11 +781,12 @@ struct RawInvoice {
     status: String,
     total_vnd: i64,
     detail_loaded: bool,
+    file_path: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SqliteRepository;
+    use super::{InvoiceFile, SqliteRepository};
     use crate::application::{CompanyRepository, InvoiceQuery, InvoiceRepository, Workspace};
     use crate::domain::{Company, DateRange, DocumentType, Invoice, InvoiceSide, InvoiceStatus};
     use chrono::NaiveDate;
@@ -713,6 +843,7 @@ mod tests {
             symbol_template: "1".into(),
             seller_tax_code: "0109744141".into(),
             detail_loaded: false,
+            file_path: None,
             issued_on: date(day),
             partner_name: "CÔNG TY BÁN".into(),
             partner_tax_code: "0101248141".into(),
@@ -946,12 +1077,12 @@ mod tests {
 
         let pending = db
             .repository
-            .pending_details("c1", InvoiceSide::Purchase, march())
+            .pending_files("c1", InvoiceSide::Purchase, march())
             .expect("pending");
         assert_eq!(pending.len(), 1, "one book, one unanswered invoice");
         assert_eq!(
             db.repository
-                .pending_details("c1", InvoiceSide::Sold, march())
+                .pending_files("c1", InvoiceSide::Sold, march())
                 .unwrap()
                 .len(),
             1,
@@ -977,7 +1108,10 @@ mod tests {
             )
             .expect("detail saved");
         assert_eq!(
-            db.repository.detail(&first.invoice_id).unwrap().as_deref(),
+            db.repository
+                .detail_json(&first.invoice_id)
+                .unwrap()
+                .as_deref(),
             Some("{\"hdhhdvu\":[]}")
         );
         let page = db
@@ -992,24 +1126,56 @@ mod tests {
             1
         );
 
-        // The answered one is no longer queued for its book.
-        assert_eq!(
-            db.repository
-                .pending_details("c1", InvoiceSide::Purchase, march())
-                .unwrap()
-                .len(),
-            0
-        );
+        // The JSON is stored, so only the file is still queued.
+        let still_pending = db
+            .repository
+            .pending_files("c1", InvoiceSide::Purchase, march())
+            .unwrap();
+        assert_eq!(still_pending.len(), 1);
+        assert!(still_pending[0].has_detail, "the JSON is already stored");
+
+        // Once the file is indexed, the invoice is not queued again.
+        db.repository
+            .save_file(&InvoiceFile {
+                invoice_id: first.invoice_id.clone(),
+                company_id: "c1".into(),
+                side: InvoiceSide::Purchase,
+                kind: "xml".into(),
+                path: "c1/purchase/2025/03/k25tha-1.xml".into(),
+                sha256: "00".into(),
+                bytes: 42,
+                at: date(3).and_hms_opt(9, 0, 0).unwrap(),
+            })
+            .expect("file indexed");
         assert!(
             db.repository
-                .pending_details(
-                    "c1",
-                    InvoiceSide::Purchase,
-                    DateRange::new(date(1), date(1))
-                )
+                .pending_files("c1", InvoiceSide::Purchase, march())
                 .unwrap()
+                .is_empty()
+        );
+        let files = db.repository.files_of("c1").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "c1/purchase/2025/03/k25tha-1.xml");
+
+        // The table can reach the file: the path is a projection of the index,
+        // and a row without one says so.
+        let page = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .expect("query");
+        assert_eq!(
+            page.rows
                 .iter()
-                .all(|invoice| invoice.invoice_id != first.invoice_id)
+                .find(|invoice| invoice.id == first.invoice_id)
+                .and_then(|invoice| invoice.file_path.clone())
+                .as_deref(),
+            Some("c1/purchase/2025/03/k25tha-1.xml")
+        );
+        assert!(
+            page.rows
+                .iter()
+                .filter(|invoice| invoice.id != first.invoice_id)
+                .all(|invoice| invoice.file_path.is_none())
         );
     }
 

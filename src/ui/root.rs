@@ -7,25 +7,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::application::{
-    FetchProgress, InvoiceSync, RangeFetch, RepositoryError, RepositoryResult, Workspace,
-    WorkspaceTab,
+    ExcelExport, ExportSheet, FetchProgress, InvoiceSync, RangeFetch, RepositoryError,
+    RepositoryResult, Workspace, WorkspaceTab,
 };
-use crate::domain::{Company, CompanyItemKind, DateRange, InvoiceSide, Period};
+use crate::domain::{
+    Company, CompanyItemKind, DateRange, Invoice, InvoiceDetail, InvoiceSide, Period,
+};
+use chrono::Datelike as _;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dock::{
     DockArea, DockLayout, DockPlacement, DockSkin, PanelId, PanelStyle, panel_handle,
 };
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar};
 use gpui_kit::*;
 
 use crate::ui::company_dialog::open_company_dialog;
 use crate::ui::data_view::{
-    DataViewPanel, FetchRangeRequested, FetchState, FilterChanged, PanelActivated, PanelClosed,
-    ViewData,
+    DataViewPanel, DetailRequested, ExportRequested, FetchRangeRequested, FetchState,
+    FilterChanged, PanelActivated, PanelClosed, ViewData,
 };
+use crate::ui::detail_panel::{DetailActivated, DetailClosed, DetailState, InvoiceDetailPanel};
 use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
 };
+use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
+use crate::ui::status_bar::{StatusBar, ToggleExplorer, ToggleHistory};
 use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState, SyncLogPanel};
 
 pub struct Root {
@@ -33,7 +41,14 @@ pub struct Root {
     workspace: Workspace,
     /// Import port, shared with background sync runs.
     invoice_sync: Arc<dyn InvoiceSync + Send + Sync>,
+    /// Spreadsheet writer, supplied by the composition root.
+    excel: Option<Arc<dyn ExcelExport>>,
+    /// The sheets the last export asked for, offered again next time.
+    export_sheets: Vec<ExportSheet>,
     open_panels: HashMap<WorkspaceTab, Entity<DataViewPanel>>,
+    /// Open detail tabs, keyed by invoice id, so the same invoice is never
+    /// opened twice but several invoices can be.
+    detail_tabs: HashMap<String, Entity<InvoiceDetailPanel>>,
     explorer: Entity<ExplorerPanel>,
     /// Why the last company save failed, shown above the workspace.
     save_error: Option<RepositoryError>,
@@ -50,6 +65,11 @@ pub struct Root {
     /// What has been asked for, newest first, mirrored into the bottom dock.
     log: Vec<LogEntry>,
     log_panel: Entity<SyncLogPanel>,
+    /// The always-visible bar along the bottom: dock switches and the theme.
+    status_bar: Entity<StatusBar>,
+    /// What is in front, for the title bar's breadcrumb: a list, or an invoice
+    /// opened from one.
+    in_front: Option<InFront>,
     /// Id the next log line gets; running lines are found and updated by it.
     next_log_id: u64,
     /// Books with a list read in progress. Shared with the running task so the
@@ -66,6 +86,21 @@ pub struct Root {
     /// Detail passes in flight, per book: starting a new one stops the old one.
     detail_passes: HashMap<Job, Arc<AtomicBool>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the title bar names: the list on screen, or the invoice opened from
+/// it, which remembers the list so the crumb can lead back there.
+#[derive(Clone, Debug)]
+enum InFront {
+    List(WorkspaceTab),
+    Detail(Box<Detail>),
+}
+
+/// An invoice in front, next to the list it was opened from.
+#[derive(Clone, Debug)]
+struct Detail {
+    target: WorkspaceTab,
+    invoice: Invoice,
 }
 
 /// How many log lines the dock keeps; older ones fall off the end.
@@ -128,11 +163,15 @@ impl Root {
         let (dock_area, skin) = DockSkin::dock_area("workspace", Some(1), window, cx);
         skin.set_panel_style(PanelStyle::Auto, cx);
         skin.set_close_button_visible(true, cx);
+        // The status bar owns the dock switches; a tab bar repeating them is
+        // one icon too many.
+        skin.set_toggle_button_visible(false, cx);
 
         // Nothing is open until the user picks a company item in the explorer;
         // item data is loaded at that moment, so the center starts blank.
         let explorer = cx.new(|ecx| ExplorerPanel::new(workspace.groups(), ecx));
         let log_panel = cx.new(SyncLogPanel::new);
+        let status_bar = cx.new(StatusBar::new);
         let open_panels = HashMap::new();
         let center_tabs = DockLayout::tabs();
 
@@ -144,19 +183,11 @@ impl Root {
                 cx,
             );
             area.set_dock_size(DockPlacement::Left, px(260.), window, cx);
-            area.set_dock_collapsible(DockPlacement::Left, false, window, cx);
+            // Collapsible, so the status bar's explorer button can hide it.
+            area.set_dock_collapsible(DockPlacement::Left, true, window, cx);
 
-            // The log sits along the bottom: a read is slow, and a queued or
-            // failed one has to be visible somewhere.
-            area.set_dock(
-                DockPlacement::Bottom,
-                DockLayout::tabs().panel_view(panel_handle(log_panel.clone()), cx),
-                window,
-                cx,
-            );
-            area.set_dock_size(DockPlacement::Bottom, px(150.), window, cx);
-            area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
-
+            // No bottom dock until the status bar asks for one: a closed dock
+            // keeps a strip of its tab bar on screen, and this app wants none.
             area.set_center(center_tabs, window, cx);
         });
 
@@ -164,7 +195,10 @@ impl Root {
             dock_area,
             workspace,
             invoice_sync,
+            excel: None,
+            export_sheets: ExportSheet::ALL.to_vec(),
             open_panels,
+            detail_tabs: HashMap::new(),
             explorer: explorer.clone(),
             save_error: None,
             sync_error: None,
@@ -173,6 +207,8 @@ impl Root {
             detail_logs: HashMap::new(),
             log: Vec::new(),
             log_panel,
+            status_bar: status_bar.clone(),
+            in_front: None,
             next_log_id: 1,
             reading: Rc::new(RefCell::new(HashSet::new())),
             detailing: Rc::new(RefCell::new(HashSet::new())),
@@ -206,6 +242,24 @@ impl Root {
         );
         root._subscriptions.push(sub_edit);
 
+        let sub_explorer = cx.subscribe_in(
+            &status_bar,
+            window,
+            |root, _, _: &ToggleExplorer, window, cx| {
+                root.dock_area.update(cx, |area, cx| {
+                    area.toggle_dock(DockPlacement::Left, window, cx)
+                });
+            },
+        );
+        root._subscriptions.push(sub_explorer);
+
+        let sub_history = cx.subscribe_in(
+            &status_bar,
+            window,
+            |root, _, _: &ToggleHistory, window, cx| root.toggle_log(window, cx),
+        );
+        root._subscriptions.push(sub_history);
+
         let sub_log = cx.subscribe(
             &root.log_panel,
             |root, _, event: &LogActionRequested, cx| match &event.0 {
@@ -226,6 +280,28 @@ impl Root {
         root.refresh_due_companies(cx);
 
         root
+    }
+
+    /// Shows the sync log, or takes it away entirely. Removing the dock rather
+    /// than closing it is what keeps the 29px strip of its tab bar — and the
+    /// title on it — off the screen while the log is hidden.
+    fn toggle_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let log_panel = self.log_panel.clone();
+        self.dock_area.update(cx, |area, cx| {
+            if area.has_dock(DockPlacement::Bottom) {
+                area.remove_dock(DockPlacement::Bottom, window, cx);
+                return;
+            }
+            area.set_dock(
+                DockPlacement::Bottom,
+                DockLayout::tabs().panel_view(panel_handle(log_panel), cx),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Bottom, px(150.), window, cx);
+            // The only way out is the status bar button, so no collapse strip.
+            area.set_dock_collapsible(DockPlacement::Bottom, false, window, cx);
+        });
     }
 
     /// Reads the current month of every book whose auto-update is due.
@@ -481,7 +557,7 @@ impl Root {
                 root.refresh_explorer(Some(&company.id), cx);
                 if !failed {
                     // The list is on screen; the details fill in behind it.
-                    root.start_detail_pass(company.clone(), side, range, cx);
+                    root.start_detail_pass(company.clone(), side, range, None, cx);
                 }
                 root.start_next(&job, cx);
             })
@@ -491,7 +567,8 @@ impl Root {
     }
 
     /// Reads the details of one book's invoices in `range` that have none yet,
-    /// one at a time, while the table stays usable.
+    /// one at a time, while the table stays usable. `only` narrows a pass to one
+    /// invoice, for a detail tab opened before the pass reached it.
     ///
     /// A new pass for the same book stops the previous one; the invoices it did
     /// not reach stay queued for the next read or the next launch.
@@ -500,6 +577,7 @@ impl Root {
         company: Company,
         side: InvoiceSide,
         range: DateRange,
+        only: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let job = Job::new(company.id.clone(), side);
@@ -568,7 +646,9 @@ impl Root {
                 let company = company.clone();
                 let progress = progress.clone();
                 let stop = stop.clone();
-                async move { sync.fetch_details(&company, side, range, &progress, &stop) }
+                async move {
+                    sync.fetch_details(&company, side, range, only.as_deref(), &progress, &stop)
+                }
             };
             let result = cx.background_spawn(request).await;
             finished.store(true, Ordering::Relaxed);
@@ -604,7 +684,13 @@ impl Root {
                         root.sync_error = Some(format!("Không tải được chi tiết hóa đơn: {error}"));
                     }
                 }
+                let failure = match (&result, stopped) {
+                    (Err(error), false) => Some(error.to_string()),
+                    (_, true) => Some("Đã hủy".to_string()),
+                    _ => None,
+                };
                 root.refresh_invoice_panel(&job.company_id, cx);
+                root.reload_detail_tabs(failure, cx);
                 cx.notify();
             })
             .ok();
@@ -905,16 +991,243 @@ impl Root {
         }
     }
 
+    /// Gives the root the spreadsheet writer the composition root built.
+    pub fn with_excel_export(mut self, export: Arc<dyn ExcelExport>) -> Self {
+        self.excel = Some(export);
+        self
+    }
+
+    /// Asks which sheets, then where to save them.
+    fn ask_export(&mut self, tab: WorkspaceTab, window: &mut Window, cx: &mut Context<Self>) {
+        let root = cx.entity();
+        open_export_dialog(self.export_sheets.clone(), window, cx, move |sheets, cx| {
+            root.update(cx, |root, cx| {
+                root.export_sheets = sheets.clone();
+                root.start_export(tab.clone(), sheets, cx);
+            });
+        });
+    }
+
+    /// Builds the workbook off the UI thread and writes it where the save panel
+    /// said. The rows are read here first (one indexed query), so the file is a
+    /// snapshot of the tab's filter at the moment the dialog was confirmed.
+    fn start_export(
+        &mut self,
+        tab: WorkspaceTab,
+        sheets: Vec<ExportSheet>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(excel) = self.excel.clone() else {
+            return;
+        };
+        let Some(side) = tab.item_kind.side() else {
+            return;
+        };
+        let Some(panel) = self.open_panels.get(&tab).cloned() else {
+            return;
+        };
+        let query = panel.read(cx).filter().to_query(&tab.company_id, side);
+        let pairs = match self.collect_export(&query, &sheets) {
+            Ok(pairs) => pairs,
+            Err(error) => {
+                self.sync_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let name = format!(
+            "{}-{}-{}_den_{}.xlsx",
+            slug(&tab.company_name),
+            side.as_str().to_lowercase(),
+            query.range.from.format("%Y%m%d"),
+            query.range.to.format("%Y%m%d"),
+        );
+        let range = query.range;
+
+        cx.spawn(async move |root, cx| {
+            // The save panel is a blocking OS dialog: never on the UI thread.
+            let Some(path) = cx
+                .background_spawn(async move { ask_save_path(&name) })
+                .await
+            else {
+                return;
+            };
+            let built = cx
+                .background_spawn(async move { excel.workbook(&pairs, range, &sheets) })
+                .await;
+            root.update(cx, |root, cx| match built {
+                Ok(bytes) => match std::fs::write(&path, bytes) {
+                    Ok(()) => crate::ui::reveal::reveal_path(&path),
+                    Err(error) => {
+                        root.sync_error = Some(format!("Không ghi được tệp Excel: {error}"));
+                        cx.notify();
+                    }
+                },
+                Err(error) => {
+                    root.sync_error = Some(error.to_string());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The rows for an export, with the details only when a chosen sheet needs
+    /// them — reading 30 000 details for a list-only export would be waste.
+    fn collect_export(
+        &mut self,
+        query: &crate::application::InvoiceQuery,
+        sheets: &[ExportSheet],
+    ) -> RepositoryResult<Vec<(Invoice, Option<InvoiceDetail>)>> {
+        let rows = self.workspace.all_invoices(query)?;
+        if !sheets.iter().any(|sheet| sheet.needs_detail()) {
+            return Ok(rows.into_iter().map(|invoice| (invoice, None)).collect());
+        }
+        let details = self.workspace.invoice_details(&rows);
+        Ok(rows
+            .into_iter()
+            .map(|invoice| {
+                let detail = details.get(&invoice.id).cloned();
+                (invoice, detail)
+            })
+            .collect())
+    }
+
     /// Only called for a panel this root just created, so a panel never carries
     /// more than one set of subscriptions however often its tab is clicked.
-    fn subscribe_panel(&mut self, panel: &Entity<DataViewPanel>, cx: &mut Context<Self>) {
+    /// Opens one invoice's detail in its own center tab, from the store when it
+    /// is there and from the portal when it is not. The same invoice selects its
+    /// existing tab instead of opening a second one.
+    fn show_detail(
+        &mut self,
+        target: WorkspaceTab,
+        invoice: Invoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_front = Some(InFront::Detail(Box::new(Detail {
+            target: target.clone(),
+            invoice: invoice.clone(),
+        })));
+        cx.notify();
+        if let Some(panel) = self.detail_tabs.get(&invoice.id).cloned()
+            && self
+                .dock_area
+                .read(cx)
+                .panel(PanelId::from(panel.entity_id()))
+                .is_some()
+        {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            return;
+        }
+
+        let panel =
+            cx.new(|cx| InvoiceDetailPanel::new(invoice.clone(), target.clone(), window, cx));
+        let detail = self
+            .workspace
+            .invoice_detail(&invoice.id)
+            .ok()
+            .flatten()
+            .and_then(|json| InvoiceDetail::from_json(&json));
+        match detail {
+            Some(detail) => panel.update(cx, |panel, cx| panel.set_detail(detail, cx)),
+            None => {
+                // The detail endpoint identifies an invoice by its day, so the
+                // one invoice the tab needs is read on its own; the rest of the
+                // day stays queued.
+                if let Some(company) = self.workspace.company(&invoice.company_id).cloned() {
+                    let day = DateRange::new(invoice.issued_on, invoice.issued_on);
+                    self.start_detail_pass(
+                        company,
+                        invoice.side,
+                        day,
+                        Some(invoice.id.clone()),
+                        cx,
+                    );
+                }
+            }
+        }
+
+        let sub_activated = cx.subscribe(&panel, |root, _, event: &DetailActivated, cx| {
+            root.in_front = Some(InFront::Detail(Box::new(Detail {
+                target: event.target.clone(),
+                invoice: event.invoice.clone(),
+            })));
+            cx.notify();
+        });
+        let sub = cx.subscribe_in(&panel, window, |root, _, event: &DetailClosed, _, cx| {
+            root.detail_tabs.remove(&event.0);
+            cx.notify();
+        });
+        self._subscriptions.push(sub);
+        self._subscriptions.push(sub_activated);
+
+        self.detail_tabs.insert(invoice.id.clone(), panel.clone());
+        // One tab per invoice, in the list's own tab group: a full-width read,
+        // still draggable or splittable by hand when that is wanted.
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                panel_handle(panel.clone()),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Fills the detail tabs that are still waiting, once a pass has ended.
+    /// A tab already showing its invoice is left alone, so its table keeps its
+    /// scroll position.
+    fn reload_detail_tabs(&mut self, failure: Option<String>, cx: &mut Context<Self>) {
+        let tabs: Vec<_> = self.detail_tabs.values().cloned().collect();
+        for panel in tabs {
+            if !matches!(panel.read(cx).state(), DetailState::Loading) {
+                continue;
+            }
+            let invoice = panel.read(cx).invoice().clone();
+            match self
+                .workspace
+                .invoice_detail(&invoice.id)
+                .ok()
+                .flatten()
+                .and_then(|json| InvoiceDetail::from_json(&json))
+            {
+                Some(detail) => panel.update(cx, |panel, cx| panel.set_detail(detail, cx)),
+                // Nothing arrived and the pass is over: say why, so the tab does
+                // not sit on a spinner forever.
+                None => {
+                    if let Some(failure) = failure.clone() {
+                        panel.update(cx, |panel, cx| panel.set_error(failure, cx));
+                    }
+                }
+            }
+        }
+    }
+
+    fn subscribe_panel(
+        &mut self,
+        panel: &Entity<DataViewPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sub_activated = cx.subscribe(panel, |root, _, event: &PanelActivated, cx| {
+            root.in_front = Some(InFront::List(event.0.clone()));
+            // The title bar shows it, and this view is not the dock's child.
+            cx.notify();
             root.explorer.update(cx, |exp, cx| {
                 exp.set_active_target(Some(&event.0), cx);
             });
         });
         let sub_closed = cx.subscribe(panel, |root, _, event: &PanelClosed, cx| {
             root.open_panels.remove(&event.0);
+            if matches!(&root.in_front, Some(InFront::List(open)) if open == &event.0) {
+                root.in_front = None;
+                cx.notify();
+            }
             // The sidebar still has the closed tab selected, and its guard
             // ignores a repeat click on the same row. Clearing lets the row
             // open the tab again; a neighbouring panel re-selects itself a
@@ -925,6 +1238,22 @@ impl Root {
         let sub_filter = cx.subscribe(panel, |root, _, event: &FilterChanged, cx| {
             root.refresh_invoice_panel(&event.0.company_id, cx);
         });
+        let source = panel.clone();
+        let sub_detail = cx.subscribe_in(
+            panel,
+            window,
+            move |root, _, event: &DetailRequested, window, cx| {
+                let target = source.read(cx).target.clone();
+                root.show_detail(target, event.0.clone(), window, cx);
+            },
+        );
+        let sub_export = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &ExportRequested, window, cx| {
+                root.ask_export(event.0.clone(), window, cx);
+            },
+        );
         let sub_fetch = cx.subscribe(panel, |root, _, event: &FetchRangeRequested, cx| {
             let Some(side) = event.0.item_kind.side() else {
                 return;
@@ -943,6 +1272,8 @@ impl Root {
         self._subscriptions.push(sub_closed);
         self._subscriptions.push(sub_filter);
         self._subscriptions.push(sub_fetch);
+        self._subscriptions.push(sub_detail);
+        self._subscriptions.push(sub_export);
     }
 
     pub fn open_or_select_tab(
@@ -951,6 +1282,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Opening or selecting a tab puts it in front, so the title bar can
+        // name it before the dock's own activation tick arrives.
+        if !matches!(&self.in_front, Some(InFront::List(open)) if open == &tab) {
+            self.in_front = Some(InFront::List(tab.clone()));
+            cx.notify();
+        }
         let existing = self.open_panels.get(&tab).cloned();
         let is_in_dock = existing.as_ref().is_some_and(|panel| {
             let id = PanelId::from(panel.entity_id());
@@ -1002,16 +1339,139 @@ impl Root {
                 cx,
             );
         });
-        self.subscribe_panel(&panel, cx);
+        self.subscribe_panel(&panel, window, cx);
+    }
+}
+
+/// A file-name-safe form of a company name.
+fn slug(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('-').to_string();
+    if cleaned.is_empty() {
+        "kta".into()
+    } else {
+        cleaned
+    }
+}
+
+impl Root {
+    /// The app's own title bar: the window's traffic lights stay native, and
+    /// the space beside them is the app's — the wordmark and a breadcrumb that
+    /// says where you are and, from an invoice, the way back to its list.
+    fn title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let text = |value: String| {
+            div()
+                .flex_shrink_0()
+                .max_w(px(280.))
+                .truncate()
+                .test_text(value.clone())
+                .child(value)
+                .into_any_element()
+        };
+        let chevron = || {
+            Icon::new(IconName::ChevronRight)
+                .xsmall()
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        };
+        let back = |target: WorkspaceTab, label: String| {
+            Button::new(SharedString::from(format!(
+                "crumb-{}-{}",
+                target.company_id, target.item_kind
+            )))
+            .xsmall()
+            .with_variant(ButtonVariant::Ghost)
+            .label(label)
+            .tooltip("Mở lại danh sách")
+            .on_click(cx.listener(move |root, _, window, cx| {
+                root.open_or_select_tab(target.clone(), window, cx)
+            }))
+            .into_any_element()
+        };
+
+        let mut crumbs: Vec<AnyElement> = Vec::new();
+        let company = match &self.in_front {
+            Some(InFront::List(tab)) => Some(tab.company_name.clone()),
+            Some(InFront::Detail(detail)) => Some(detail.target.company_name.clone()),
+            None => None,
+        };
+        if let Some(company) = company {
+            crumbs.push(text(company));
+        }
+        match &self.in_front {
+            Some(InFront::List(tab)) => {
+                crumbs.push(chevron());
+                crumbs.push(text(tab.item_kind.to_string()));
+                if let Some(panel) = self.open_panels.get(tab) {
+                    crumbs.push(chevron());
+                    crumbs.push(text(panel.read(cx).period_label()));
+                }
+            }
+            Some(InFront::Detail(detail)) => {
+                let Detail { target, invoice } = detail.as_ref();
+                crumbs.push(chevron());
+                crumbs.push(back(target.clone(), target.item_kind.to_string()));
+                crumbs.push(chevron());
+                crumbs.push(text(format!(
+                    "Tháng {}/{}",
+                    invoice.issued_on.month(),
+                    invoice.issued_on.year()
+                )));
+                crumbs.push(chevron());
+                crumbs.push(text(format!("HĐ {}", invoice.number)));
+            }
+            None => {}
+        }
+
+        TitleBar::new()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_center()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .test_text("kta")
+                            .child("kta"),
+                    )
+                    .children(crumbs)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for Root {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Built first: it registers listeners, which needs the context mutably.
+        let title_bar = self.title_bar(cx);
         let theme = cx.theme();
 
         v_flex()
             .size_full()
+            .child(title_bar)
             .children(self.workspace.error().map(|error| {
                 h_flex()
                     .w_full()
@@ -1075,7 +1535,8 @@ impl Render for Root {
                     )
                     .into_any_element()
             }))
-            .child(self.dock_area.clone())
+            .child(div().flex_1().min_h_0().child(self.dock_area.clone()))
+            .child(self.status_bar.clone())
     }
 }
 
@@ -1086,6 +1547,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::{Job, Root};
+
+    /// The file store beside a test's database, emptied first.
+    fn kta_files(db: &std::path::Path) -> crate::infrastructure::FileStore {
+        let root = db.with_extension("files");
+        let _ = std::fs::remove_dir_all(&root);
+        crate::infrastructure::FileStore::new(root)
+    }
     use crate::application::{
         CompanyRepository, DocumentRepository, FetchProgress, InvoicePage, InvoiceQuery,
         InvoiceRepository, InvoiceSync, RangeFetch, RepositoryError, RepositoryResult, Workspace,
@@ -1097,9 +1565,11 @@ mod tests {
     };
     use crate::infrastructure::{GdtInvoiceSync, SqliteRepository};
     use crate::ui::data_view::{FetchState, ViewData};
+    use crate::ui::detail_panel::DetailState;
     use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState};
     use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
     use gpui_kit::TestAppContext;
+    use gpui_kit::component::dock::DockPlacement;
     use std::collections::VecDeque;
 
     /// A repository that answers everything with fixed data and counts reads.
@@ -1132,6 +1602,17 @@ mod tests {
                 .iter()
                 .filter(|invoice| invoice.side == side)
                 .count())
+        }
+        fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
+            Ok(None)
+        }
+        fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
+            Ok(self
+                .invoices
+                .iter()
+                .filter(|invoice| query.range.contains(invoice.issued_on))
+                .cloned()
+                .collect())
         }
         fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
             let rows: Vec<Invoice> = self
@@ -1200,6 +1681,7 @@ mod tests {
             _: &Company,
             _: InvoiceSide,
             _: crate::domain::DateRange,
+            _: Option<&str>,
             _: &FetchProgress,
             _: &std::sync::atomic::AtomicBool,
         ) -> RepositoryResult<usize> {
@@ -1221,6 +1703,7 @@ mod tests {
             symbol_template: "1".into(),
             seller_tax_code: "0101248141".into(),
             detail_loaded: false,
+            file_path: None,
             issued_on: month_start(Local::now().date_naive()),
             partner_name: "CÔNG TY MOCK A".into(),
             partner_tax_code: "0109744141".into(),
@@ -1413,6 +1896,12 @@ mod tests {
             fn count_side(&self, _: &str, _: InvoiceSide) -> RepositoryResult<usize> {
                 Ok(0)
             }
+            fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
+                Ok(None)
+            }
+            fn all(&self, _: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
+                Ok(Vec::new())
+            }
             fn query(&self, _: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
                 Err(RepositoryError("db down".into()))
             }
@@ -1524,6 +2013,7 @@ mod tests {
     fn reading_a_range_fills_the_tab_and_records_it(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join(format!("kta-root-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
         let repository = SqliteRepository::open(&path).expect("open database");
         let mut company = Company::new("c1", "Acme");
         company.settings.invoices.account.username = "demo".into();
@@ -1545,7 +2035,7 @@ mod tests {
                         Box::new(saved.clone()),
                         Box::new(saved),
                     ),
-                    Arc::new(GdtInvoiceSync::new(repository)),
+                    Arc::new(GdtInvoiceSync::new(repository, files.clone())),
                     window,
                     cx,
                 )
@@ -1683,6 +2173,7 @@ mod tests {
             _: &Company,
             _: InvoiceSide,
             _: DateRange,
+            _: Option<&str>,
             _: &FetchProgress,
             _: &std::sync::atomic::AtomicBool,
         ) -> RepositoryResult<usize> {
@@ -1991,6 +2482,7 @@ mod tests {
     fn cancelling_stops_the_read_and_the_queue(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join(format!("kta-cancel-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
         let repository = SqliteRepository::open(&path).expect("open database");
         let mut company = Company::new("c1", "Acme");
         company.settings.invoices.account.username = "demo".into();
@@ -2011,7 +2503,7 @@ mod tests {
                         Box::new(saved.clone()),
                         Box::new(saved),
                     ),
-                    Arc::new(GdtInvoiceSync::new(repository)),
+                    Arc::new(GdtInvoiceSync::new(repository, files.clone())),
                     window,
                     cx,
                 )
@@ -2129,9 +2621,11 @@ mod tests {
         let range = crate::domain::Period::current(Local::now().date_naive()).range;
 
         window
-            .update(cx, |root, _, cx| {
+            .update(cx, |root, window, cx| {
                 // A read in flight: its log row carries the bar and the control.
                 root.push_log_for_tests("c1", "Acme", range, LogState::Running, cx);
+                // The log has no dock until asked for; this test draws it.
+                root.toggle_log(window, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -2145,6 +2639,227 @@ mod tests {
         assert!(
             actions.origin.x + actions.size.width <= size.width,
             "the row's control stays inside the window: {actions:?} in {size:?}"
+        );
+    }
+
+    /// The app draws its own title bar: the wordmark, and the tab in front as a
+    /// breadcrumb, in the room the native traffic lights leave.
+    #[gpui_kit::test]
+    fn the_title_bar_names_the_tab_in_front(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        let tab = invoices_tab();
+
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let in_front = window
+            .update(cx, |root, _, _| root.in_front.clone())
+            .unwrap();
+        assert!(in_front.is_some(), "opening a tab records it");
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        // The framework tells the panel it is the displayed tab on the next tick.
+        cx.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let texts: Vec<String> = visual.update(|window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|text| text.text().to_string())
+                .collect()
+        });
+        for expected in ["kta", "Acme", "Hóa đơn Mua vào"] {
+            assert!(
+                texts.contains(&expected.to_string()),
+                "{expected} is on the title bar: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.starts_with("Tháng ")),
+            "the period is the last crumb of a list: {texts:?}"
+        );
+    }
+
+    /// From an invoice, the breadcrumb leads back to the list with one click.
+    #[gpui_kit::test]
+    fn the_breadcrumb_leads_back_to_the_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        let tab = invoices_tab();
+        let detail = invoice();
+
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                root.show_detail(tab.clone(), detail.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let texts = |visual: &mut gpui_kit::VisualTestContext| {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                gpui_kit::base::test_support::texts(window)
+                    .into_iter()
+                    .map(|text| text.text().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let opened = texts(&mut visual);
+        let invoice_crumb = format!("HĐ {}", detail.number);
+        assert!(
+            opened.contains(&invoice_crumb),
+            "the invoice is the last crumb: {opened:?}"
+        );
+
+        // The list segment is a button while an invoice is in front.
+        let id = gpui_kit::ElementId::from(gpui_kit::SharedString::from(format!(
+            "crumb-{}-{}",
+            tab.company_id, tab.item_kind
+        )));
+        let crumb = visual
+            .update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id).map(|found| found.bounds())
+            })
+            .expect("the list crumb is clickable");
+        visual.simulate_click(crumb.center(), gpui_kit::Modifiers::default());
+
+        // The last frame is the one on screen; earlier frames stay in the log.
+        let back = texts(&mut visual);
+        let latest = &back[back.len().saturating_sub(4)..];
+        assert!(
+            !latest.contains(&invoice_crumb),
+            "clicking it leaves the invoice behind: {latest:?}"
+        );
+        assert!(
+            latest.contains(&"Hóa đơn Mua vào".to_string()),
+            "and names the list again: {latest:?}"
+        );
+    }
+
+    /// The dock switches live in the status bar only: the explorer's own tab
+    /// bar must not draw a second copy of the collapse icon.
+    #[gpui_kit::test]
+    fn the_tab_bar_draws_no_dock_toggle(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        assert!(
+            visual.debug_bounds("dock-toggle-Left").is_none(),
+            "the status bar already offers this switch"
+        );
+        let switch = gpui_kit::ElementId::from(gpui_kit::SharedString::from("toggle-explorer"));
+        assert!(
+            visual.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &switch).is_some()
+            }),
+            "and it is still reachable from the status bar"
+        );
+    }
+
+    /// The log has no dock at startup, so not even the strip of its tab bar is
+    /// on screen; the status bar button both adds it and takes it away.
+    #[gpui_kit::test]
+    fn the_log_dock_is_absent_until_asked_for(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, window, cx| {
+                {
+                    let area = root.dock_area.read(cx);
+                    assert!(!area.has_dock(DockPlacement::Bottom), "no log at startup");
+                    assert!(area.is_dock_open(DockPlacement::Left), "explorer is open");
+                }
+
+                root.toggle_log(window, cx);
+                let area = root.dock_area.read(cx);
+                assert!(area.has_dock(DockPlacement::Bottom), "the button adds it");
+                assert!(area.is_dock_open(DockPlacement::Bottom));
+            })
+            .unwrap();
+
+        // And it goes away again, leaving no strip behind.
+        window
+            .update(cx, |root, window, cx| {
+                root.toggle_log(window, cx);
+                assert!(!root.dock_area.read(cx).has_dock(DockPlacement::Bottom));
+            })
+            .unwrap();
+    }
+
+    /// The status bar's first two buttons really hide and bring back the docks
+    /// they name: the explorer's "new company" button disappears with its dock.
+    #[gpui_kit::test]
+    fn the_status_bar_toggles_the_docks(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let drawn = |visual: &mut gpui_kit::VisualTestContext, id: &str| {
+            let id = gpui_kit::ElementId::from(gpui_kit::SharedString::from(id));
+            visual.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id).map(|found| found.bounds())
+            })
+        };
+
+        let explorer = drawn(&mut visual, "toggle-explorer").expect("the status bar has a switch");
+        visual.simulate_click(explorer.center(), gpui_kit::Modifiers::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            drawn(&mut visual, "new-company").is_none(),
+            "clicking the switch closes the explorer"
+        );
+
+        let explorer = drawn(&mut visual, "toggle-explorer").expect("the switch stays");
+        visual.simulate_click(explorer.center(), gpui_kit::Modifiers::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            drawn(&mut visual, "new-company").is_some(),
+            "a second click brings the explorer back"
         );
     }
 
@@ -2245,6 +2960,7 @@ mod tests {
     fn the_detail_pass_closes_its_queue_line(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join(format!("kta-detail-log-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
         let repository = SqliteRepository::open(&path).expect("open database");
         let mut company = Company::new("c1", "Acme");
         company.settings.invoices.account.username = "demo".into();
@@ -2265,7 +2981,7 @@ mod tests {
                         Box::new(saved.clone()),
                         Box::new(saved),
                     ),
-                    Arc::new(GdtInvoiceSync::new(repository)),
+                    Arc::new(GdtInvoiceSync::new(repository, files.clone())),
                     window,
                     cx,
                 )
@@ -2514,5 +3230,76 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    /// Double-clicking a row shows the invoice's stored detail on the right,
+    /// without asking the portal for anything.
+    #[gpui_kit::test]
+    fn opening_a_row_shows_its_stored_detail(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("kta-detail-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        CompanyRepository::save(&repository, Company::new("c1", "Acme")).expect("saved");
+
+        let invoice = Invoice {
+            id: "i1".into(),
+            company_id: "c1".into(),
+            side: InvoiceSide::Purchase,
+            number: "00000783".into(),
+            symbol: "C26TLV".into(),
+            symbol_template: "1".into(),
+            seller_tax_code: "0106180909".into(),
+            issued_on: NaiveDate::from_ymd_opt(2024, 5, 2).unwrap(),
+            partner_name: "Bên bán".into(),
+            partner_tax_code: "0106180909".into(),
+            status: InvoiceStatus::New,
+            total_vnd: 1_200_000,
+            detail_loaded: true,
+            file_path: None,
+        };
+        repository
+            .upsert_invoices("c1", std::slice::from_ref(&invoice))
+            .expect("invoice");
+        repository
+            .save_detail(
+                "i1",
+                r#"{"shdon": 783, "khhdon": "C26TLV", "nbten": "Bên bán", "nmmst": "2803238388",
+                    "hdhhdvu": [{"stt": 1, "ten": "Phí tư vấn", "dvtinh": "Gói",
+                                 "sluong": 1, "dgia": 1111111, "ltsuat": "8%", "thtien": 1111111}],
+                    "tgtcthue": 1111111, "tgtthue": 88889, "tgtttbso": 1200000,
+                    "tgtttbchu": "Một triệu hai trăm nghìn đồng chẵn."}"#,
+                chrono::Local::now().naive_local(),
+            )
+            .expect("detail");
+
+        let saved = repository.clone();
+        cx.skip_drawing();
+        let window = cx.add_window(move |window, cx| {
+            Root::new(
+                Workspace::new(
+                    Box::new(saved.clone()),
+                    Box::new(saved.clone()),
+                    Box::new(saved),
+                ),
+                Arc::new(GdtInvoiceSync::new(repository, files)),
+                window,
+                cx,
+            )
+        });
+
+        window
+            .update(cx, |root, window, cx| {
+                root.show_detail(invoices_tab(), invoice.clone(), window, cx);
+                let panel = root
+                    .detail_tabs
+                    .get("i1")
+                    .cloned()
+                    .expect("the detail tab opened");
+                assert_eq!(panel.read(cx).state(), &DetailState::Ready);
+                assert_eq!(panel.read(cx).invoice().id, "i1");
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

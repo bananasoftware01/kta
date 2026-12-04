@@ -12,9 +12,10 @@ use crate::application::{
 };
 use crate::domain::{Company, DateRange, InvoiceSide, InvoiceSync as InvoiceSettings, month_start};
 
-use super::gdt::{GdtClient, is_auth_error};
+use super::files::FileStore;
+use super::gdt::{GdtClient, is_auth_error, xml_missing};
 use super::mock;
-use super::sqlite::SqliteRepository;
+use super::sqlite::{InvoiceFile, SqliteRepository};
 
 /// Pause between details. The detail endpoint is the portal's slowest, and the
 /// old app paced it at roughly one request every 1.7s.
@@ -23,16 +24,19 @@ const DETAIL_PAUSE: std::time::Duration = std::time::Duration::from_millis(700);
 pub struct GdtInvoiceSync {
     client: GdtClient,
     repository: SqliteRepository,
+    /// Where the original XML and the JSON fallback are written.
+    files: FileStore,
     /// The last session token, so reading a quarter does not solve four captchas.
     /// Keyed by username; cleared when the portal rejects it.
     session: Mutex<Option<(String, String)>>,
 }
 
 impl GdtInvoiceSync {
-    pub fn new(repository: SqliteRepository) -> Self {
+    pub fn new(repository: SqliteRepository, files: FileStore) -> Self {
         Self {
             client: GdtClient::default(),
             repository,
+            files,
             session: Mutex::new(None),
         }
     }
@@ -140,6 +144,7 @@ impl InvoiceSync for GdtInvoiceSync {
         company: &Company,
         side: InvoiceSide,
         range: DateRange,
+        only: Option<&str>,
         progress: &FetchProgress,
         stop: &AtomicBool,
     ) -> RepositoryResult<usize> {
@@ -152,7 +157,13 @@ impl InvoiceSync for GdtInvoiceSync {
             ));
         }
 
-        let pending = self.repository.pending_details(&company.id, side, range)?;
+        // Every invoice of the range that has no file yet. A row that already
+        // has its JSON detail only needs the XML. A detail tab opened early asks
+        // for its own invoice only, so the rest of that day stays queued.
+        let mut pending = self.repository.pending_files(&company.id, side, range)?;
+        if let Some(only) = only {
+            pending.retain(|row| row.invoice_id == only);
+        }
         progress.set_details_total(pending.len());
         if pending.is_empty() {
             return Ok(0);
@@ -164,44 +175,98 @@ impl InvoiceSync for GdtInvoiceSync {
             self.token(username, &account.password)?
         };
         let now = Local::now().naive_local();
-        let mut loaded = 0;
+        let pause = if demo {
+            mock::DEMO_DETAIL_PAUSE
+        } else {
+            DETAIL_PAUSE
+        };
+        let mut stored = 0;
         let mut last_error = None;
         for invoice in pending {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let (detail, pause) = if demo {
-                (
-                    Ok(mock::detail(&invoice.invoice_id)),
-                    mock::DEMO_DETAIL_PAUSE,
-                )
-            } else {
-                (self.client.detail(&token, &invoice), DETAIL_PAUSE)
-            };
-            match detail {
-                Ok(detail) => {
-                    self.repository
-                        .save_detail(&invoice.invoice_id, &detail, now)?;
-                    loaded += 1;
-                    progress.add_detail();
-                }
-                // One invoice the portal will not answer must not end the pass:
-                // skip it and retry it on the next one.
-                Err(error) => {
-                    if is_auth_error(&error.0) {
+            // The JSON detail is the cache the table and the detail view read;
+            // without it the XML has nothing to fall back to either.
+            let detail = match self.repository.detail_json(&invoice.invoice_id)? {
+                Some(detail) => detail,
+                None => {
+                    let mut result = if demo {
+                        Ok(mock::detail(&invoice.invoice_id))
+                    } else {
+                        self.client.detail(&token, &invoice)
+                    };
+                    // A session can expire mid-pass; one fresh login is enough.
+                    if let Err(error) = &result
+                        && !demo
+                        && is_auth_error(&error.0)
+                    {
                         self.forget_token();
                         token = self.token(username, &account.password)?;
+                        result = self.client.detail(&token, &invoice);
                     }
-                    last_error = Some(error);
+                    match result {
+                        Ok(detail) => {
+                            self.repository
+                                .save_detail(&invoice.invoice_id, &detail, now)?;
+                            detail
+                        }
+                        // One invoice the portal will not answer must not end the
+                        // pass: skip it and retry it on the next one.
+                        Err(error) => {
+                            last_error = Some(error);
+                            continue;
+                        }
+                    }
                 }
-            }
+            };
+
+            // The XML is the record. A portal that has no original for this
+            // invoice is answered once, and the JSON becomes the record instead
+            // of the file being retried forever.
+            let (kind, bytes) = if demo {
+                ("xml", mock::xml(&invoice.invoice_id))
+            } else {
+                match self.client.export_xml(&token, &invoice) {
+                    Ok(xml) => ("xml", xml),
+                    Err(error) if xml_missing(&error.0) => ("json", detail.into_bytes()),
+                    Err(error) if is_auth_error(&error.0) => {
+                        // The session is gone; the next pass logs in again and
+                        // picks this invoice up where this one stopped.
+                        self.forget_token();
+                        last_error = Some(error);
+                        break;
+                    }
+                    // A portal that merely stalled is retried, not recorded as
+                    // "no original": no file row is written for this invoice.
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                }
+            };
+            let file =
+                self.files
+                    .put(&company.id, side, invoice.issued_on, &invoice, kind, &bytes)?;
+            self.repository.save_file(&InvoiceFile {
+                invoice_id: invoice.invoice_id.clone(),
+                company_id: company.id.clone(),
+                side,
+                kind: kind.into(),
+                path: file.path,
+                sha256: file.sha256,
+                bytes: file.bytes as i64,
+                at: now,
+            })?;
+            stored += 1;
+            progress.add_detail();
             // One place paces the next request, whatever this one returned.
             std::thread::sleep(pause);
         }
         match last_error {
-            // Nothing loaded at all and the portal kept refusing: say so.
-            Some(error) if loaded == 0 => Err(RepositoryError(error.0)),
-            _ => Ok(loaded),
+            // Nothing stored at all and the portal kept refusing: say so.
+            Some(error) if stored == 0 => Err(RepositoryError(error.0)),
+            _ => Ok(stored),
         }
     }
 
@@ -276,7 +341,9 @@ mod tests {
 
     struct TempDb {
         repository: SqliteRepository,
+        files: crate::infrastructure::FileStore,
         path: std::path::PathBuf,
+        files_root: std::path::PathBuf,
     }
 
     impl TempDb {
@@ -284,9 +351,13 @@ mod tests {
             let path =
                 std::env::temp_dir().join(format!("kta-sync-{name}-{}.db", std::process::id()));
             let _ = std::fs::remove_file(&path);
+            let files_root = path.with_extension("files");
+            let _ = std::fs::remove_dir_all(&files_root);
             Self {
                 repository: SqliteRepository::open(&path).expect("open database"),
+                files: crate::infrastructure::FileStore::new(&files_root),
                 path,
+                files_root,
             }
         }
     }
@@ -294,6 +365,7 @@ mod tests {
     impl Drop for TempDb {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir_all(&self.files_root);
             for suffix in ["-wal", "-shm"] {
                 let _ = std::fs::remove_file(self.path.with_extension(format!("db{suffix}")));
             }
@@ -328,7 +400,7 @@ mod tests {
     #[test]
     fn a_demo_range_is_read_and_recorded_day_by_day() {
         let db = TempDb::new("demo-range");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = demo_company(0);
         // A week of May: seven days, one of them carrying a second invoice.
         let week = range((2024, 5, 1), (2024, 5, 7));
@@ -386,7 +458,7 @@ mod tests {
     #[test]
     fn a_handful_of_days_only_covers_those_days() {
         let db = TempDb::new("demo-days");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = demo_company(0);
 
         let three = range((2024, 5, 5), (2024, 5, 7));
@@ -428,7 +500,7 @@ mod tests {
     #[test]
     fn a_range_before_today_is_refused_outright_and_cut_at_today() {
         let db = TempDb::new("future");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = demo_company(0);
         let today = chrono::Local::now().date_naive();
 
@@ -477,7 +549,7 @@ mod tests {
     #[test]
     fn only_the_current_month_becomes_due_again() {
         let db = TempDb::new("due");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = demo_company(60);
         let now = time(5, 9);
         let current = month_start(now.date());
@@ -516,7 +588,7 @@ mod tests {
 
         // An old month's freshness has no say: only the current month is auto.
         let other = TempDb::new("due-old-month");
-        let other_sync = GdtInvoiceSync::new(other.repository.clone());
+        let other_sync = GdtInvoiceSync::new(other.repository.clone(), other.files.clone());
         let long_ago = range((2024, 1, 1), (2024, 1, 31));
         other
             .repository
@@ -533,7 +605,7 @@ mod tests {
     #[test]
     fn details_are_read_for_every_invoice_that_has_none() {
         let db = TempDb::new("details");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = demo_company(0);
         let week = range((2024, 5, 1), (2024, 5, 7));
 
@@ -549,7 +621,14 @@ mod tests {
         let progress = FetchProgress::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
         let loaded = sync
-            .fetch_details(&company, InvoiceSide::Purchase, week, &progress, &stop)
+            .fetch_details(
+                &company,
+                InvoiceSide::Purchase,
+                week,
+                None,
+                &progress,
+                &stop,
+            )
             .expect("detail pass");
         assert_eq!(loaded, 8, "one detail per row of this book");
         assert_eq!(progress.details(), (8, 8));
@@ -569,17 +648,82 @@ mod tests {
 
         let again = FetchProgress::default();
         assert_eq!(
-            sync.fetch_details(&company, InvoiceSide::Purchase, week, &again, &stop)
+            sync.fetch_details(&company, InvoiceSide::Purchase, week, None, &again, &stop)
                 .unwrap(),
             0
         );
         assert_eq!(again.details(), (0, 0), "nothing was queued");
+
+        // Each row's original XML is on disk and indexed, not only in SQLite.
+        let files = db.repository.files_of("c1").unwrap();
+        assert_eq!(files.len(), 8);
+        for file in &files {
+            assert_eq!(file.kind, "xml");
+            assert!(
+                file.path.starts_with("c1/purchase/2024/05/xml/") && file.path.ends_with(".xml"),
+                "{}",
+                file.path
+            );
+            assert!(db.files.path_of(&file.path).is_file(), "{}", file.path);
+        }
+    }
+
+    #[test]
+    fn a_tab_asking_for_one_invoice_reads_only_that_one() {
+        let db = TempDb::new("details-one");
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
+        let company = demo_company(0);
+        let week = range((2024, 5, 1), (2024, 5, 7));
+        sync.fetch(
+            &company,
+            InvoiceSide::Purchase,
+            week,
+            &FetchProgress::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("list read");
+
+        let id = db
+            .repository
+            .query(&InvoiceQuery::range("c1", week))
+            .expect("query")
+            .rows[0]
+            .id
+            .clone();
+        let progress = FetchProgress::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let loaded = sync
+            .fetch_details(
+                &company,
+                InvoiceSide::Purchase,
+                week,
+                Some(&id),
+                &progress,
+                &stop,
+            )
+            .expect("one detail");
+
+        assert_eq!(loaded, 1);
+        assert_eq!(
+            progress.details(),
+            (1, 1),
+            "the rest of the week is not queued"
+        );
+        assert_eq!(db.repository.files_of("c1").unwrap().len(), 1);
+        assert_eq!(
+            db.repository
+                .pending_files("c1", InvoiceSide::Purchase, week)
+                .unwrap()
+                .len(),
+            7,
+            "the other rows stay queued for the next pass"
+        );
     }
 
     #[test]
     fn a_stopped_detail_pass_leaves_the_rest_queued() {
         let db = TempDb::new("details-stop");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = demo_company(0);
         let week = range((2024, 5, 1), (2024, 5, 7));
         sync.fetch(
@@ -595,14 +739,21 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(true);
         let progress = FetchProgress::default();
         assert_eq!(
-            sync.fetch_details(&company, InvoiceSide::Purchase, week, &progress, &stop)
-                .unwrap(),
+            sync.fetch_details(
+                &company,
+                InvoiceSide::Purchase,
+                week,
+                None,
+                &progress,
+                &stop
+            )
+            .unwrap(),
             0
         );
         assert_eq!(progress.details(), (0, 8));
         assert_eq!(
             db.repository
-                .pending_details("c1", InvoiceSide::Purchase, week)
+                .pending_files("c1", InvoiceSide::Purchase, week)
                 .unwrap()
                 .len(),
             8
@@ -612,7 +763,7 @@ mod tests {
     #[test]
     fn a_cancelled_read_records_no_days() {
         let db = TempDb::new("cancelled");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = demo_company(0);
         let week = range((2024, 5, 1), (2024, 5, 7));
 
@@ -641,7 +792,7 @@ mod tests {
     #[test]
     fn a_company_without_an_account_is_refused() {
         let db = TempDb::new("no-account");
-        let sync = GdtInvoiceSync::new(db.repository.clone());
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
         let company = Company::new("c1", "Chưa có tài khoản");
         let error = sync
             .fetch(

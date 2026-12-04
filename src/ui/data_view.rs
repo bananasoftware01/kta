@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::table::{DataTable, TableState};
+use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -147,6 +147,11 @@ pub struct DataViewPanel {
 }
 
 impl DataViewPanel {
+    /// The period the tab is showing, for the title bar's breadcrumb.
+    pub fn period_label(&self) -> String {
+        self.filter.period.label()
+    }
+
     pub fn new(
         target: WorkspaceTab,
         data: ViewData,
@@ -173,6 +178,11 @@ impl DataViewPanel {
                 state
             })
         });
+
+        let table = match &data {
+            ViewData::Invoices(state) => Some(state.clone()),
+            _ => None,
+        };
 
         let mut panel = Self {
             target,
@@ -208,6 +218,19 @@ impl DataViewPanel {
                     };
                     cx.emit(FilterChanged(panel.target.clone()));
                     cx.notify();
+                }
+            });
+            panel._subscriptions.push(subscription);
+        }
+        // One click is enough to read an invoice: the table selects the row and
+        // the detail follows, so walking the list with the arrow keys works too.
+        // The original file stays on the row menu.
+        if let Some(table) = table {
+            let subscription = cx.subscribe(&table, |_panel, table, event: &TableEvent, cx| {
+                if let TableEvent::SelectRow(row_ix) = event
+                    && let Some(invoice) = table.read(cx).delegate().invoice(*row_ix)
+                {
+                    cx.emit(DetailRequested(invoice));
                 }
             });
             panel._subscriptions.push(subscription);
@@ -684,6 +707,44 @@ impl Render for DataViewPanel {
                             .text_color(theme.foreground)
                             .child(summary),
                     )
+                    // Where this period's files live: XML, the HTML
+                    // renditions and any PDF, one folder per book per month.
+                    .when(is_invoices, |row| {
+                        row.child(
+                            Button::new("open-files")
+                                .small()
+                                .with_variant(ButtonVariant::Ghost)
+                                .icon(IconName::FolderOpen)
+                                .label("Thư mục")
+                                .tooltip("Mở thư mục chứa XML/HTML/PDF của kỳ đang xem")
+                                .on_click(cx.listener(|panel, _, _, _| {
+                                    let Some(side) = panel.target.item_kind.side() else {
+                                        return;
+                                    };
+                                    let folder = crate::domain::range_folder(
+                                        &panel.target.company_id,
+                                        side,
+                                        panel.filter.period.range,
+                                    );
+                                    crate::ui::reveal::open_folder(&folder);
+                                })),
+                        )
+                    })
+                    // The list as a spreadsheet, always available: it reads
+                    // the store, so it never waits on the portal.
+                    .when(is_invoices, |row| {
+                        row.child(
+                            Button::new("export-excel")
+                                .small()
+                                .with_variant(ButtonVariant::Ghost)
+                                .icon(IconName::File)
+                                .label("Excel")
+                                .tooltip("Xuất danh sách đang lọc ra Excel")
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    cx.emit(ExportRequested(panel.target.clone()));
+                                })),
+                        )
+                    })
                     // One button, whose label is the state: read a missing range,
                     // or read an already-read range again.
                     .when(is_invoices, |row| {
@@ -772,7 +833,15 @@ impl Focusable for DataViewPanel {
     }
 }
 
+/// A row was picked: the detail view should show this invoice.
+pub struct DetailRequested(pub crate::domain::Invoice);
+
+/// The user asked for this tab's list as a spreadsheet.
+pub struct ExportRequested(pub WorkspaceTab);
+
 impl EventEmitter<PanelEvent> for DataViewPanel {}
+impl EventEmitter<DetailRequested> for DataViewPanel {}
+impl EventEmitter<ExportRequested> for DataViewPanel {}
 impl EventEmitter<PanelClosed> for DataViewPanel {}
 impl EventEmitter<PanelActivated> for DataViewPanel {}
 impl EventEmitter<FilterChanged> for DataViewPanel {}

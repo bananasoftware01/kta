@@ -1,27 +1,57 @@
 use std::sync::Arc;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use kta::application::{InvoiceSync, Workspace};
-use kta::infrastructure::{GdtInvoiceSync, SqliteRepository};
+use kta::infrastructure::{ExcelExporter, FileStore, GdtInvoiceSync, SqliteRepository};
 use kta::ui::root::Root;
+use kta::ui::theme;
 
 fn main() {
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
+        theme::restore(cx);
 
-        open_window(WindowOptions::default(), cx, |win, cx| {
+        // Open at the usable area of the screen: the platform's restored frame
+        // can be taller than the display, which leaves the status bar (and the
+        // bottom of the app) off screen.
+        let bounds = cx
+            .primary_display()
+            .map(|display| display.visible_bounds())
+            .unwrap_or_else(|| Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(1280.), px(800.)),
+            });
+        // Transparent system title bar: the app draws its own (traffic lights
+        // stay native, at the spot the bar reserves).
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // The title is not drawn (the app draws the bar), but the system
+            // still needs it for the window menu and for VoiceOver.
+            titlebar: Some(TitlebarOptions {
+                title: Some("kta".into()),
+                ..TitleBar::title_bar_options()
+            }),
+            ..TitleBar::window_options()
+        };
+
+        open_window(options, cx, |win, cx| {
             // Composition root: the local SQLite file is the only store, and the
             // invoice importer reads the tax portal straight from this process.
             let repository =
                 SqliteRepository::in_data_dir().expect("không mở được cơ sở dữ liệu cục bộ");
+            let files = FileStore::in_data_dir().expect("không mở được thư mục tệp");
             let invoice_sync: Arc<dyn InvoiceSync + Send + Sync> =
-                Arc::new(GdtInvoiceSync::new(repository.clone()));
+                Arc::new(GdtInvoiceSync::new(repository.clone(), files));
             let workspace = Workspace::new(
                 Box::new(repository.clone()),
                 Box::new(repository.clone()),
                 Box::new(repository),
             );
-            cx.new(|root_cx| Root::new(workspace, invoice_sync, win, root_cx))
+            cx.new(|root_cx| {
+                Root::new(workspace, invoice_sync, win, root_cx)
+                    .with_excel_export(Arc::new(ExcelExporter))
+            })
         })
         .expect("Failed to open window");
     });

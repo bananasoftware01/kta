@@ -8,9 +8,15 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 dirs = "6"
 gpui-kit = { version = "0.9.1", features = ["gpui-fast"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# "low memory" mode streams rows to a temp file: an export of tens of
+# thousands of invoices holds one row + the unique-string table, not the sheet.
+rust_xlsxwriter = { version = "0.105.0", features = ["constant_memory"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 ureq = { version = "3", features = ["json"] }
+# The XML export answers with a zip for some invoices.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 # UI tests need GPUI's test harness on top of the normal features.

@@ -267,6 +267,57 @@ impl GdtClient {
         Ok(text)
     }
 
+    /// One invoice's original XML, as the portal's `export-xml` answers it.
+    ///
+    /// Some invoices come back zipped (the portal ships attachments that way),
+    /// and a missing original is reported as a JSON body, so both are unpacked
+    /// here and the callers only ever see XML or an error.
+    pub fn export_xml(&self, token: &str, invoice: &PendingDetail) -> GdtResult<Vec<u8>> {
+        let url = format!(
+            "{}/query/invoices/export-xml?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
+            self.base,
+            percent_encode(&invoice.seller_tax_code),
+            percent_encode(&invoice.symbol),
+            percent_encode(&invoice.number),
+            percent_encode(&invoice.symbol_template),
+        );
+        let (status, bytes) = self.get_bytes(
+            &url,
+            &[
+                ("authorization", format!("Bearer {token}")),
+                ("end-point", "/tra-cuu/tra-cuu-hoa-don".to_string()),
+                ("action", percent_encode("Tải hóa đơn")),
+            ],
+        )?;
+        let text = String::from_utf8_lossy(&bytes);
+        let json: Value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
+        if !(200..300).contains(&status)
+            || json.get("message").is_some()
+            || json.get("error").is_some()
+        {
+            return Err(GdtError(portal_message(&json, &text, status)));
+        }
+        // A zip without an XML in it is not this invoice's original either.
+        match unzip_xml(&bytes) {
+            Some(Ok(xml)) => Ok(xml),
+            Some(Err(message)) => Err(GdtError(message)),
+            None => Ok(bytes),
+        }
+    }
+
+    /// GET that keeps the body as bytes, for the endpoints that answer a file.
+    fn get_bytes(&self, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, Vec<u8>)> {
+        let mut request = portal_headers(self.agent.get(url));
+        for (name, value) in extra {
+            request = request.header(*name, value.as_str());
+        }
+        let mut response = request.call().map_err(net)?;
+        Ok((
+            response.status().as_u16(),
+            response.body_mut().read_to_vec().map_err(net)?,
+        ))
+    }
+
     /// A captcha the bundled model can read, retried while it cannot.
     fn solved_captcha(&self) -> GdtResult<(String, String)> {
         for attempt in 0..6 {
@@ -323,6 +374,53 @@ fn portal_headers<B>(request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B
 
 fn net(error: ureq::Error) -> GdtError {
     GdtError(format!("Không kết nối được hệ thống thuế: {error}"))
+}
+
+/// The first `.xml` inside a zip, or `None` when the payload is not a zip.
+fn unzip_xml(bytes: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    if !bytes.starts_with(b"PK") {
+        return None;
+    }
+    let mut archive = match zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+        Ok(archive) => archive,
+        Err(error) => return Some(Err(format!("Không mở được tệp nén của hóa đơn: {error}"))),
+    };
+    let found = (0..archive.len()).find(|index| {
+        archive
+            .by_index(*index)
+            .map(|file| !file.is_dir() && file.name().to_lowercase().ends_with(".xml"))
+            .unwrap_or(false)
+    });
+    let Some(found) = found else {
+        return Some(Err("Tệp nén của hóa đơn không có XML".into()));
+    };
+    let mut file = match archive.by_index(found) {
+        Ok(file) => file,
+        Err(error) => return Some(Err(format!("Không đọc được tệp nén của hóa đơn: {error}"))),
+    };
+    let mut xml = Vec::new();
+    match std::io::Read::read_to_end(&mut file, &mut xml) {
+        Ok(_) => Some(Ok(xml)),
+        Err(error) => Some(Err(format!("Không đọc được XML của hóa đơn: {error}"))),
+    }
+}
+
+/// The portal's own verdict that this invoice has no original XML we may read.
+/// Asking a second time gets the same answer, so the JSON detail becomes the
+/// record instead of the file being retried forever.
+pub fn xml_missing(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "không tồn tại",
+        "hồ sơ gốc không tồn tại",
+        "không có quyền tải hóa đơn",
+        "không có quyền",
+        "không tìm thấy",
+        "bản ghi không tồn tại",
+        "chưa có thông tin",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 /// The portal answers `{message}` or `{error}`; anything else is shown raw.
@@ -408,6 +506,7 @@ fn invoice_from_row(company_id: &str, row: &Value, side: InvoiceSide) -> Option<
         status: status(row["tthai"].as_i64().unwrap_or(1)),
         total_vnd: row["tgtttbso"].as_f64().unwrap_or(0.0).max(0.0).round() as u64,
         detail_loaded: false,
+        file_path: None,
     })
 }
 
@@ -419,8 +518,16 @@ fn text(row: &Value, key: &str) -> String {
     }
 }
 
-/// `tdlap` is ISO (`2025-01-31T10:00:00`) or a Vietnamese date.
+/// `tdlap` is a UTC stamp (`2025-01-31T17:00:00Z`), a bare local timestamp
+/// (`2025-01-31T10:00:00`) or a Vietnamese date.
+///
+/// A UTC stamp is midnight in Vietnam written as the previous day at 17:00Z, so
+/// taking its first ten characters would put every invoice one day early. The
+/// shift is what the old app's `formatDate` did too.
 fn date(value: &str) -> Option<NaiveDate> {
+    if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some((stamp.naive_utc() + chrono::TimeDelta::hours(7)).date());
+    }
     let head: String = value.chars().take(10).collect();
     NaiveDate::parse_from_str(&head, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(&head, "%d/%m/%Y"))
@@ -502,6 +609,20 @@ mod tests {
             "tgtttbso": 1100000.0,
             "tthai": 3,
         })
+    }
+
+    #[test]
+    fn a_utc_stamp_is_read_in_vietnam_time() {
+        // 17:00Z is midnight of the next day in Vietnam, which is the date the
+        // invoice itself carries (`NLap`); taking the first ten characters of
+        // the stamp would put every invoice one day early.
+        let mut row = row();
+        row["tdlap"] = json!("2026-08-13T17:00:00Z");
+        let invoice = invoice_from_row("c1", &row, InvoiceSide::Purchase).expect("invoice");
+        assert_eq!(
+            invoice.issued_on,
+            NaiveDate::from_ymd_opt(2026, 8, 14).unwrap()
+        );
     }
 
     #[test]

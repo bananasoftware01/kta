@@ -3,6 +3,7 @@ use std::rc::Rc;
 use crate::application::InvoicePage;
 use crate::domain::{Invoice, InvoiceSide, InvoiceStatus, format_vnd};
 use gpui_kit::base::h_flex;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
@@ -71,9 +72,54 @@ impl InvoiceTableDelegate {
     pub fn truncated(&self) -> bool {
         self.truncated
     }
+
+    /// Where row `row_ix`'s original file sits, relative to the file store root.
+    pub fn file_path(&self, row_ix: usize) -> Option<String> {
+        self.data.get(row_ix)?.file_path.clone()
+    }
+
+    /// The invoice at `row_ix`, for the detail view.
+    pub fn invoice(&self, row_ix: usize) -> Option<Invoice> {
+        self.data.get(row_ix).cloned()
+    }
 }
 
 impl TableDelegate for InvoiceTableDelegate {
+    /// The row menu hands the original file to Finder or the default app. A row
+    /// with no file says so instead of hiding the action, so the feature is
+    /// discoverable before it has data.
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some(invoice) = self.data.get(row_ix).cloned() else {
+            return menu;
+        };
+        // The folder is offered whether or not the file is there: it is where
+        // the original, the HTML rendition and any PDF live.
+        let folder_invoice = invoice.clone();
+        let menu = menu.item(
+            PopupMenuItem::new("Mở thư mục")
+                .on_click(move |_, _, _| crate::ui::reveal::open_invoice_folder(&folder_invoice)),
+        );
+        let Some(path) = invoice.file_path.clone() else {
+            return menu.item(PopupMenuItem::new("Chưa tải bản gốc").disabled(true));
+        };
+        let open_path = path.clone();
+        let reveal_path = path;
+        menu.item(
+            PopupMenuItem::new("Mở bản gốc")
+                .on_click(move |_, _, _| crate::ui::reveal::open(&open_path)),
+        )
+        .item(
+            PopupMenuItem::new("Hiện trong Finder")
+                .on_click(move |_, _, _| crate::ui::reveal::reveal(&reveal_path)),
+        )
+    }
+
     fn columns_count(&self, _: &App) -> usize {
         self.columns.len()
     }

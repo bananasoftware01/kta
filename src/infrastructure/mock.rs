@@ -69,6 +69,21 @@ pub fn detail(invoice_id: &str) -> String {
     .to_string()
 }
 
+/// A stand-in for one invoice's original XML: the shape the portal exports,
+/// with the same fields the JSON detail carries.
+pub fn xml(invoice_id: &str) -> Vec<u8> {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<HDon><DLHDon><TTChung><KHMSHDon>1</KHMSHDon><KHHDon>1C25TAA</KHHDon>\
+<SHDon>{invoice_id}</SHDon><NLap>2025-12-01</NLap><THDon>Hóa đơn GTGT</THDon>\
+</TTChung><NDHDon><NBan><Ten>Công ty mock</Ten><MST>0304043037</MST></NBan>\
+<NMua><Ten>Công ty mua</Ten></NMua><HHDVu><STT>1</STT>\
+<THHDVu>Sản phẩm mock</THHDVu><SLuong>1</SLuong><DGia>500000</DGia>\
+<ThTien>500000</ThTien><TSuat>10%</TSuat></HHDVu></NDHDon></DLHDon></HDon>"
+    )
+    .into_bytes()
+}
+
 /// The rows themselves, with no pauses: one invoice per day, plus a second one
 /// every seventh day.
 fn rows_for(company_id: &str, side: InvoiceSide, range: DateRange) -> Vec<Invoice> {
@@ -105,6 +120,7 @@ fn rows_for(company_id: &str, side: InvoiceSide, range: DateRange) -> Vec<Invoic
                 status: InvoiceStatus::New,
                 total_vnd: 1_100_000,
                 detail_loaded: false,
+                file_path: None,
             });
         }
         index += 1;
