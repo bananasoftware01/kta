@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
@@ -383,19 +384,15 @@ impl DataViewPanel {
         }
     }
 
-    /// Count badge and the right-hand summary, read from the one copy of the
-    /// rows the table delegate owns.
+    /// Two short facts for the bar: how many rows, and what they add up to.
     pub(crate) fn summary(&self, cx: &App) -> (String, String) {
         match &self.data {
             ViewData::Invoices(state) => {
                 let delegate = state.read(cx).delegate();
                 let total = delegate.total();
-                let mut summary = format!("Tổng tiền: {} ₫", format_vnd(delegate.total_vnd()));
+                let mut summary = format!("{} ₫", format_vnd(delegate.total_vnd()));
                 if delegate.truncated() {
-                    summary.push_str(&format!(
-                        " · chỉ hiện {} dòng đầu, thu hẹp bộ lọc để xem thêm",
-                        delegate.count()
-                    ));
+                    summary.push_str(&format!(" · chỉ {} dòng đầu", delegate.count()));
                 }
                 (format!("{total} hóa đơn"), summary)
             }
@@ -410,22 +407,48 @@ impl DataViewPanel {
         }
     }
 
-    /// Period kind, period stepper, side chips and the search box.
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    /// `‹ Tháng 11/2026 ▾ ›` — stepping moves a month at a time, and the label
+    /// opens the period kinds so four buttons do not have to sit in the bar.
+    fn period_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let today = Local::now().date_naive();
-        let kind = self.filter.period.kind;
-        let label = self.filter.period.label();
+        let custom = self.filter.period.kind == PeriodKind::Custom;
+
+        if custom {
+            let picker = self.custom_range.clone();
+            return h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .when_some(picker, |row, picker| {
+                    row.child(
+                        div()
+                            .w(px(250.))
+                            .child(DatePicker::new(&picker).number_of_months(2)),
+                    )
+                })
+                .child(self.period_menu(cx, IconName::ChevronDown, None))
+                .into_any_element();
+        }
 
         let step = |id: &'static str, units: i32, cx: &mut Context<Self>| {
             let panel = cx.entity();
             Button::new(id)
-                .small()
+                .xsmall()
                 .with_variant(ButtonVariant::Ghost)
                 .icon(if units < 0 {
                     IconName::ChevronLeft
                 } else {
                     IconName::ChevronRight
+                })
+                .tooltip(if units < 0 {
+                    "Kỳ trước"
+                } else {
+                    "Kỳ sau"
+                })
+                .accessibility_label(if units < 0 {
+                    "Kỳ trước"
+                } else {
+                    "Kỳ sau"
                 })
                 .disabled(units > 0 && self.filter.period.range.to >= today)
                 .on_click(move |_, _, cx| {
@@ -438,67 +461,176 @@ impl DataViewPanel {
         };
 
         h_flex()
-            .w_full()
-            .flex_wrap()
-            .gap_2()
+            .flex_shrink_0()
+            .gap_0p5()
             .items_center()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(h_flex().gap_1().children(PeriodKind::ALL.map(|choice| {
-                Button::new(SharedString::from(format!("period-{}", choice.label())))
-                    .xsmall()
-                    .label(choice.label())
-                    .with_variant(if kind == choice {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    })
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        // The period containing the first day shown, so
-                        // Tháng → Quý widens to the whole quarter. A custom range
-                        // keeps the days already shown.
-                        panel.filter.period = match choice {
-                            PeriodKind::Custom => Period {
-                                kind: PeriodKind::Custom,
-                                range: panel.filter.period.range,
-                            },
-                            _ => Period::of(choice, panel.filter.period.range.from),
-                        };
-                        panel.sync_calendar(window, cx);
-                        cx.emit(FilterChanged(panel.target.clone()));
-                        cx.notify();
-                    }))
-            })))
-            // The period's own control: a label with a stepper, or — for "Tùy
-            // chọn" — the calendar that defines it, right where the label was.
-            // The picker never wanders to the far end of the toolbar.
-            .child(match (kind, &self.custom_range) {
-                (PeriodKind::Custom, Some(picker)) => h_flex()
-                    .w(px(260.))
-                    .child(DatePicker::new(picker).number_of_months(2))
-                    .into_any_element(),
-                _ => h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(step("period-prev", -1, cx))
-                    .child(
-                        div()
-                            .min_w(px(120.))
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(label),
-                    )
-                    .child(step("period-next", 1, cx))
-                    .into_any_element(),
+            .child(step("period-prev", -1, cx))
+            .child(self.period_menu(cx, IconName::ChevronDown, Some(self.filter.period.label())))
+            .child(step("period-next", 1, cx))
+            .into_any_element()
+    }
+
+    /// The period's label and the kinds behind it.
+    fn period_menu(
+        &self,
+        cx: &mut Context<Self>,
+        icon: IconName,
+        label: Option<String>,
+    ) -> AnyElement {
+        let panel = cx.entity();
+        let kind = self.filter.period.kind;
+        let button = Button::new("period-label")
+            .xsmall()
+            .with_variant(ButtonVariant::Ghost)
+            .tooltip("Chọn kỳ: tháng, quý, năm hoặc những ngày tự chọn")
+            .accessibility_label("Chọn kỳ");
+        let button = match label {
+            Some(label) => button.label(label).dropdown_caret(true),
+            None => button.icon(icon),
+        };
+        button
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for choice in PeriodKind::ALL {
+                    let panel = panel.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(kind == choice)
+                            .on_click(move |_, window, cx| {
+                                panel.update(cx, |panel, cx| {
+                                    panel.set_period_kind(choice, window, cx)
+                                })
+                            }),
+                    );
+                }
+                menu
             })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .w(px(260.))
-                    .children(self.search.as_ref().map(|state| Input::new(state).small())),
+            .into_any_element()
+    }
+
+    /// The one button that talks to the tax portal, labelled by what it will do
+    /// to the period already named beside it.
+    fn fetch_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label_short = if self.coverage.is_empty() {
+            "Tải"
+        } else {
+            "Cập nhật"
+        };
+        let reading_this = matches!(
+            &self.fetch,
+            FetchState::Loading { range, .. } if *range == self.filter.period.range
+        );
+        Button::new("fetch-range")
+            .small()
+            .with_variant(ButtonVariant::Primary)
+            .icon(if self.coverage.is_empty() {
+                IconName::ArrowDown
+            } else {
+                IconName::RefreshCw
+            })
+            .label(if reading_this {
+                "Đang tải…"
+            } else {
+                label_short
+            })
+            // The period's coverage lives here rather than in a permanent line:
+            // it is worth reading, not worth a row of the window.
+            .tooltip(format!(
+                "{label_short} {} từ máy chủ thuế · {}",
+                self.filter.period.label(),
+                self.note()
+            ))
+            .disabled(reading_this)
+            .on_click(
+                cx.listener(|panel, _, _, cx| cx.emit(FetchRangeRequested(panel.target.clone()))),
             )
+            .into_any_element()
+    }
+
+    /// Whatever is not worth a button: the folder of original files and the
+    /// spreadsheet.
+    fn more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let panel = cx.entity();
+        let folder_panel = panel.clone();
+        let export_panel = panel.clone();
+        let side = self.target.item_kind.side();
+        Button::new("data-view-more")
+            .small()
+            .with_variant(ButtonVariant::Ghost)
+            .icon(IconName::Ellipsis)
+            .tooltip("Thêm")
+            .accessibility_label("Thêm")
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                let folder_panel = folder_panel.clone();
+                let export_panel = export_panel.clone();
+                menu.item(PopupMenuItem::new("Xuất Excel…").on_click(move |_, _, cx| {
+                    export_panel.update(cx, |panel, cx| {
+                        cx.emit(ExportRequested(panel.target.clone()))
+                    })
+                }))
+                .item(
+                    PopupMenuItem::new("Mở thư mục kỳ này").on_click(move |_, _, cx| {
+                        folder_panel.update(cx, |panel, _| {
+                            let Some(side) = side else { return };
+                            let folder = crate::domain::range_folder(
+                                &panel.target.company_id,
+                                side,
+                                panel.filter.period.range,
+                            );
+                            crate::ui::reveal::open_folder(&folder);
+                        })
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The thin line under the bar. It appears only when it has news: a read in
+    /// flight, a failed read, or details still arriving behind it.
+    fn status_line(&self, theme: &gpui_kit::component::Theme) -> Option<AnyElement> {
+        let (icon, color) = match &self.fetch {
+            FetchState::Loading { .. } => (IconName::ArrowDown, theme.primary),
+            FetchState::Failed(_) => (IconName::TriangleAlert, theme.danger),
+            FetchState::Idle => {
+                let (done, total) = self.details;
+                let busy = total > 0 && done < total;
+                if !busy && self.queued == 0 {
+                    return None;
+                }
+                (IconName::FileText, theme.muted_foreground)
+            }
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .gap_1p5()
+                .px_4()
+                .py_1()
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(icon).xsmall().text_color(color))
+                .child(div().truncate().child(self.note()))
+                .into_any_element(),
+        )
+    }
+
+    /// Switching the period kind: the period containing the first day shown, so
+    /// Tháng → Quý widens to the whole quarter. A custom range keeps the days
+    /// already shown.
+    fn set_period_kind(&mut self, kind: PeriodKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.period = match kind {
+            PeriodKind::Custom => Period {
+                kind: PeriodKind::Custom,
+                range: self.filter.period.range,
+            },
+            _ => Period::of(kind, self.filter.period.range.from),
+        };
+        self.sync_calendar(window, cx);
+        cx.emit(FilterChanged(self.target.clone()));
+        cx.notify();
     }
 
     /// The book this tab shows; documents have none.
@@ -634,143 +766,59 @@ impl Panel for DataViewPanel {
 impl Render for DataViewPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let (count_label, summary) = self.summary(cx);
-        let note = self.note();
         let is_invoices = self.target.item_kind.side().is_some();
-        let label = self.filter.period.label();
-        // Only the range that is actually being read blocks the button; picking a
-        // different range while one runs simply queues it.
-        let reading_this = matches!(
-            &self.fetch,
-            FetchState::Loading { range, .. } if *range == self.filter.period.range
-        );
+        let (count_label, summary) = self.summary(cx);
 
+        // One row of chrome: the period, the search box, the figures and the two
+        // actions. Everything rarer than that lives behind the "⋯" menu, and the
+        // panel's own tab already says which company and book this is.
         let header = h_flex()
             .w_full()
-            .gap_4()
-            .py_2()
-            .px_4()
+            .gap_2()
             .items_center()
+            .px_4()
+            .py_1p5()
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(format!(
-                                "{} · {}",
-                                self.target.company_name, self.target.item_kind
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(theme.muted)
-                            .text_color(theme.muted_foreground)
-                            .child(count_label),
-                    )
-                    // The note gives way first: the buttons on the right must
-                    // never be pushed off the edge.
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(note),
-                    ),
-            )
+            .when(is_invoices, |row| {
+                row.child(self.period_control(cx)).child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.))
+                        .max_w(px(280.))
+                        .children(self.search.as_ref().map(|state| Input::new(state).small())),
+                )
+            })
+            .child(div().flex_1())
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
                     .text_xs()
                     .debug_selector(|| "data-view-actions".to_string())
                     .child(
                         div()
-                            .max_w(px(300.))
-                            .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(summary),
+                            .text_color(theme.muted_foreground)
+                            .child(count_label),
                     )
-                    // Where this period's files live: XML, the HTML
-                    // renditions and any PDF, one folder per book per month.
-                    .when(is_invoices, |row| {
-                        row.child(
-                            Button::new("open-files")
-                                .small()
-                                .with_variant(ButtonVariant::Ghost)
-                                .icon(IconName::FolderOpen)
-                                .label("Thư mục")
-                                .tooltip("Mở thư mục chứa XML/HTML/PDF của kỳ đang xem")
-                                .on_click(cx.listener(|panel, _, _, _| {
-                                    let Some(side) = panel.target.item_kind.side() else {
-                                        return;
-                                    };
-                                    let folder = crate::domain::range_folder(
-                                        &panel.target.company_id,
-                                        side,
-                                        panel.filter.period.range,
-                                    );
-                                    crate::ui::reveal::open_folder(&folder);
-                                })),
-                        )
-                    })
-                    // The list as a spreadsheet, always available: it reads
-                    // the store, so it never waits on the portal.
-                    .when(is_invoices, |row| {
-                        row.child(
-                            Button::new("export-excel")
-                                .small()
-                                .with_variant(ButtonVariant::Ghost)
-                                .icon(IconName::File)
-                                .label("Excel")
-                                .tooltip("Xuất danh sách đang lọc ra Excel")
-                                .on_click(cx.listener(|panel, _, _, cx| {
-                                    cx.emit(ExportRequested(panel.target.clone()));
-                                })),
-                        )
-                    })
-                    // One button, whose label is the state: read a missing range,
-                    // or read an already-read range again.
-                    .when(is_invoices, |row| {
-                        row.child(
-                            Button::new("fetch-range")
-                                .small()
-                                .with_variant(ButtonVariant::Primary)
-                                .icon(if self.coverage.is_empty() {
-                                    IconName::ArrowDown
-                                } else {
-                                    IconName::RefreshCw
-                                })
-                                .label(if reading_this {
-                                    "Đang tải…".to_string()
-                                } else if self.coverage.is_empty() {
-                                    format!("Tải {label}")
-                                } else {
-                                    format!("Cập nhật {label}")
-                                })
-                                .disabled(reading_this)
-                                .on_click(cx.listener(|panel, _, _, cx| {
-                                    cx.emit(FetchRangeRequested(panel.target.clone()))
-                                })),
-                        )
-                    }),
-            );
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground.opacity(0.6))
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(summary),
+                    ),
+            )
+            .when(is_invoices, |row| row.child(self.more_menu(cx)))
+            .when(is_invoices, |row| row.child(self.fetch_button(cx)));
 
         let body: AnyElement = match &self.data {
             ViewData::Invoices(state) => {
@@ -818,7 +866,7 @@ impl Render for DataViewPanel {
             .size_full()
             .bg(theme.background)
             .child(header)
-            .when(is_invoices, |panel| panel.child(self.toolbar(cx)))
+            .when_some(self.status_line(&theme), |panel, line| panel.child(line))
             .child(div().flex_1().min_h_0().size_full().child(body))
     }
 }
