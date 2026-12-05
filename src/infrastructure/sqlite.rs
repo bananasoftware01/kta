@@ -12,13 +12,15 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::application::{
-    CompanyRepository, DocumentRepository, InvoicePage, InvoiceQuery, InvoiceRepository,
-    RepositoryError, RepositoryResult,
+    CompanyRepository, DetailCoverage, DocumentRepository, InvoicePage, InvoiceQuery,
+    InvoiceRepository, RepositoryError, RepositoryResult,
 };
 use crate::domain::{
     Company, DateRange, Document, DocumentStatus, DocumentType, Invoice, InvoiceSide,
     InvoiceStatus, RangeCoverage,
 };
+
+use super::files::FileStore;
 
 /// Schema version. `PRAGMA user_version` tracks it, and `migrate` upgrades
 /// what an older install left behind.
@@ -342,11 +344,33 @@ impl SqliteRepository {
 
     /// Every indexed file of one company, for the startup check.
     pub fn files_of(&self, company_id: &str) -> RepositoryResult<Vec<InvoiceFile>> {
+        self.files(Some(company_id))
+    }
+
+    /// Drops index rows whose file is gone — deleted or moved by hand — so the
+    /// invoice is read again instead of the table offering a file that is not
+    /// there. Returns how many rows went.
+    pub fn forget_missing_files(&self, store: &FileStore) -> RepositoryResult<usize> {
+        let gone = store.missing(&self.files(None)?);
+        let connection = self.connection()?;
+        let mut removed = 0;
+        for invoice_id in gone {
+            removed += connection
+                .execute(
+                    "DELETE FROM invoice_files WHERE invoice_id = ?1",
+                    params![invoice_id],
+                )
+                .map_err(sql_error)?;
+        }
+        Ok(removed)
+    }
+
+    fn files(&self, company_id: Option<&str>) -> RepositoryResult<Vec<InvoiceFile>> {
         let connection = self.connection()?;
         let mut statement = connection
             .prepare(
                 "SELECT invoice_id, company_id, side, kind, path, sha256, bytes, at
-                 FROM invoice_files WHERE company_id = ?1",
+                 FROM invoice_files WHERE ?1 IS NULL OR company_id = ?1",
             )
             .map_err(sql_error)?;
         let rows = statement
@@ -408,6 +432,49 @@ impl SqliteRepository {
             covered: covered.max(0) as usize,
             days: range.days() as usize,
             last_at: last_at.and_then(|at| NaiveDateTime::parse_from_str(&at, TIME).ok()),
+        })
+    }
+
+    /// How many of a range's invoices have their detail on disk. A tab is one
+    /// book, so this is one row of work in practice; an empty side list (the
+    /// export path) counts both books.
+    fn detail_coverage(
+        &self,
+        company_id: &str,
+        sides: &[InvoiceSide],
+        range: DateRange,
+    ) -> RepositoryResult<DetailCoverage> {
+        let mut values = vec![
+            Value::Text(company_id.to_string()),
+            Value::Text(RangeCoverage::day_key(range.from)),
+            Value::Text(RangeCoverage::day_key(range.to)),
+        ];
+        let mut side_clause = String::new();
+        if !sides.is_empty() {
+            side_clause = format!(" AND i.side IN ({})", placeholders(sides.len()));
+            values.extend(
+                sides
+                    .iter()
+                    .map(|side| Value::Text(side.as_str().to_string())),
+            );
+        }
+        let (total, loaded): (i64, i64) = self
+            .connection()?
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN d.invoice_id IS NOT NULL THEN 1 ELSE 0 END), 0)
+                     FROM invoices i
+                     LEFT JOIN invoice_details d ON d.invoice_id = i.id
+                     WHERE i.company_id = ? AND i.issued_on BETWEEN ? AND ?{side_clause}"
+                ),
+                params_from_iter(values),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql_error)?;
+        Ok(DetailCoverage {
+            loaded: loaded.max(0) as usize,
+            total: total.max(0) as usize,
         })
     }
 
@@ -613,6 +680,15 @@ impl InvoiceRepository for SqliteRepository {
 
     /// Filters in SQL: the totals cover every matching row, the rows themselves
     /// stop at `MAX_ROWS`.
+    fn detail_missing(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<usize> {
+        Ok(self.detail_coverage(company_id, &[side], range)?.missing())
+    }
+
     fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
         self.detail_json(invoice_id)
     }
@@ -647,6 +723,9 @@ impl InvoiceRepository for SqliteRepository {
                 Some(side) => self.coverage_of(&query.company_id, *side, query.range)?,
                 None => RangeCoverage::default(),
             },
+            // Deliberately not filtered: the header's point is how much of the
+            // *range* is on disk, not how much of the current search.
+            details: self.detail_coverage(&query.company_id, &query.sides, query.range)?,
             rows: invoices,
         })
     }
@@ -789,6 +868,7 @@ mod tests {
     use super::{InvoiceFile, SqliteRepository};
     use crate::application::{CompanyRepository, InvoiceQuery, InvoiceRepository, Workspace};
     use crate::domain::{Company, DateRange, DocumentType, Invoice, InvoiceSide, InvoiceStatus};
+    use crate::infrastructure::FileStore;
     use chrono::NaiveDate;
 
     /// A repository over a file no other test touches, removed when dropped.
@@ -1177,6 +1257,118 @@ mod tests {
                 .filter(|invoice| invoice.id != first.invoice_id)
                 .all(|invoice| invoice.file_path.is_none())
         );
+    }
+
+    #[test]
+    fn a_file_deleted_by_hand_is_dropped_from_the_index_so_it_is_read_again() {
+        let db = TempDb::new("prune");
+        db.repository
+            .save(Company::new("c1", "Acme"))
+            .expect("saved");
+        seed(&db.repository);
+        let first = db
+            .repository
+            .pending_files("c1", InvoiceSide::Purchase, march())
+            .expect("pending")
+            .into_iter()
+            .next()
+            .expect("one invoice");
+
+        let root = std::env::temp_dir().join(format!("kta-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = FileStore::new(&root);
+        db.repository
+            .save_file(&InvoiceFile {
+                invoice_id: first.invoice_id.clone(),
+                company_id: "c1".into(),
+                side: InvoiceSide::Purchase,
+                kind: "xml".into(),
+                path: "c1/purchase/2025/03/k25tha-1.xml".into(),
+                sha256: "00".into(),
+                bytes: 42,
+                at: date(3).and_hms_opt(9, 0, 0).unwrap(),
+            })
+            .expect("file indexed");
+
+        // The index names a file the folder does not have: the row goes and the
+        // invoice is queued again, instead of the table offering a dead path.
+        assert_eq!(db.repository.forget_missing_files(&store).unwrap(), 1);
+        assert!(db.repository.files_of("c1").unwrap().is_empty());
+        assert!(
+            db.repository
+                .pending_files("c1", InvoiceSide::Purchase, march())
+                .unwrap()
+                .iter()
+                .any(|invoice| invoice.invoice_id == first.invoice_id)
+        );
+    }
+
+    #[test]
+    fn the_page_says_how_many_of_the_range_have_their_detail_on_disk() {
+        let db = TempDb::new("detail-coverage");
+        db.repository
+            .save(Company::new("c1", "Acme"))
+            .expect("saved");
+        seed(&db.repository);
+        let at = date(3).and_hms_opt(9, 0, 0).unwrap();
+
+        // One invoice of the range has its detail, the other does not.
+        let page = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .expect("query");
+        assert_eq!(page.total, 2);
+        assert_eq!((page.details.loaded, page.details.total), (0, 2));
+
+        db.repository
+            .save_detail("a", "{\"id\":\"a\"}", at)
+            .expect("detail");
+        let page = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .expect("query");
+        assert_eq!((page.details.loaded, page.details.total), (1, 2));
+        assert_eq!(page.details.missing(), 1);
+        assert!(!page.details.complete());
+
+        // One book at a time: the sold invoice has its detail, the purchase one
+        // does not, and that is the question a detail pass asks before it starts.
+        assert_eq!(
+            db.repository
+                .detail_missing("c1", InvoiceSide::Sold, march())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.repository
+                .detail_missing("c1", InvoiceSide::Purchase, march())
+                .unwrap(),
+            1
+        );
+
+        // The count is about the range, not the tab's search: a search that
+        // matches one invoice does not turn the range into "complete".
+        let mut searched = InvoiceQuery::range("c1", march());
+        searched.search = "2000".into();
+        let page = db.repository.query(&searched).expect("query");
+        assert_eq!(page.total, 1, "the search narrowed the rows");
+        assert_eq!(
+            (page.details.loaded, page.details.total),
+            (1, 2),
+            "the detail count still describes the whole range"
+        );
+
+        // A range outside it holds nothing, so nothing is missing.
+        let other = InvoiceQuery::range(
+            "c1",
+            DateRange::new(
+                NaiveDate::from_ymd_opt(2025, 4, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(),
+            ),
+        );
+        let page = db.repository.query(&other).expect("query");
+        assert_eq!((page.details.loaded, page.details.total), (0, 0));
+        assert!(page.details.complete());
     }
 
     #[test]

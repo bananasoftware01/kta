@@ -25,15 +25,15 @@ use gpui_kit::*;
 
 use crate::ui::company_dialog::open_company_dialog;
 use crate::ui::data_view::{
-    DataViewPanel, DetailRequested, ExportRequested, FetchRangeRequested, FetchState,
-    FilterChanged, PanelActivated, PanelClosed, ViewData,
+    DataViewPanel, DetailPassRequested, DetailRequested, ExportRequested, FetchRangeRequested,
+    FetchState, FilterChanged, PanelActivated, PanelClosed, ViewData,
 };
 use crate::ui::detail_panel::{DetailActivated, DetailClosed, DetailState, InvoiceDetailPanel};
 use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
 };
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
-use crate::ui::status_bar::{StatusBar, ToggleExplorer, ToggleHistory};
+use crate::ui::status_bar::{ChooseFileRoot, StatusBar, ToggleExplorer, ToggleHistory};
 use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState, SyncLogPanel};
 
 pub struct Root {
@@ -114,6 +114,18 @@ fn range_label(range: DateRange) -> String {
     }
     .label()
 }
+
+/// A detail pass's line: how many of the invoices it set out to read it read.
+/// A pass with nothing to do says so instead of `0/0 đã tải`.
+fn details_note(done: usize, total: usize) -> String {
+    match total {
+        0 => "không có chi tiết nào cần tải".to_string(),
+        total => format!("{done}/{total} đã tải"),
+    }
+}
+
+/// What runs when a detail pass ends cleanly: the export that waited for it.
+type AfterDetails = Box<dyn FnOnce(&mut Root, &mut Context<Root>)>;
 
 /// One book of one company: the unit a read, a queue and a log line belong to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -260,6 +272,13 @@ impl Root {
         );
         root._subscriptions.push(sub_history);
 
+        let sub_root = cx.subscribe_in(
+            &status_bar,
+            window,
+            |root, _, _: &ChooseFileRoot, window, cx| root.choose_file_root(window, cx),
+        );
+        root._subscriptions.push(sub_root);
+
         let sub_log = cx.subscribe(
             &root.log_panel,
             |root, _, event: &LogActionRequested, cx| match &event.0 {
@@ -282,14 +301,62 @@ impl Root {
         root
     }
 
+    /// Points the invoice files at a folder the user picks: what is already
+    /// saved moves there, so the index (relative paths) keeps resolving and no
+    /// invoice is read again; a folder that already holds files is used as it
+    /// is. The sync's `FileStore` re-reads the choice on every write, so this
+    /// takes effect without a restart.
+    fn choose_file_root(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let status_bar = self.status_bar.clone();
+        cx.spawn(async move |root, cx| {
+            // The folder panel is a blocking OS dialog: never on the UI thread.
+            let Some(path) = cx
+                .background_spawn(async move {
+                    crate::ui::export_dialog::ask_folder("Chọn thư mục lưu tệp hóa đơn")
+                })
+                .await
+            else {
+                return;
+            };
+            let moved = cx
+                .background_spawn(async move { crate::infrastructure::FileStore::set_root(&path) })
+                .await;
+            root.update(cx, |root, cx| {
+                match moved {
+                    Ok(()) => {
+                        // Show the new folder: "where do the files go?" answers itself.
+                        crate::ui::reveal::open_folder("");
+                        status_bar.update(cx, |_, cx| cx.notify());
+                    }
+                    Err(error) => root.sync_error = Some(error.to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Shows the sync log, or takes it away entirely. Removing the dock rather
     /// than closing it is what keeps the 29px strip of its tab bar — and the
     /// title on it — off the screen while the log is hidden.
     fn toggle_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_area.read(cx).has_dock(DockPlacement::Bottom) {
+            self.dock_area.update(cx, |area, cx| {
+                area.remove_dock(DockPlacement::Bottom, window, cx)
+            });
+            return;
+        }
+        self.open_log(window, cx);
+    }
+
+    /// Shows the queue. A read the user asked for is the one moment the dock is
+    /// worth opening by itself: the progress, the cancel button and the reason a
+    /// failure happened all live there, and nobody should have to find them.
+    fn open_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let log_panel = self.log_panel.clone();
         self.dock_area.update(cx, |area, cx| {
             if area.has_dock(DockPlacement::Bottom) {
-                area.remove_dock(DockPlacement::Bottom, window, cx);
                 return;
             }
             area.set_dock(
@@ -557,7 +624,7 @@ impl Root {
                 root.refresh_explorer(Some(&company.id), cx);
                 if !failed {
                     // The list is on screen; the details fill in behind it.
-                    root.start_detail_pass(company.clone(), side, range, None, cx);
+                    root.start_detail_pass(company.clone(), side, range, None, None, cx);
                 }
                 root.start_next(&job, cx);
             })
@@ -571,16 +638,34 @@ impl Root {
     /// invoice, for a detail tab opened before the pass reached it.
     ///
     /// A new pass for the same book stops the previous one; the invoices it did
-    /// not reach stay queued for the next read or the next launch.
+    /// not reach stay queued for the next read or the next launch. `then` runs
+    /// when the pass ends cleanly — an export that needed the details waits for
+    /// them instead of writing a half-empty file.
     fn start_detail_pass(
         &mut self,
         company: Company,
         side: InvoiceSide,
         range: DateRange,
         only: Option<String>,
+        then: Option<AfterDetails>,
         cx: &mut Context<Self>,
     ) {
         let job = Job::new(company.id.clone(), side);
+        // Nothing missing means no line in the queue and no request to the
+        // portal: a pass that would read `0/0` is noise the user cannot act on
+        // (the store, not the open tab, answers — a closed tab must not hide
+        // work, and a tab nobody opened has no coverage to report).
+        if only.is_none()
+            && self
+                .workspace
+                .detail_missing(&company.id, side, range)
+                .is_ok_and(|missing| missing == 0)
+        {
+            if let Some(then) = then {
+                then(self, cx);
+            }
+            return;
+        }
         self.detailing.borrow_mut().insert(job.clone());
         let guard = PresenceGuard {
             set: self.detailing.clone(),
@@ -621,11 +706,11 @@ impl Root {
                     }
                     let fraction = (total > 0).then(|| done as f32 / total as f32);
                     root.update(cx, |root, cx| {
-                        root.set_details(&job, done, total, cx);
+                        root.set_details(&job, done, total, true, cx);
                         root.update_log(
                             log_id,
                             LogState::Running,
-                            format!("{done}/{total} chi tiết"),
+                            details_note(done, total),
                             fraction,
                             cx,
                         );
@@ -661,24 +746,20 @@ impl Root {
                     root.detail_logs.remove(&job);
                 }
                 let (done, total) = progress.details();
-                root.set_details(&job, done, total, cx);
+                root.set_details(&job, done, total, false, cx);
                 // The line has to be closed, or the queue shows a read that
                 // never ends.
                 match (&result, stopped) {
                     (_, true) => root.update_log(
                         log_id,
                         LogState::Cancelled,
-                        format!("{done}/{total} chi tiết"),
+                        details_note(done, total),
                         None,
                         cx,
                     ),
-                    (Ok(_), false) => root.update_log(
-                        log_id,
-                        LogState::Done,
-                        format!("{done}/{total} chi tiết"),
-                        None,
-                        cx,
-                    ),
+                    (Ok(_), false) => {
+                        root.update_log(log_id, LogState::Done, details_note(done, total), None, cx)
+                    }
                     (Err(error), false) => {
                         root.update_log(log_id, LogState::Failed, error.to_string(), None, cx);
                         root.sync_error = Some(format!("Không tải được chi tiết hóa đơn: {error}"));
@@ -690,7 +771,11 @@ impl Root {
                     _ => None,
                 };
                 root.refresh_invoice_panel(&job.company_id, cx);
+                let clean = failure.is_none();
                 root.reload_detail_tabs(failure, cx);
+                if clean && let Some(then) = then {
+                    then(root, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -698,10 +783,17 @@ impl Root {
         .detach();
     }
 
-    fn set_details(&mut self, job: &Job, done: usize, total: usize, cx: &mut Context<Self>) {
+    fn set_details(
+        &mut self,
+        job: &Job,
+        done: usize,
+        total: usize,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.progress.entry(job.clone()).or_default().details = (done, total);
         if let Some(panel) = self.invoice_panel(job) {
-            panel.update(cx, |panel, cx| panel.set_details(done, total, cx));
+            panel.update(cx, |panel, cx| panel.set_details(done, total, running, cx));
         }
         self.repaint_tab_titles(cx);
     }
@@ -721,8 +813,9 @@ impl Root {
             }
         }
         let (done, total) = progress.details;
-        if total > 0 && self.detailing.borrow().contains(job) {
-            panel.update(cx, |panel, cx| panel.set_details(done, total, cx));
+        let running = self.detailing.borrow().contains(job);
+        if total > 0 && running {
+            panel.update(cx, |panel, cx| panel.set_details(done, total, true, cx));
         }
     }
 
@@ -891,6 +984,31 @@ impl Root {
             .map(|(_, panel)| panel.clone())
     }
 
+    /// Reads one tab's missing details without reading its list again — the
+    /// second phase on its own. A list read in flight owns the portal's rate
+    /// limit for that book, so this waits instead of fighting it.
+    fn request_detail_pass(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        let Some(side) = tab.item_kind.side() else {
+            return;
+        };
+        if self
+            .reading
+            .borrow()
+            .contains(&Job::new(tab.company_id.clone(), side))
+        {
+            return;
+        }
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        let range = self
+            .open_panels
+            .get(&tab)
+            .map(|panel| panel.read(cx).filter().period.range)
+            .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
+        self.start_detail_pass(company, side, range, None, None, cx);
+    }
+
     /// Re-runs every open invoice tab of a company: each book is its own tab, so
     /// a finished read refreshes both.
     fn refresh_invoice_panel(&mut self, company_id: &str, cx: &mut Context<Self>) {
@@ -1017,9 +1135,18 @@ impl Root {
         sheets: Vec<ExportSheet>,
         cx: &mut Context<Self>,
     ) {
-        let Some(excel) = self.excel.clone() else {
-            return;
-        };
+        self.export_when_complete(tab, sheets, false, cx);
+    }
+
+    /// `waited` is the second attempt, after a detail pass: whatever is still
+    /// missing then is written as it is rather than looping.
+    fn export_when_complete(
+        &mut self,
+        tab: WorkspaceTab,
+        sheets: Vec<ExportSheet>,
+        waited: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(side) = tab.item_kind.side() else {
             return;
         };
@@ -1027,6 +1154,36 @@ impl Root {
             return;
         };
         let query = panel.read(cx).filter().to_query(&tab.company_id, side);
+        // A sheet built from the invoice lines is only as complete as the
+        // details on disk: read the missing ones first, so the file the user
+        // gets is not quietly half empty.
+        if !waited && sheets.iter().any(|sheet| sheet.needs_detail()) {
+            let missing = panel.read(cx).detail_coverage().missing();
+            if missing > 0
+                && self
+                    .reading
+                    .borrow()
+                    .contains(&Job::new(tab.company_id.clone(), side))
+            {
+                // The read in flight will read the details right after its list;
+                // asking the portal twice for one book would only slow both.
+                self.sync_error =
+                    Some("Đang tải dữ liệu của kỳ này — xuất Excel lại khi tải xong.".into());
+                cx.notify();
+                return;
+            }
+            if missing > 0
+                && let Some(company) = self.workspace.company(&tab.company_id).cloned()
+            {
+                let then: AfterDetails =
+                    Box::new(move |root, cx| root.export_when_complete(tab, sheets, true, cx));
+                self.start_detail_pass(company, side, query.range, None, Some(then), cx);
+                return;
+            }
+        }
+        let Some(excel) = self.excel.clone() else {
+            return;
+        };
         let pairs = match self.collect_export(&query, &sheets) {
             Ok(pairs) => pairs,
             Err(error) => {
@@ -1035,6 +1192,13 @@ impl Root {
                 return;
             }
         };
+        let missing = pairs.iter().filter(|(_, detail)| detail.is_none()).count();
+        if waited && missing > 0 {
+            self.sync_error = Some(format!(
+                "Đã xuất Excel nhưng {missing} hóa đơn chưa tải được chi tiết — \
+                 các dòng chi tiết của chúng để trống."
+            ));
+        }
         let company = self
             .workspace
             .company(&tab.company_id)
@@ -1152,6 +1316,7 @@ impl Root {
                         invoice.side,
                         day,
                         Some(invoice.id.clone()),
+                        None,
                         cx,
                     );
                 }
@@ -1261,20 +1426,34 @@ impl Root {
                 root.ask_export(event.0.clone(), window, cx);
             },
         );
-        let sub_fetch = cx.subscribe(panel, |root, _, event: &FetchRangeRequested, cx| {
-            let Some(side) = event.0.item_kind.side() else {
-                return;
-            };
-            if let Some(company) = root.workspace.company(&event.0.company_id).cloned() {
-                // The tab's own period, so the read matches what is on screen.
-                let range = root
-                    .open_panels
-                    .get(&event.0)
-                    .map(|panel| panel.read(cx).filter().period.range)
-                    .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
-                root.fetch_range(company, side, range, cx);
-            }
-        });
+        let sub_pass = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &DetailPassRequested, window, cx| {
+                root.open_log(window, cx);
+                root.request_detail_pass(event.0.clone(), cx);
+            },
+        );
+        self._subscriptions.push(sub_pass);
+        let sub_fetch = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &FetchRangeRequested, window, cx| {
+                let Some(side) = event.0.item_kind.side() else {
+                    return;
+                };
+                root.open_log(window, cx);
+                if let Some(company) = root.workspace.company(&event.0.company_id).cloned() {
+                    // The tab's own period, so the read matches what is on screen.
+                    let range = root
+                        .open_panels
+                        .get(&event.0)
+                        .map(|panel| panel.read(cx).filter().period.range)
+                        .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
+                    root.fetch_range(company, side, range, cx);
+                }
+            },
+        );
         self._subscriptions.push(sub_activated);
         self._subscriptions.push(sub_closed);
         self._subscriptions.push(sub_filter);
@@ -1562,9 +1741,9 @@ mod tests {
         crate::infrastructure::FileStore::new(root)
     }
     use crate::application::{
-        CompanyRepository, DocumentRepository, FetchProgress, InvoicePage, InvoiceQuery,
-        InvoiceRepository, InvoiceSync, RangeFetch, RepositoryError, RepositoryResult, Workspace,
-        WorkspaceTab,
+        CompanyRepository, DetailCoverage, DocumentRepository, FetchProgress, InvoicePage,
+        InvoiceQuery, InvoiceRepository, InvoiceSync, RangeFetch, RepositoryError,
+        RepositoryResult, Workspace, WorkspaceTab,
     };
     use crate::domain::{
         Company, CompanyItemKind, DateRange, Document, DocumentStatus, DocumentType, Invoice,
@@ -1613,6 +1792,11 @@ mod tests {
         fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
             Ok(None)
         }
+        fn detail_missing(&self, _: &str, _: InvoiceSide, _: DateRange) -> RepositoryResult<usize> {
+            // The fake store never claims to be complete, so a pass still runs
+            // for the tests that watch one.
+            Ok(1)
+        }
         fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
             Ok(self
                 .invoices
@@ -1632,6 +1816,7 @@ mod tests {
                 total: rows.len(),
                 total_vnd: rows.iter().map(|invoice| invoice.total_vnd).sum(),
                 truncated: false,
+                details: DetailCoverage::default(),
                 // The fake store knows nothing about coverage; tests that care
                 // use the real adapter.
                 coverage: RangeCoverage::default(),
@@ -1906,6 +2091,14 @@ mod tests {
             fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
                 Ok(None)
             }
+            fn detail_missing(
+                &self,
+                _: &str,
+                _: InvoiceSide,
+                _: DateRange,
+            ) -> RepositoryResult<usize> {
+                Ok(1)
+            }
             fn all(&self, _: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
                 Ok(Vec::new())
             }
@@ -1941,6 +2134,76 @@ mod tests {
                     assert!(matches!(panel.data, ViewData::Failed(_)));
                     assert_eq!(panel.summary(cx).1, "Không tải được dữ liệu");
                 });
+            })
+            .unwrap();
+    }
+
+    /// A pass with nothing to read must not put a `0/0` line in the queue: the
+    /// store already knows every invoice of the range has its detail.
+    #[gpui_kit::test]
+    fn a_detail_pass_with_nothing_to_read_makes_no_queue_line(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("kta-idle-pass-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        let stored =
+            CompanyRepository::save(&repository, Company::new("c1", "Acme")).expect("saved");
+        let range = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 31).unwrap(),
+        );
+        let mut invoice = invoice();
+        invoice.side = InvoiceSide::Purchase;
+        invoice.issued_on = NaiveDate::from_ymd_opt(2025, 3, 10).unwrap();
+        repository
+            .upsert_invoices(&stored.id, &[invoice.clone()])
+            .expect("invoice");
+        repository
+            .save_detail(
+                &invoice.id,
+                "{}",
+                NaiveDate::from_ymd_opt(2025, 3, 10)
+                    .unwrap()
+                    .and_hms_opt(9, 0, 0)
+                    .unwrap(),
+            )
+            .expect("detail");
+
+        cx.skip_drawing();
+        let window = cx.add_window({
+            let repository = repository.clone();
+            let saved = repository.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    Arc::new(GdtInvoiceSync::new(repository, files.clone())),
+                    window,
+                    cx,
+                )
+            }
+        });
+
+        window
+            .update(cx, |root, _, cx| {
+                let company = root
+                    .workspace
+                    .company(&stored.id)
+                    .cloned()
+                    .expect("company");
+                root.start_detail_pass(company, InvoiceSide::Purchase, range, None, None, cx);
+                assert!(
+                    !root
+                        .log
+                        .iter()
+                        .any(|entry| entry.what.starts_with("Chi tiết")),
+                    "nothing to read, so nothing in the queue: {:?}",
+                    root.log.iter().map(|e| e.what.clone()).collect::<Vec<_>>()
+                );
+                assert!(root.detailing.borrow().is_empty());
             })
             .unwrap();
     }

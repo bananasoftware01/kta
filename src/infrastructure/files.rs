@@ -2,10 +2,16 @@
 //! for an invoice's detail; SQLite only indexes these files, so the folder can
 //! be rebuilt from and the index rebuilt from the folder.
 //!
-//! Layout: `<root>/<company>/<side>/<yyyy>/<mm>/<nbmst>-<khhdon>-<shdon>.<kind>`.
+//! Layout: `<root>/<company>/<side>/<yyyy>/<mm>/<kind>/<nbmst>-<khhdon>-<shdon>.<kind>`.
 //! The four identifying fields are the ones the portal needs to find the
 //! invoice again, so two invoices never share a file and the book is part of
 //! the path (the same invoice can be both sold and bought).
+//!
+//! The root is `<user data dir>/kta/files` until the user picks another folder
+//! from the status bar; that choice is one absolute path in `files-root`, beside
+//! the database. Every path in the index is relative to the root, so moving the
+//! folder (by the app, or by hand and then pointing the app at it) rewrites
+//! nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -27,28 +33,49 @@ pub struct StoredFile {
 
 #[derive(Clone)]
 pub struct FileStore {
-    root: PathBuf,
+    /// `None` means the user's choice in the `files-root` file (or the default
+    /// beside the database), read on every call so a change needs no restart
+    /// and reaches the clones the importer already holds. Tests pass a folder
+    /// and get a fixed one.
+    root: Option<PathBuf>,
 }
 
 impl FileStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: Some(root.into()),
+        }
     }
 
-    /// `<user data dir>/kta/files`, next to the database.
+    /// The folder the user picked, or `<user data dir>/kta/files` beside the
+    /// database.
     pub fn in_data_dir() -> RepositoryResult<Self> {
-        let dir = dirs::data_dir().ok_or_else(|| {
-            RepositoryError("Không tìm thấy thư mục dữ liệu của người dùng".into())
-        })?;
-        Ok(Self::new(dir.join("kta").join("files")))
+        data_dir()?;
+        Ok(Self { root: None })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    pub fn root(&self) -> PathBuf {
+        self.root.clone().unwrap_or_else(default_root)
+    }
+
+    /// The folder the user pointed the app at, when it is not the default.
+    pub fn configured_root() -> Option<PathBuf> {
+        let config = config_file().ok()?;
+        read_root(&config).filter(|root| root.is_absolute())
+    }
+
+    /// Points the store at `root`. The files already saved are moved into it
+    /// when it is empty, so the index (relative paths) keeps resolving and no
+    /// invoice has to be read again; a folder that already holds files is taken
+    /// as it is.
+    pub fn set_root(root: &Path) -> RepositoryResult<()> {
+        let config = config_file()?;
+        let current = read_root(&config).unwrap_or_else(default_root);
+        relocate(&current, &config, root)
     }
 
     pub fn path_of(&self, relative: &str) -> PathBuf {
-        self.root.join(relative)
+        self.root().join(relative)
     }
 
     /// Writes `bytes` for one invoice and returns where they landed and their
@@ -73,7 +100,7 @@ impl FileStore {
             kind,
         );
         let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
-        let absolute = self.root.join(&relative);
+        let absolute = self.root().join(&relative);
         let dir = absolute
             .parent()
             .ok_or_else(|| RepositoryError(format!("Đường dẫn tệp không hợp lệ: {relative}")))?;
@@ -111,6 +138,120 @@ impl FileStore {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn data_dir() -> RepositoryResult<PathBuf> {
+    dirs::data_dir()
+        .map(|dir| dir.join("kta"))
+        .ok_or_else(|| RepositoryError("Không tìm thấy thư mục dữ liệu của người dùng".into()))
+}
+
+/// One absolute path, one line, beside the database — like the theme choice, so
+/// the setting needs no table.
+fn config_file() -> RepositoryResult<PathBuf> {
+    Ok(data_dir()?.join("files-root"))
+}
+
+fn default_root() -> PathBuf {
+    dirs::data_dir()
+        .map(|dir| dir.join("kta").join("files"))
+        .unwrap_or_else(|| PathBuf::from("kta").join("files"))
+}
+
+fn read_root(path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(PathBuf::from(line))
+}
+
+fn write_root(path: &Path, root: &Path) -> RepositoryResult<()> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(path, format!("{}\n", root.display())).map_err(|error| {
+        RepositoryError(format!(
+            "Không lưu được thư mục tệp {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Moves the store from `current` to `root` and remembers the choice. Split out
+/// from `set_root` so both halves are testable without the real data dir.
+///
+/// A folder that already holds files is used as it is and nothing is moved: the
+/// user may have moved the store there by hand, which is the one way to change
+/// volumes by themselves. Nothing is ever deleted, so a wrong pick costs a
+/// folder full of invoices, not one lost.
+fn relocate(current: &Path, config: &Path, root: &Path) -> RepositoryResult<()> {
+    if current == root {
+        return Ok(());
+    }
+    std::fs::create_dir_all(root).map_err(|error| {
+        RepositoryError(format!(
+            "Không tạo được thư mục {}: {error}",
+            root.display()
+        ))
+    })?;
+    let empty = std::fs::read_dir(root)
+        .map_err(|error| {
+            RepositoryError(format!(
+                "Không đọc được thư mục {}: {error}",
+                root.display()
+            ))
+        })?
+        .next()
+        .is_none();
+    if empty {
+        move_contents(current, root)?;
+    }
+    write_root(config, root)
+}
+
+/// Moves one folder's entries into another, one at a time: the two may sit on
+/// different volumes, where a whole-folder rename does not work. A failure part
+/// way puts back what already moved, so a store is never split between folders.
+fn move_contents(from: &Path, to: &Path) -> RepositoryResult<()> {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        // Nothing saved yet: there is nothing to move.
+        Err(_) => return Ok(()),
+    };
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in entries {
+        let moved_to = move_entry(entry, from, to);
+        match moved_to {
+            Ok(pair) => moved.push(pair),
+            Err(error) => {
+                for (target, source) in moved.into_iter().rev() {
+                    let _ = std::fs::rename(target, source);
+                }
+                return Err(error);
+            }
+        }
+    }
+    // Best effort: a leftover empty folder costs nothing.
+    let _ = std::fs::remove_dir(from);
+    Ok(())
+}
+
+fn move_entry(
+    entry: std::io::Result<std::fs::DirEntry>,
+    from: &Path,
+    to: &Path,
+) -> RepositoryResult<(PathBuf, PathBuf)> {
+    let entry = entry
+        .map_err(|error| RepositoryError(format!("Không đọc được {}: {error}", from.display())))?;
+    let source = entry.path();
+    let target = to.join(entry.file_name());
+    std::fs::rename(&source, &target).map_err(|error| {
+        RepositoryError(format!(
+            "Không chuyển được {} sang {}: {error}",
+            source.display(),
+            target.display()
+        ))
+    })?;
+    Ok((target, source))
 }
 
 #[cfg(test)]
@@ -234,5 +375,79 @@ mod tests {
         std::fs::remove_file(store.path_of(&stored.path)).unwrap();
         assert_eq!(store.missing(&files), vec!["i1".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kta-files-root-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn moving_the_store_takes_the_files_and_remembers_the_choice() {
+        let dir = temp_dir("move");
+        let old = dir.join("old");
+        let new = dir.join("new");
+        let config = dir.join("files-root");
+        std::fs::create_dir_all(old.join("c1/sold/2025/12/xml")).unwrap();
+        std::fs::write(old.join("c1/sold/2025/12/xml/a.xml"), "<HDon/>").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+
+        relocate(&old, &config, &new).expect("moved");
+
+        // Relative paths (the index) still resolve, under the new root.
+        assert!(new.join("c1/sold/2025/12/xml/a.xml").is_file());
+        assert!(!old.exists());
+        assert_eq!(read_root(&config), Some(new.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_already_holds_files_is_pointed_at_and_left_alone() {
+        let dir = temp_dir("keep");
+        let old = dir.join("old");
+        let new = dir.join("new");
+        let config = dir.join("files-root");
+        std::fs::create_dir_all(old.join("c1")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("keep.xml"), "x").unwrap();
+
+        // The user moved the store by hand: nothing is merged or overwritten.
+        relocate(&old, &config, &new).expect("pointed at");
+        assert_eq!(read_root(&config), Some(new.clone()));
+        assert!(old.join("c1").is_dir(), "the old folder was not touched");
+        assert!(
+            new.join("keep.xml").is_file(),
+            "the user's folder was not touched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A target the process cannot write to: the move fails on the entry it
+    /// tries, and everything already moved has to come back.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_that_fails_leaves_the_store_in_one_piece() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("rollback");
+        let old = dir.join("old");
+        let new = dir.join("new");
+        let config = dir.join("files-root");
+        std::fs::create_dir_all(old.join("c1")).unwrap();
+        std::fs::write(old.join("c1/a.xml"), "x").unwrap();
+        std::fs::write(old.join("c1/b.xml"), "y").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        assert!(relocate(&old, &config, &new).is_err());
+        assert!(old.join("c1/a.xml").is_file());
+        assert!(old.join("c1/b.xml").is_file());
+        assert_eq!(read_root(&config), None, "a failed move is not remembered");
+
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

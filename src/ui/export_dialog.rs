@@ -129,6 +129,19 @@ pub fn ask_save_path(default_name: &str) -> Option<PathBuf> {
         "POSIX path of (choose file name with prompt \"Lưu tệp Excel\" \
          default name \"{name}\" default location (path to downloads folder))"
     );
+    run_osascript(&script)
+}
+
+/// Asks the OS for a folder with the native panel. Blocks like `ask_save_path`,
+/// so it belongs on a background task too.
+pub fn ask_folder(prompt: &str) -> Option<PathBuf> {
+    let prompt = prompt.replace(['"', '\\'], "");
+    run_osascript(&format!(
+        "POSIX path of (choose folder with prompt \"{prompt}\")"
+    ))
+}
+
+fn run_osascript(script: &str) -> Option<PathBuf> {
     let output = std::process::Command::new("osascript")
         .arg("-e")
         .arg(script)

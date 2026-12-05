@@ -10,11 +10,13 @@ use crate::domain::{
     Invoice, KIND_HTML, KIND_PDF, invoice_file_path, invoice_folder, sibling_path,
 };
 
-/// The file store root every install uses. Mirrors
-/// `infrastructure::FileStore::in_data_dir` — the panel is handed rows, not the
-/// store, so the root is resolved here instead of threaded through the UI.
+/// The file store root: the folder the user picked, or the default beside the
+/// database (`infrastructure::FileStore` owns that choice). The panel is handed
+/// rows, not the store, so the root is resolved here and read fresh each call,
+/// which is what makes a folder change take effect without a restart.
 pub fn root() -> Option<PathBuf> {
-    Some(dirs::data_dir()?.join("kta").join("files"))
+    let default = dirs::data_dir()?.join("kta").join("files");
+    Some(crate::infrastructure::FileStore::configured_root().unwrap_or(default))
 }
 
 /// Opens the file with the default app.
@@ -60,6 +62,17 @@ pub fn open_invoice_folder(invoice: &Invoice) {
         None => invoice_folder(&invoice.company_id, invoice.side, invoice.issued_on),
     };
     open_folder(&folder);
+}
+
+/// Opens — creating it first — the `pdf/` folder this invoice's PDF belongs in,
+/// so a PDF the user saved (or printed from the HTML rendition) has a place to
+/// go that the app already looks in.
+pub fn open_pdf_folder(invoice: &Invoice) {
+    let relative = match &invoice.file_path {
+        Some(path) => sibling_path(path, KIND_PDF),
+        None => side_sibling(invoice, KIND_PDF),
+    };
+    open_folder(&parent_of(&relative));
 }
 
 /// Whether a sibling file of another kind exists — a PDF someone dropped in

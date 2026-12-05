@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
 use crate::application::InvoicePage;
-use crate::domain::{Invoice, InvoiceSide, InvoiceStatus, format_vnd};
-use gpui_kit::base::h_flex;
+use crate::domain::{Invoice, InvoiceSide, format_vnd};
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -29,6 +30,18 @@ fn partner_column(side: InvoiceSide) -> &'static str {
     }
 }
 
+/// The table's own horizontal gap, with no vertical padding: columns keep the
+/// breathing room between them, while each cell's content (the status band
+/// especially) reaches the row's top and bottom edges.
+fn column_gap() -> Edges<Pixels> {
+    Edges {
+        left: px(8.),
+        right: px(8.),
+        top: px(0.),
+        bottom: px(0.),
+    }
+}
+
 impl InvoiceTableDelegate {
     /// `side` is the book this table holds: it decides nothing about the rows,
     /// only that the partner column names the other party correctly — a purchase
@@ -40,15 +53,25 @@ impl InvoiceTableDelegate {
             total_vnd: page.total_vnd,
             truncated: page.truncated,
             columns: vec![
-                Column::new("number", "Số HĐ").width(90.),
-                Column::new("symbol", "Ký hiệu").width(90.),
-                Column::new("issued_on", "Ngày lập").width(110.),
-                Column::new("partner", partner_column(side)).width(320.),
-                Column::new("total", "Tổng tiền").width(130.).text_right(),
-                Column::new("status", "Trạng thái").width(190.),
-                // Whether this invoice's detail is on disk; the list arrives
-                // first and the details fill in behind it.
-                Column::new("detail", "Chi tiết").width(90.),
+                Column::new("number", "Số HĐ")
+                    .width(100.)
+                    .paddings(column_gap()),
+                Column::new("symbol", "Ký hiệu")
+                    .width(90.)
+                    .paddings(column_gap()),
+                Column::new("issued_on", "Ngày lập")
+                    .width(110.)
+                    .paddings(column_gap()),
+                Column::new("partner", partner_column(side))
+                    .width(320.)
+                    .paddings(column_gap()),
+                Column::new("total", "Tổng tiền")
+                    .width(130.)
+                    .text_right()
+                    .paddings(column_gap()),
+                Column::new("status", "Trạng thái")
+                    .width(120.)
+                    .paddings(column_gap()),
             ],
         }
     }
@@ -106,12 +129,12 @@ impl TableDelegate for InvoiceTableDelegate {
                 .on_click(move |_, _, _| crate::ui::reveal::open_invoice_folder(&folder_invoice)),
         );
         let Some(path) = invoice.file_path.clone() else {
-            return menu.item(PopupMenuItem::new("Chưa tải bản gốc").disabled(true));
+            return menu.item(PopupMenuItem::new("Chưa tải XML").disabled(true));
         };
         let open_path = path.clone();
         let reveal_path = path;
         menu.item(
-            PopupMenuItem::new("Mở bản gốc")
+            PopupMenuItem::new("Mở XML")
                 .on_click(move |_, _, _| crate::ui::reveal::open(&open_path)),
         )
         .item(
@@ -141,41 +164,96 @@ impl TableDelegate for InvoiceTableDelegate {
     ) -> impl IntoElement {
         let row = &self.data[row_ix];
 
-        match self.columns[col_ix].key.as_ref() {
-            "number" => div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(row.number.clone())
-                .into_any_element(),
+        let cell: AnyElement = match self.columns[col_ix].key.as_ref() {
+            "number" => {
+                let theme = cx.theme();
+                // The list arrives before the details, so each row carries the
+                // one fact the removed column used to hold: a theme green dot
+                // when this invoice can be read offline, a muted one until the
+                // detail pass reaches it.
+                let (loaded, pending) = (theme.success, theme.muted_foreground);
+                let dot = if row.detail_loaded { loaded } else { pending };
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    // Hovering the dot says what the two colours mean — the
+                    // column that used to spell it out is gone. The wrapper is
+                    // a 12px target so a 6px dot is still easy to hit.
+                    .child(
+                        HoverCard::new(("detail-dot", row_ix))
+                            .trigger(
+                                div()
+                                    .size(px(12.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(dot)),
+                            )
+                            .content(move |_, _, _| {
+                                v_flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(div().size(px(6.)).rounded_full().bg(loaded))
+                                            .child("Đã tải chi tiết — mở được offline"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(div().size(px(6.)).rounded_full().bg(pending))
+                                            .child("Chưa tải chi tiết — bấm dòng để tải"),
+                                    )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(row.number.clone()),
+                    )
+                    .into_any_element()
+            }
             "symbol" => div().child(row.symbol.clone()).into_any_element(),
             "issued_on" => div()
                 .child(row.issued_on.format("%d/%m/%Y").to_string())
                 .into_any_element(),
-            "partner" => h_flex()
-                .gap_1p5()
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(row.partner_name.clone()),
-                )
-                .child(div().text_xs().child(format!("({})", row.partner_tax_code)))
-                .into_any_element(),
-            "status" => {
-                let theme = cx.theme();
-                let color = match row.status {
-                    InvoiceStatus::New | InvoiceStatus::Replacement | InvoiceStatus::Adjustment => {
-                        theme.success
-                    }
-                    InvoiceStatus::Replaced | InvoiceStatus::Adjusted => theme.warning,
-                    InvoiceStatus::Cancelled => theme.danger,
-                };
-                // Let the table own cell padding; only the small dot is colored.
+            "partner" => {
+                // A retail sale has no buyer, and an empty tax code must not
+                // leave a bare "()" behind.
+                let tax_code = row.partner_tax_code.trim().to_string();
                 h_flex()
-                    .items_center()
                     .gap_1p5()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(row.partner_label().to_string()),
+                    )
+                    .when(!tax_code.is_empty(), |this| {
+                        this.child(div().text_xs().child(format!("({tax_code})")))
+                    })
+                    .into_any_element()
+            }
+            // The status is the cell's own tint, not a chip sitting in it: the
+            // whole cell takes a low-opacity theme token, so a scan down the
+            // column reads the mix of new, replaced and cancelled invoices at
+            // a glance. The column has no padding, so the band runs edge to
+            // edge; the inner padding only keeps the label off the boundary.
+            "status" => {
+                let color = crate::ui::status_color(row.status, cx.theme());
+                div()
+                    .w_full()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .px_1p5()
+                    .py_0p5()
+                    .bg(color.opacity(0.12))
+                    .text_color(color)
                     .text_xs()
-                    .text_color(theme.foreground)
-                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(color))
-                    .child(row.status.to_string())
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(row.status.short())
                     .into_any_element()
             }
             "total" => div()
@@ -184,27 +262,12 @@ impl TableDelegate for InvoiceTableDelegate {
                 .font_weight(FontWeight::MEDIUM)
                 .child(format_vnd(row.total_vnd))
                 .into_any_element(),
-            "detail" => {
-                let theme = cx.theme();
-                if row.detail_loaded {
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.success)
-                        .child(Icon::new(IconName::Check).xsmall())
-                        .child("Đã tải")
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("—")
-                        .into_any_element()
-                }
-            }
             _ => div().into_any_element(),
-        }
+        };
+
+        // The columns ask for no padding, so every cell content is centred in
+        // the row it owns rather than left at the top of it.
+        h_flex().w_full().h_full().child(cell).into_any_element()
     }
 }
 
@@ -222,6 +285,7 @@ mod tests {
             total,
             total_vnd,
             coverage: RangeCoverage::default(),
+            details: crate::application::DetailCoverage::default(),
         }
     }
 
@@ -251,7 +315,6 @@ mod tests {
                 "Người bán",
                 "Tổng tiền",
                 "Trạng thái",
-                "Chi tiết",
             ]
         );
     }

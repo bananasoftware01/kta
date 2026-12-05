@@ -12,13 +12,12 @@ use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::application::WorkspaceTab;
-use crate::domain::{Invoice, InvoiceDetail, InvoiceStatus, Party};
+use crate::domain::{Invoice, InvoiceDetail, Party};
 
 use crate::ui::detail_items_table::DetailItemsDelegate;
 
@@ -178,29 +177,14 @@ impl InvoiceDetailPanel {
             .into_any_element()
     }
 
-    /// The status as a native outline tag, coloured by what it means.
-    fn status(&self, status: InvoiceStatus) -> AnyElement {
-        let variant = match status {
-            InvoiceStatus::New | InvoiceStatus::Replacement | InvoiceStatus::Adjustment => {
-                TagVariant::Success
-            }
-            InvoiceStatus::Replaced | InvoiceStatus::Adjusted => TagVariant::Warning,
-            InvoiceStatus::Cancelled => TagVariant::Danger,
-        };
-        Tag::new()
-            .with_variant(variant)
-            .outline()
-            .rounded_full()
-            .child(status.to_string())
-            .into_any_element()
-    }
-
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let has_file = self.invoice.file_path.is_some();
         let has_detail = self.detail.is_some();
-        // A PDF is not fetched by the app, but it is where the others are: if
-        // one was dropped into the month's `pdf/` folder, offer it.
+        // A PDF is not fetched by the app, but it is where the others are: a
+        // PDF dropped in (or saved there from the HTML rendition's print
+        // dialog) is opened, and when there is none the folder it belongs in
+        // opens instead of a dead button.
         let has_pdf = crate::ui::reveal::has_pdf(&self.invoice);
         let invoice = &self.invoice;
 
@@ -251,7 +235,7 @@ impl InvoiceDetailPanel {
                             .child(meta),
                     ),
             )
-            .child(self.status(invoice.status))
+            .child(crate::ui::status_tag(invoice.status, &theme))
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -264,9 +248,9 @@ impl InvoiceDetailPanel {
                             .label("XML")
                             .disabled(!has_file)
                             .tooltip(if has_file {
-                                "Mở bản gốc bằng ứng dụng mặc định"
+                                "Mở tệp XML bằng ứng dụng mặc định"
                             } else {
-                                "Chưa tải bản gốc của hóa đơn này"
+                                "Chưa tải tệp XML của hóa đơn này"
                             })
                             .on_click(cx.listener(|panel, _, _, _| {
                                 if let Some(path) = panel.invoice.file_path.clone() {
@@ -280,17 +264,20 @@ impl InvoiceDetailPanel {
                             .with_variant(ButtonVariant::Ghost)
                             .icon(IconName::File)
                             .label("PDF")
-                            .disabled(!has_pdf)
                             .tooltip(if has_pdf {
-                                "Mở bản PDF trong thư mục pdf/ của kỳ"
+                                "Mở bản PDF của hóa đơn"
                             } else {
-                                "Chưa có PDF: thả tệp vào thư mục pdf/ của kỳ"
+                                "Chưa có PDF: mở thư mục pdf/ của kỳ để thả tệp vào"
                             })
-                            .on_click(cx.listener(|panel, _, _, _| {
-                                crate::ui::reveal::open_sibling(
-                                    &panel.invoice,
-                                    crate::domain::KIND_PDF,
-                                );
+                            .on_click(cx.listener(move |panel, _, _, _| {
+                                if has_pdf {
+                                    crate::ui::reveal::open_sibling(
+                                        &panel.invoice,
+                                        crate::domain::KIND_PDF,
+                                    );
+                                } else {
+                                    crate::ui::reveal::open_pdf_folder(&panel.invoice);
+                                }
                             })),
                     )
                     .child(

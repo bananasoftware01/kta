@@ -62,6 +62,21 @@ pub struct Invoice {
     pub file_path: Option<String>,
 }
 
+impl Invoice {
+    /// The other party as the table names it. A sold invoice the portal left
+    /// with no buyer is a retail sale — no name, no tax code — and the old app
+    /// printed "Bán cho người tiêu dùng" for it instead of an empty cell.
+    pub fn partner_label(&self) -> &str {
+        if !self.partner_name.is_empty() {
+            &self.partner_name
+        } else if self.side == InvoiceSide::Sold {
+            "Bán cho người tiêu dùng"
+        } else {
+            ""
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvoiceStatus {
     New,
@@ -96,6 +111,20 @@ impl InvoiceStatus {
         ]
         .into_iter()
         .find(|status| status.as_str() == value)
+    }
+
+    /// The table's own label. `Display` keeps the portal's full phrase, which
+    /// an Excel export writes cell for cell; a grid column needs a chip, not a
+    /// sentence, so this is the short form of the same fact.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::New => "HĐ mới",
+            Self::Replacement => "HĐ thay thế",
+            Self::Adjustment => "HĐ điều chỉnh",
+            Self::Replaced => "Bị thay thế",
+            Self::Adjusted => "Bị điều chỉnh",
+            Self::Cancelled => "Đã hủy",
+        }
     }
 }
 
@@ -181,5 +210,54 @@ mod tests {
             "Hóa đơn đã bị điều chỉnh"
         );
         assert_eq!(InvoiceStatus::Cancelled.to_string(), "Hóa đơn đã bị hủy");
+    }
+
+    #[test]
+    fn the_table_label_says_the_same_thing_short() {
+        for status in [
+            InvoiceStatus::New,
+            InvoiceStatus::Replacement,
+            InvoiceStatus::Adjustment,
+            InvoiceStatus::Replaced,
+            InvoiceStatus::Adjusted,
+            InvoiceStatus::Cancelled,
+        ] {
+            assert!(
+                status.short().chars().count() < status.to_string().chars().count(),
+                "{} is not shorter than {}",
+                status.short(),
+                status
+            );
+        }
+        assert_eq!(InvoiceStatus::New.short(), "HĐ mới");
+        assert_eq!(InvoiceStatus::Cancelled.short(), "Đã hủy");
+    }
+
+    #[test]
+    fn a_sold_invoice_without_a_buyer_is_a_retail_sale() {
+        let mut invoice = Invoice {
+            id: "i1".into(),
+            company_id: "c1".into(),
+            side: InvoiceSide::Sold,
+            number: "783".into(),
+            symbol: "C25TAA/001".into(),
+            symbol_template: "1".into(),
+            seller_tax_code: "0106180909".into(),
+            issued_on: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
+            partner_name: String::new(),
+            partner_tax_code: String::new(),
+            status: InvoiceStatus::New,
+            total_vnd: 1_100_000,
+            detail_loaded: false,
+            file_path: None,
+        };
+        assert_eq!(invoice.partner_label(), "Bán cho người tiêu dùng");
+
+        // A named buyer wins, and a purchase book has no retail case.
+        invoice.partner_name = "CÔNG TY MUA".into();
+        assert_eq!(invoice.partner_label(), "CÔNG TY MUA");
+        invoice.partner_name.clear();
+        invoice.side = InvoiceSide::Purchase;
+        assert_eq!(invoice.partner_label(), "");
     }
 }

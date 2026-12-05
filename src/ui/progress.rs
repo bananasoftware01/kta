@@ -1,14 +1,14 @@
-//! A thin determined progress bar, shared by the invoice tab and the sync log.
+//! A thin determined progress bar for the queue dock.
 //!
-//! A read is slow enough that a count alone feels stuck, so both places draw the
-//! same bar: how much of the list (or of the details) has arrived.
+//! A read is slow enough that a count alone feels stuck, so each line in the
+//! sync log draws a bar: how much of the list (or of the details) has arrived.
+//! The invoice tab does not draw one of these — its status line points at the
+//! queue instead, and the queue opens itself when the user asks for a read.
 
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-/// Height of the tab's bar; the log uses a shorter one.
-pub const TAB_HEIGHT: f32 = 3.;
 pub const ROW_HEIGHT: f32 = 4.;
 
 /// `fraction` is 0..=1, or `None` while the total is still unknown (before the

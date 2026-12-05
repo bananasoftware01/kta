@@ -1,5 +1,36 @@
 ## Manage invoices
 
 ### TODO:
-- [ ] think about pdf file, how to store, print, export if need. it is both kind of pdf
-- [ ] think about allow user to custom place to store file, what is user move folder, rename, delete ...
+- [x] rename "chi tiết" to đã tải — the tab counter reads `· đã tải 12/300`, and
+      the per-invoice fact is the dot at the start of the `Số HĐ` column (theme
+      green when the detail is on disk, muted until it is) instead of a column of
+      its own. The sync log keeps the job name `Chi tiết …` because that line *is*
+      the detail pass, running or done.
+- [x] pdf — the portal has no PDF, so none is fetched: a PDF is either dropped
+      into the invoice's `pdf/` folder (the `PDF` button opens it) or saved there
+      from the `HTML` rendition's print dialog (`⌘P` → `Save as PDF`). Export in
+      bulk stays the `Excel` button.
+- [x] custom file folder — the folder icon in the status bar picks one. The files
+      already saved are moved into a new empty folder, so nothing is re-read; a
+      folder that already holds files is used as it is, which is the way to move
+      the store by hand. The choice is `<user data dir>/kta/files-root`.
+- [x] a file deleted by hand is dropped from the index at startup, so its invoice
+      is read again instead of the table offering a file that is not there.
+- [x] sync state, in four answers the tab can never disagree on: `chưa tải`,
+      `còn N ngày`, `còn N chi tiết`, `đã tải đủ` — one status line under the
+      header (always on), a theme-coloured icon, a spinner and the percentage
+      while a read runs (the bar and the cancel button live in the `Nhật ký tải`
+      dock, which opens itself when you ask for a read), and a button that names
+      the next step
+      (`Tải Tháng 12/2025`, `Tải nốt 19 ngày`, `Tải chi tiết`, `Cập nhật`,
+      `Thử lại`). The row dot's tooltip explains green vs grey. The `Nhật ký tải`
+      dock opens itself on a click, so the bar, the count and `Hủy` are in one
+      place instead of a second bar in the tab.
+- [x] no more `0/0 đã tải` lines: a detail pass the store says has nothing to
+      read is not started at all; one that runs with an empty range says
+      `không có chi tiết nào cần tải`.
+- [x] export waits for missing details: a sheet built from invoice lines reads
+      them first (a detail pass, logged and cancellable), then writes the file, so
+      no sheet is quietly half empty.
+- [ ] an *edited* file is hashed but not compared, and the folder cannot rebuild
+      the index yet.

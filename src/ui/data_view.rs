@@ -3,6 +3,8 @@
 //! invoices to read unfiltered, and because "is this period even on my machine?"
 //! has to be answerable without guessing.
 
+use std::time::Duration;
+
 use chrono::Local;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -15,7 +17,9 @@ use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::application::{InvoicePage, InvoiceQuery, RepositoryError, WorkspaceTab};
+use crate::application::{
+    DetailCoverage, InvoicePage, InvoiceQuery, RepositoryError, WorkspaceTab,
+};
 use crate::domain::{
     CompanyItemKind, DateRange, Document, InvoiceSide, Period, PeriodKind, RangeCoverage,
     format_vnd,
@@ -32,6 +36,10 @@ pub struct FilterChanged(pub WorkspaceTab);
 
 /// The user asked to read the shown range from the tax portal.
 pub struct FetchRangeRequested(pub WorkspaceTab);
+
+/// The user asked for the shown range's missing details (line items), without
+/// reading the list again.
+pub struct DetailPassRequested(pub WorkspaceTab);
 
 /// Which days a tab shows, and the one filter that matters when even a quarter
 /// holds thousands of invoices. The side is not a filter: each tab *is* one book.
@@ -89,6 +97,57 @@ pub enum FetchState {
     Failed(String),
 }
 
+/// What the user has for the range on screen, in the order they meet it. Every
+/// piece of chrome reads this one value — the status line, the button's label
+/// and the button's action — so they can never tell different stories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    /// Never read from the portal.
+    Missing,
+    /// Some days are on disk, some are not.
+    Partial { missing: usize },
+    /// The list is complete; some invoices still have no detail.
+    Details { loaded: usize, total: usize },
+    /// Everything this tab shows is on disk.
+    Complete,
+}
+
+/// A running read's bar: exact when a total is known, sliding when it is not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ProgressState {
+    Determinate(f32),
+    Indeterminate,
+}
+
+impl ProgressState {
+    fn percent(self) -> Option<f32> {
+        match self {
+            Self::Determinate(value) => Some(value),
+            Self::Indeterminate => None,
+        }
+    }
+}
+
+/// The rule behind [`SyncState`], kept on its own so it can be checked without a
+/// window: days first, then details, then done.
+pub fn sync_state_for(coverage: &RangeCoverage, details: DetailCoverage) -> SyncState {
+    if coverage.is_empty() {
+        return SyncState::Missing;
+    }
+    if !coverage.is_complete() {
+        return SyncState::Partial {
+            missing: coverage.missing(),
+        };
+    }
+    if !details.complete() {
+        return SyncState::Details {
+            loaded: details.loaded,
+            total: details.total,
+        };
+    }
+    SyncState::Complete
+}
+
 /// What a panel shows: one loaded table, or why loading failed.
 pub enum ViewData {
     Invoices(Entity<TableState<InvoiceTableDelegate>>),
@@ -139,6 +198,12 @@ pub struct DataViewPanel {
     fetch: FetchState,
     /// Details (line items) read so far, and how many the pass intended to read.
     details: (usize, usize),
+    /// A detail pass is running for this tab's book.
+    detailing: bool,
+    /// How many of the shown range's invoices have their detail on disk, from
+    /// the last page the store answered. The rows alone cannot say it: they are
+    /// capped and filtered, this is the whole range.
+    detail_coverage: DetailCoverage,
     /// Ranges of this company waiting behind the one in flight.
     queued: usize,
     search: Option<Entity<InputState>>,
@@ -193,6 +258,8 @@ impl DataViewPanel {
             coverage,
             fetch: FetchState::Idle,
             details: (0, 0),
+            detailing: false,
+            detail_coverage: DetailCoverage::default(),
             queued: 0,
             search: search.clone(),
             custom_range: custom_range.clone(),
@@ -258,10 +325,19 @@ impl DataViewPanel {
         }
     }
 
-    /// The detail pass reported how far it has got.
-    pub fn set_details(&mut self, done: usize, total: usize, cx: &mut Context<Self>) {
-        if self.details != (done, total) {
+    /// The detail pass reported how far it has got, and whether it is still
+    /// running — a cancelled pass leaves `done < total` behind, which must not
+    /// read as "still working".
+    pub fn set_details(
+        &mut self,
+        done: usize,
+        total: usize,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.details != (done, total) || self.detailing != running {
             self.details = (done, total);
+            self.detailing = running;
             cx.notify();
         }
     }
@@ -291,6 +367,7 @@ impl DataViewPanel {
         match page {
             Ok(page) => {
                 self.coverage = page.coverage.clone();
+                self.detail_coverage = page.details;
                 if let ViewData::Invoices(state) = &self.data {
                     let side = self.side();
                     state.update(cx, |state, cx| {
@@ -314,6 +391,11 @@ impl DataViewPanel {
         &self.fetch
     }
 
+    /// How much of the shown range's detail is on disk, as the last page said.
+    pub fn detail_coverage(&self) -> DetailCoverage {
+        self.detail_coverage
+    }
+
     /// The header line, for tests that assert what the user is told.
     #[cfg(test)]
     pub(crate) fn header_note(&self) -> String {
@@ -332,8 +414,16 @@ impl DataViewPanel {
         matches!(self.fetch, FetchState::Loading { .. })
     }
 
+    /// What the user has for the range on screen, from the two facts the store
+    /// answers: how many of its days were read, and how many of its invoices
+    /// have a detail on disk.
+    pub fn sync_state(&self) -> SyncState {
+        sync_state_for(&self.coverage, self.detail_coverage)
+    }
+
     /// One line for the header: what the last read did, or how much of the shown
-    /// period is on disk.
+    /// period is on disk. It is always on screen, because "do I have this
+    /// month?" is a question the tab has to answer without being asked.
     fn note(&self) -> String {
         match &self.fetch {
             FetchState::Loading {
@@ -358,29 +448,56 @@ impl DataViewPanel {
                 }
             }
             FetchState::Failed(error) => format!("Tải lỗi: {error}"),
+            // The list is on disk; the second, slower phase is what is running.
+            FetchState::Idle if self.detailing => match self.details {
+                (done, total) if total > 0 => format!("Đang tải chi tiết {done}/{total}…"),
+                _ => "Đang tải chi tiết…".to_string(),
+            },
             FetchState::Idle => {
-                let period = self.filter.period.label();
-                let coverage = &self.coverage;
-                let mut note = if coverage.is_empty() {
-                    format!("{period} chưa tải")
-                } else if coverage.is_complete() {
-                    match coverage.last_at {
+                let mut note = match self.sync_state() {
+                    SyncState::Missing => format!("{} chưa tải", self.filter.period.label()),
+                    SyncState::Partial { missing } => format!(
+                        "Đã tải {}/{} ngày · còn {missing} ngày",
+                        self.coverage.covered, self.coverage.days
+                    ),
+                    SyncState::Details { .. } => format!(
+                        "Đã tải danh sách · còn {} chi tiết",
+                        self.detail_coverage.missing()
+                    ),
+                    SyncState::Complete => match self.coverage.last_at {
                         Some(at) => format!("Đã tải đủ lúc {}", at.format("%H:%M %d/%m")),
                         None => "Đã tải đủ".to_string(),
-                    }
-                } else {
-                    format!("Còn {} ngày chưa tải", coverage.missing())
+                    },
                 };
-                // Details keep filling in behind the list; say so until they stop.
-                let (done, total) = self.details;
-                if total > 0 && done < total {
-                    note.push_str(&format!(" · chi tiết {done}/{total}"));
-                }
                 if self.queued > 0 {
                     note.push_str(&format!(" · chờ {} khoảng", self.queued));
                 }
                 note
             }
+        }
+    }
+
+    /// How far the running work has got, or `None` when nothing runs. The list
+    /// read counts invoices against the portal's own total, the detail pass
+    /// counts invoices against the ones it set out to read — and until a total
+    /// is known the bar slides instead of pretending to be at zero.
+    fn running_progress(&self) -> Option<ProgressState> {
+        match &self.fetch {
+            FetchState::Loading {
+                invoices, expected, ..
+            } => Some(if *expected == 0 {
+                ProgressState::Indeterminate
+            } else {
+                // The counters cover the whole walk while `expected` is one
+                // month's total, so the ratio can pass 100%: a bar that reads
+                // 250% is worse than one that sits full.
+                ProgressState::Determinate(((*invoices as f32 / *expected as f32) * 100.).min(100.))
+            }),
+            _ if self.detailing => Some(match self.details {
+                (_, 0) => ProgressState::Indeterminate,
+                (done, total) => ProgressState::Determinate((done as f32 / total as f32) * 100.),
+            }),
+            _ => None,
         }
     }
 
@@ -510,40 +627,100 @@ impl DataViewPanel {
 
     /// The one button that talks to the tax portal, labelled by what it will do
     /// to the period already named beside it.
+    /// The one action the tab offers, labelled with what it will do: read a
+    /// range nobody has read, top up a range with missing days, read the details
+    /// that are still missing, or re-read a range that is already complete.
     fn fetch_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let label_short = if self.coverage.is_empty() {
-            "Tải"
+        let range = self.filter.period.range;
+        let period = self.filter.period.label();
+        let reading_this =
+            matches!(&self.fetch, FetchState::Loading { range: reading, .. } if *reading == range);
+        let target = self.target.clone();
+
+        let (label, icon, variant, enabled, details, tooltip) = if reading_this {
+            (
+                "Đang tải…".to_string(),
+                IconName::ArrowDown,
+                ButtonVariant::Primary,
+                false,
+                false,
+                format!("Đang đọc {period} từ máy chủ thuế"),
+            )
+        } else if let FetchState::Failed(error) = &self.fetch {
+            (
+                "Thử lại".to_string(),
+                IconName::RefreshCw,
+                ButtonVariant::Primary,
+                true,
+                false,
+                format!("Lần đọc trước lỗi: {error}"),
+            )
         } else {
-            "Cập nhật"
+            match self.sync_state() {
+                SyncState::Missing => (
+                    format!("Tải {period}"),
+                    IconName::ArrowDown,
+                    ButtonVariant::Primary,
+                    true,
+                    false,
+                    format!("Đọc {period} từ máy chủ thuế"),
+                ),
+                SyncState::Partial { missing } => (
+                    format!("Tải nốt {missing} ngày"),
+                    IconName::ArrowDown,
+                    ButtonVariant::Primary,
+                    true,
+                    false,
+                    format!(
+                        "{period}: {} ngày đã có, {missing} ngày chưa. \
+                         Đọc lại kỳ sẽ bù những ngày còn thiếu.",
+                        self.coverage.covered
+                    ),
+                ),
+                SyncState::Details { loaded, total } if self.detailing => (
+                    "Đang tải chi tiết…".to_string(),
+                    IconName::FileText,
+                    ButtonVariant::Primary,
+                    false,
+                    true,
+                    format!("Đang đọc chi tiết hóa đơn {loaded}/{total}"),
+                ),
+                SyncState::Details { loaded, total } => (
+                    "Tải chi tiết".to_string(),
+                    IconName::FileText,
+                    ButtonVariant::Primary,
+                    true,
+                    true,
+                    format!(
+                        "{} hóa đơn của kỳ chưa có chi tiết trên máy (đã có {loaded}/{total})",
+                        self.detail_coverage.missing()
+                    ),
+                ),
+                SyncState::Complete => (
+                    "Cập nhật".to_string(),
+                    IconName::RefreshCw,
+                    ButtonVariant::Ghost,
+                    true,
+                    false,
+                    format!("Đã tải đủ {period} · đọc lại để lấy thay đổi"),
+                ),
+            }
         };
-        let reading_this = matches!(
-            &self.fetch,
-            FetchState::Loading { range, .. } if *range == self.filter.period.range
-        );
+
         Button::new("fetch-range")
             .small()
-            .with_variant(ButtonVariant::Primary)
-            .icon(if self.coverage.is_empty() {
-                IconName::ArrowDown
-            } else {
-                IconName::RefreshCw
-            })
-            .label(if reading_this {
-                "Đang tải…"
-            } else {
-                label_short
-            })
-            // The period's coverage lives here rather than in a permanent line:
-            // it is worth reading, not worth a row of the window.
-            .tooltip(format!(
-                "{label_short} {} từ máy chủ thuế · {}",
-                self.filter.period.label(),
-                self.note()
-            ))
-            .disabled(reading_this)
-            .on_click(
-                cx.listener(|panel, _, _, cx| cx.emit(FetchRangeRequested(panel.target.clone()))),
-            )
+            .with_variant(variant)
+            .icon(icon)
+            .label(label)
+            .tooltip(tooltip)
+            .disabled(!enabled)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if details {
+                    cx.emit(DetailPassRequested(target.clone()));
+                } else {
+                    cx.emit(FetchRangeRequested(target.clone()));
+                }
+            }))
             .into_any_element()
     }
 
@@ -585,36 +762,67 @@ impl DataViewPanel {
             .into_any_element()
     }
 
-    /// The thin line under the bar. It appears only when it has news: a read in
-    /// flight, a failed read, or details still arriving behind it.
-    fn status_line(&self, theme: &gpui_kit::component::Theme) -> Option<AnyElement> {
+    /// The thin line under the bar. Always there on an invoice tab: it is the
+    /// answer to "do I have this period?". While work runs it spins and says
+    /// what it is doing; the bar and the cancel button live in the queue dock,
+    /// which opens itself when the user asks for a read.
+    fn status_line(&self, theme: &gpui_kit::component::Theme) -> AnyElement {
         let (icon, color) = match &self.fetch {
             FetchState::Loading { .. } => (IconName::ArrowDown, theme.primary),
             FetchState::Failed(_) => (IconName::TriangleAlert, theme.danger),
-            FetchState::Idle => {
-                let (done, total) = self.details;
-                let busy = total > 0 && done < total;
-                if !busy && self.queued == 0 {
-                    return None;
+            FetchState::Idle if self.detailing => (IconName::FileText, theme.primary),
+            FetchState::Idle => match self.sync_state() {
+                SyncState::Missing => (IconName::ArrowDown, theme.muted_foreground),
+                SyncState::Partial { .. } | SyncState::Details { .. } => {
+                    (IconName::TriangleAlert, theme.warning)
                 }
-                (IconName::FileText, theme.muted_foreground)
-            }
+                SyncState::Complete => (IconName::Check, theme.success),
+            },
         };
-        Some(
-            h_flex()
-                .w_full()
-                .gap_1p5()
-                .px_4()
-                .py_1()
-                .items_center()
-                .border_b_1()
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(Icon::new(icon).xsmall().text_color(color))
-                .child(div().truncate().child(self.note()))
-                .into_any_element(),
-        )
+        let progress = self.running_progress();
+        // A read is minutes long, so the one thing that must never stop moving
+        // is the icon: the bar fills in steps (a page at a time), the spinner
+        // says "still working" between them.
+        let working = matches!(self.fetch, FetchState::Loading { .. }) || self.detailing;
+        v_flex()
+            .w_full()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .px_4()
+                    .py_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if working {
+                        Icon::new(IconName::LoaderCircle)
+                            .xsmall()
+                            .text_color(color)
+                            .with_animation(
+                                "data-view-working",
+                                Animation::new(Duration::from_millis(900)).repeat(),
+                                |icon, delta| icon.rotate(percentage(delta)),
+                            )
+                            .into_any_element()
+                    } else {
+                        Icon::new(icon)
+                            .xsmall()
+                            .text_color(color)
+                            .into_any_element()
+                    })
+                    .child(div().truncate().child(self.note()))
+                    .children(progress.and_then(ProgressState::percent).map(|value| {
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary)
+                            .child(format!("{value:.0}%"))
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Switching the period kind: the period containing the first day shown, so
@@ -748,10 +956,28 @@ impl Panel for DataViewPanel {
                     .font_weight(FontWeight::MEDIUM)
                     .child(self.target.title()),
             )
+            .children(
+                self.running_progress()
+                    .and_then(ProgressState::percent)
+                    .map(|value| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{value:.0}%"))
+                    }),
+            )
     }
 
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some(self.target.title().into())
+        // The dock draws this when it does not draw `title`, so the progress
+        // has to be here too: a tab you are not looking at still says it is
+        // working.
+        Some(
+            match self.running_progress().and_then(ProgressState::percent) {
+                Some(value) => format!("{} · {value:.0}%", self.target.title()).into(),
+                None => self.target.title().into(),
+            },
+        )
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -866,7 +1092,7 @@ impl Render for DataViewPanel {
             .size_full()
             .bg(theme.background)
             .child(header)
-            .when_some(self.status_line(&theme), |panel, line| panel.child(line))
+            .when(is_invoices, |panel| panel.child(self.status_line(&theme)))
             .child(div().flex_1().min_h_0().size_full().child(body))
     }
 }
@@ -894,10 +1120,13 @@ impl EventEmitter<PanelClosed> for DataViewPanel {}
 impl EventEmitter<PanelActivated> for DataViewPanel {}
 impl EventEmitter<FilterChanged> for DataViewPanel {}
 impl EventEmitter<FetchRangeRequested> for DataViewPanel {}
+impl EventEmitter<DetailPassRequested> for DataViewPanel {}
 
 #[cfg(test)]
 mod tests {
-    use super::InvoiceFilter;
+    use super::{InvoiceFilter, SyncState, sync_state_for};
+    use crate::application::DetailCoverage;
+    use crate::domain::RangeCoverage;
     use crate::domain::{InvoiceSide, Period, PeriodKind};
     use chrono::{Datelike, Local, NaiveDate};
 
@@ -971,6 +1200,64 @@ mod tests {
         assert_eq!(
             year.range.to,
             NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()
+        );
+    }
+
+    fn coverage(covered: usize, days: usize) -> RangeCoverage {
+        RangeCoverage {
+            covered,
+            days,
+            last_at: None,
+        }
+    }
+
+    #[test]
+    fn the_tab_says_what_it_has_day_by_day_and_then_detail_by_detail() {
+        // Nothing read.
+        assert_eq!(
+            sync_state_for(&coverage(0, 31), DetailCoverage::default()),
+            SyncState::Missing
+        );
+        // A range read in part, whatever details exist.
+        assert_eq!(
+            sync_state_for(
+                &coverage(12, 31),
+                DetailCoverage {
+                    loaded: 0,
+                    total: 0
+                }
+            ),
+            SyncState::Partial { missing: 19 }
+        );
+        // The list is complete, the details are not.
+        assert_eq!(
+            sync_state_for(
+                &coverage(31, 31),
+                DetailCoverage {
+                    loaded: 300,
+                    total: 1_200
+                }
+            ),
+            SyncState::Details {
+                loaded: 300,
+                total: 1_200
+            }
+        );
+        // A range with no invoices is complete: there is nothing left to read.
+        assert_eq!(
+            sync_state_for(&coverage(31, 31), DetailCoverage::default()),
+            SyncState::Complete
+        );
+        // Every day and every detail.
+        assert_eq!(
+            sync_state_for(
+                &coverage(31, 31),
+                DetailCoverage {
+                    loaded: 1_200,
+                    total: 1_200
+                }
+            ),
+            SyncState::Complete
         );
     }
 }

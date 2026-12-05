@@ -41,6 +41,9 @@ fn main() {
             let repository =
                 SqliteRepository::in_data_dir().expect("không mở được cơ sở dữ liệu cục bộ");
             let files = FileStore::in_data_dir().expect("không mở được thư mục tệp");
+            // A file deleted or moved outside the app is not silently offered:
+            // its index row goes, and the next detail pass reads it again.
+            let _ = repository.forget_missing_files(&files);
             let invoice_sync: Arc<dyn InvoiceSync + Send + Sync> =
                 Arc::new(GdtInvoiceSync::new(repository.clone(), files));
             let workspace = Workspace::new(

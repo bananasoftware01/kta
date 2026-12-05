@@ -70,6 +70,30 @@ pub struct InvoicePage {
     pub truncated: bool,
     /// How much of the queried range the store has actually read.
     pub coverage: RangeCoverage,
+    /// How much of that range's detail is on disk. Read once here, so the tab's
+    /// header can say "còn 300 chi tiết" instead of guessing from the rows it
+    /// happens to be drawing.
+    pub details: DetailCoverage,
+}
+
+/// How many invoices of a range have their detail (line items) on disk. The
+/// second phase of a read fills these in behind the list, so this is the fact
+/// that says whether a tab is finished or only half read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DetailCoverage {
+    pub loaded: usize,
+    pub total: usize,
+}
+
+impl DetailCoverage {
+    pub fn complete(&self) -> bool {
+        self.loaded >= self.total
+    }
+
+    /// Invoices still without a detail on disk.
+    pub fn missing(&self) -> usize {
+        self.total.saturating_sub(self.loaded)
+    }
 }
 
 /// Port for reading a company's invoices. Queries run when a tab opens or its
@@ -82,6 +106,14 @@ pub trait InvoiceRepository {
     fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage>;
     /// One invoice's stored detail JSON, or `None` when it has not been read.
     fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>>;
+    /// How many of one book's invoices in a range have no detail yet — the
+    /// question a detail pass asks before it makes a log line for itself.
+    fn detail_missing(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<usize>;
     /// Every row one filter matches, for an export. Unlike `query`, nothing is
     /// capped, so the file holds everything the tab's filter covers.
     fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>>;
@@ -420,6 +452,16 @@ impl Workspace {
         self.invoice_repo.all(query)
     }
 
+    /// Invoices of one book and range still without a detail on disk.
+    pub fn detail_missing(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<usize> {
+        self.invoice_repo.detail_missing(company_id, side, range)
+    }
+
     /// The stored details of `invoices`, parsed and keyed by invoice id.
     pub fn invoice_details(&self, invoices: &[Invoice]) -> HashMap<String, InvoiceDetail> {
         invoices
@@ -486,6 +528,10 @@ mod tests {
         fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
             Ok(None)
         }
+        fn detail_missing(&self, _: &str, _: InvoiceSide, _: DateRange) -> RepositoryResult<usize> {
+            // The fake never claims to be complete, so a pass always runs.
+            Ok(1)
+        }
         fn all(&self, _: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
             Ok(Vec::new())
         }
@@ -500,6 +546,7 @@ mod tests {
                 total_vnd: 0,
                 truncated: false,
                 coverage: RangeCoverage::default(),
+                details: DetailCoverage::default(),
             })
         }
     }
