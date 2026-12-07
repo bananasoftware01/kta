@@ -17,9 +17,6 @@ pub struct ToggleExplorer;
 /// The bottom (sync log) dock was asked for.
 pub struct ToggleHistory;
 
-/// The user wants to point the app at another folder for the invoice files.
-pub struct ChooseFileRoot;
-
 #[derive(Default)]
 pub struct StatusBar;
 
@@ -64,20 +61,6 @@ impl Render for StatusBar {
                     .accessibility_label("Hiện/ẩn nhật ký đồng bộ")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleHistory))),
             )
-            .child(
-                Button::new("file-root")
-                    .xsmall()
-                    .with_variant(ButtonVariant::Ghost)
-                    .icon(IconName::FolderOpen)
-                    .tooltip(format!(
-                        "Thư mục lưu tệp: {} · bấm để đổi",
-                        crate::ui::reveal::root()
-                            .map(|root| root.display().to_string())
-                            .unwrap_or_else(|| "mặc định".into())
-                    ))
-                    .accessibility_label("Đổi thư mục lưu tệp hóa đơn")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChooseFileRoot))),
-            )
             .child(div().flex_1())
             .child(
                 Button::new("theme-picker")
@@ -117,4 +100,3 @@ impl Render for StatusBar {
 
 impl EventEmitter<ToggleExplorer> for StatusBar {}
 impl EventEmitter<ToggleHistory> for StatusBar {}
-impl EventEmitter<ChooseFileRoot> for StatusBar {}

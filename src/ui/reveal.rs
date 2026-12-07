@@ -10,20 +10,17 @@ use crate::domain::{
     Invoice, KIND_HTML, KIND_PDF, invoice_file_path, invoice_folder, sibling_path,
 };
 
-/// The file store root: the folder the user picked, or the default beside the
-/// database (`infrastructure::FileStore` owns that choice). The panel is handed
+/// The root one company's files live under — its own folder when it was pointed
+/// somewhere, the default beside the database otherwise. The panel is handed
 /// rows, not the store, so the root is resolved here and read fresh each call,
 /// which is what makes a folder change take effect without a restart.
-pub fn root() -> Option<PathBuf> {
-    let default = dirs::data_dir()?.join("kta").join("files");
-    Some(crate::infrastructure::FileStore::configured_root().unwrap_or(default))
+pub fn root(company_id: &str) -> PathBuf {
+    crate::infrastructure::FileStore::company_root(company_id)
 }
 
 /// Opens the file with the default app.
-pub fn open(relative: &str) {
-    let Some(path) = absolute(relative) else {
-        return;
-    };
+pub fn open(company_id: &str, relative: &str) {
+    let path = root(company_id).join(relative);
     if !path.is_file() {
         return;
     }
@@ -31,10 +28,8 @@ pub fn open(relative: &str) {
 }
 
 /// Shows it in Finder with the file selected.
-pub fn reveal(relative: &str) {
-    let Some(path) = absolute(relative) else {
-        return;
-    };
+pub fn reveal(company_id: &str, relative: &str) {
+    let path = root(company_id).join(relative);
     if !path.is_file() {
         return;
     }
@@ -47,10 +42,8 @@ pub fn reveal(relative: &str) {
 /// Opens a folder in Finder — the month a tab shows, or the folder one file
 /// lives in. A missing folder is created first, so "where do the files go?"
 /// answers itself even before the first download.
-pub fn open_folder(relative: &str) {
-    let Some(path) = absolute(relative) else {
-        return;
-    };
+pub fn open_folder(company_id: &str, relative: &str) {
+    let path = root(company_id).join(relative);
     let _ = std::fs::create_dir_all(&path);
     let _ = std::process::Command::new("open").arg(path).spawn();
 }
@@ -61,7 +54,7 @@ pub fn open_invoice_folder(invoice: &Invoice) {
         Some(path) => parent_of(path),
         None => invoice_folder(&invoice.company_id, invoice.side, invoice.issued_on),
     };
-    open_folder(&folder);
+    open_folder(&invoice.company_id, &folder);
 }
 
 /// Opens — creating it first — the `pdf/` folder this invoice's PDF belongs in,
@@ -72,7 +65,7 @@ pub fn open_pdf_folder(invoice: &Invoice) {
         Some(path) => sibling_path(path, KIND_PDF),
         None => side_sibling(invoice, KIND_PDF),
     };
-    open_folder(&parent_of(&relative));
+    open_folder(&invoice.company_id, &parent_of(&relative));
 }
 
 /// Whether a sibling file of another kind exists — a PDF someone dropped in
@@ -104,7 +97,7 @@ pub fn write_derived(invoice: &Invoice, kind: &str, contents: &str) -> Option<St
             kind,
         ),
     };
-    let path = absolute(&relative)?;
+    let path = root(&invoice.company_id).join(&relative);
     std::fs::create_dir_all(path.parent()?).ok()?;
     std::fs::write(&path, contents).ok()?;
     Some(relative)
@@ -135,7 +128,7 @@ fn sibling(invoice: &Invoice, kind: &str) -> Option<PathBuf> {
         Some(path) => sibling_path(path, kind),
         None => side_sibling(invoice, kind),
     };
-    let path = absolute(&relative)?;
+    let path = root(&invoice.company_id).join(&relative);
     path.is_file().then_some(path)
 }
 
@@ -159,10 +152,6 @@ fn parent_of(relative: &str) -> String {
         Some((parent, _)) => parent.to_string(),
         None => relative.to_string(),
     }
-}
-
-fn absolute(relative: &str) -> Option<PathBuf> {
-    root().map(|root| root.join(relative))
 }
 
 #[cfg(test)]

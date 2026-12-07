@@ -10,10 +10,11 @@
       into the invoice's `pdf/` folder (the `PDF` button opens it) or saved there
       from the `HTML` rendition's print dialog (`⌘P` → `Save as PDF`). Export in
       bulk stays the `Excel` button.
-- [x] custom file folder — the folder icon in the status bar picks one. The files
-      already saved are moved into a new empty folder, so nothing is re-read; a
-      folder that already holds files is used as it is, which is the way to move
-      the store by hand. The choice is `<user data dir>/kta/files-root`.
+- [x] custom file folder — **per company**, from the invoice tab's `⋯` menu
+      (`Đổi thư mục tệp…`) or the company dialog's `Tệp hóa đơn` card. That company's files are moved into the new empty
+      folder, so nothing is re-read; a folder that already holds them is used as
+      it is, which is the way to move them by hand. One line per company in
+      `<user data dir>/kta/files-roots`; the other companies are untouched.
 - [x] a file deleted by hand is dropped from the index at startup, so its invoice
       is read again instead of the table offering a file that is not there.
 - [x] sync state, in four answers the tab can never disagree on: `chưa tải`,

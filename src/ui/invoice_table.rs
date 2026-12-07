@@ -133,13 +133,15 @@ impl TableDelegate for InvoiceTableDelegate {
         };
         let open_path = path.clone();
         let reveal_path = path;
+        let (open_company, reveal_company) =
+            (invoice.company_id.clone(), invoice.company_id.clone());
         menu.item(
             PopupMenuItem::new("Mở XML")
-                .on_click(move |_, _, _| crate::ui::reveal::open(&open_path)),
+                .on_click(move |_, _, _| crate::ui::reveal::open(&open_company, &open_path)),
         )
         .item(
             PopupMenuItem::new("Hiện trong Finder")
-                .on_click(move |_, _, _| crate::ui::reveal::reveal(&reveal_path)),
+                .on_click(move |_, _, _| crate::ui::reveal::reveal(&reveal_company, &reveal_path)),
         )
     }
 

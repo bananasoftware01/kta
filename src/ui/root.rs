@@ -23,17 +23,17 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar};
 use gpui_kit::*;
 
-use crate::ui::company_dialog::open_company_dialog;
+use crate::ui::company_dialog::open_company_window;
 use crate::ui::data_view::{
     DataViewPanel, DetailPassRequested, DetailRequested, ExportRequested, FetchRangeRequested,
-    FetchState, FilterChanged, PanelActivated, PanelClosed, ViewData,
+    FetchState, FileRootRequested, FilterChanged, PanelActivated, PanelClosed, ViewData,
 };
 use crate::ui::detail_panel::{DetailActivated, DetailClosed, DetailState, InvoiceDetailPanel};
 use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
 };
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
-use crate::ui::status_bar::{ChooseFileRoot, StatusBar, ToggleExplorer, ToggleHistory};
+use crate::ui::status_bar::{StatusBar, ToggleExplorer, ToggleHistory};
 use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState, SyncLogPanel};
 
 pub struct Root {
@@ -272,13 +272,6 @@ impl Root {
         );
         root._subscriptions.push(sub_history);
 
-        let sub_root = cx.subscribe_in(
-            &status_bar,
-            window,
-            |root, _, _: &ChooseFileRoot, window, cx| root.choose_file_root(window, cx),
-        );
-        root._subscriptions.push(sub_root);
-
         let sub_log = cx.subscribe(
             &root.log_panel,
             |root, _, event: &LogActionRequested, cx| match &event.0 {
@@ -301,32 +294,34 @@ impl Root {
         root
     }
 
-    /// Points the invoice files at a folder the user picks: what is already
-    /// saved moves there, so the index (relative paths) keeps resolving and no
-    /// invoice is read again; a folder that already holds files is used as it
-    /// is. The sync's `FileStore` re-reads the choice on every write, so this
-    /// takes effect without a restart.
-    fn choose_file_root(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let status_bar = self.status_bar.clone();
+    /// Points one company's invoice files at a folder the user picks. What is
+    /// already saved moves there, so the index (relative paths) keeps resolving
+    /// and no invoice is read again; a folder that already holds that company's
+    /// files is used as it is. The other companies keep their own roots, and the
+    /// sync's `FileStore` re-reads the choice on every write, so this takes
+    /// effect without a restart.
+    fn choose_file_root(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        let company_id = tab.company_id.clone();
         cx.spawn(async move |root, cx| {
             // The folder panel is a blocking OS dialog: never on the UI thread.
             let Some(path) = cx
                 .background_spawn(async move {
-                    crate::ui::export_dialog::ask_folder("Chọn thư mục lưu tệp hóa đơn")
+                    crate::ui::export_dialog::ask_folder("Chọn thư mục lưu tệp của công ty này")
                 })
                 .await
             else {
                 return;
             };
             let moved = cx
-                .background_spawn(async move { crate::infrastructure::FileStore::set_root(&path) })
+                .background_spawn(async move {
+                    crate::infrastructure::FileStore::set_root(&company_id, &path)
+                })
                 .await;
             root.update(cx, |root, cx| {
                 match moved {
                     Ok(()) => {
                         // Show the new folder: "where do the files go?" answers itself.
-                        crate::ui::reveal::open_folder("");
-                        status_bar.update(cx, |_, cx| cx.notify());
+                        crate::ui::reveal::open_folder(&tab.company_id, "");
                     }
                     Err(error) => root.sync_error = Some(error.to_string()),
                 }
@@ -1032,25 +1027,19 @@ impl Root {
     }
 
     /// Opens the company dialog for a brand-new company.
-    fn add_company(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_company_dialog_for(Company::new("", ""), true, window, cx);
+    fn add_company(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_company_settings(Company::new("", ""), true, cx);
     }
 
-    /// Opens the same dialog prefilled, to rename a company and edit its
-    /// remote server settings.
-    fn edit_company(&mut self, company: Company, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_company_dialog_for(company, false, window, cx);
+    /// Opens the same settings prefilled, to rename a company and edit its
+    /// remote server settings and file folder.
+    fn edit_company(&mut self, company: Company, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_company_settings(company, false, cx);
     }
 
-    fn open_company_dialog_for(
-        &mut self,
-        company: Company,
-        is_new: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_company_settings(&mut self, company: Company, is_new: bool, cx: &mut Context<Self>) {
         let root = cx.entity();
-        open_company_dialog(company, is_new, window, cx, move |company, cx| {
+        open_company_window(company, is_new, cx, move |company, cx| {
             root.update(cx, |root, cx| root.save_company(company, cx));
         });
     }
@@ -1426,6 +1415,9 @@ impl Root {
                 root.ask_export(event.0.clone(), window, cx);
             },
         );
+        let sub_root = cx.subscribe(panel, |root, _, event: &FileRootRequested, cx| {
+            root.choose_file_root(event.0.clone(), cx);
+        });
         let sub_pass = cx.subscribe_in(
             panel,
             window,
@@ -1460,6 +1452,7 @@ impl Root {
         self._subscriptions.push(sub_fetch);
         self._subscriptions.push(sub_detail);
         self._subscriptions.push(sub_export);
+        self._subscriptions.push(sub_root);
     }
 
     pub fn open_or_select_tab(

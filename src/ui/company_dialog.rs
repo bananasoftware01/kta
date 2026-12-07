@@ -11,7 +11,7 @@
 //! The hoadondientu values drive the invoice import that runs in the
 //! background; the dichvucong ones are stored until that import exists.
 
-use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::base::{h_flex, v_flex};
@@ -20,7 +20,7 @@ use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable, WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable,
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Input, InputState},
 };
@@ -49,6 +49,12 @@ pub struct CompanyForm {
     /// Selected tab: 0 company, 1 hoadondientu, 2 dichvucong.
     tab: usize,
     draft: Company,
+    /// Where this company's invoice files live, as the last pick left it. The
+    /// setting itself lives beside the database (`FileStore`), so this mirrors
+    /// it: changing it applies at once, not on Save.
+    files_root: String,
+    /// Why the last folder pick or move failed, shown under the row.
+    files_error: Option<String>,
     name: Entity<InputState>,
     tax_code: Entity<InputState>,
     invoice_username: Entity<InputState>,
@@ -95,9 +101,12 @@ impl CompanyForm {
             "Chưa đặt mật khẩu",
             true,
         );
+        let files_root = shown_root(&draft);
         Self {
             tab: 0,
             draft,
+            files_root,
+            files_error: None,
             name,
             tax_code,
             invoice_username,
@@ -151,28 +160,157 @@ impl CompanyForm {
             }))
     }
 
-    fn company_page(&self, cx: &App) -> impl IntoElement {
+    fn company_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        card(
-            "company-card",
-            "Thông tin chung",
-            [
-                row(
-                    "Tên công ty",
-                    "Tên này hiện ở danh sách bên trái.",
-                    input(&self.name, 260.),
-                    muted,
-                )
-                .into_any_element(),
-                row(
-                    "Mã số thuế",
-                    "Dùng khi tra cứu hóa đơn và chứng từ.",
-                    input(&self.tax_code, 200.),
-                    muted,
-                )
-                .into_any_element(),
-            ],
-        )
+        v_flex()
+            .gap_3()
+            .child(card(
+                "company-card",
+                "Thông tin chung",
+                [
+                    row(
+                        "Tên công ty",
+                        "Tên này hiện ở danh sách bên trái.",
+                        input(&self.name, 260.),
+                        muted,
+                    )
+                    .into_any_element(),
+                    row(
+                        "Mã số thuế",
+                        "Dùng khi tra cứu hóa đơn và chứng từ.",
+                        input(&self.tax_code, 200.),
+                        muted,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(card(
+                "company-files-card",
+                "Tệp hóa đơn",
+                [self.files_row(muted, cx).into_any_element()],
+            ))
+    }
+
+    /// Where this company's XML, HTML and PDF files sit, with the buttons that
+    /// change it. Per company, so two clients can live on two disks.
+    fn files_row(&self, muted: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
+        let known = !self.draft.id.trim().is_empty();
+        let custom = self.files_root
+            != crate::infrastructure::FileStore::default_root_path()
+                .display()
+                .to_string();
+        let mut controls = h_flex().flex_shrink_0().gap_1().items_center().child(
+            Button::new("files-pick")
+                .small()
+                .with_variant(ButtonVariant::Secondary)
+                .icon(IconName::FolderOpen)
+                .label("Chọn…")
+                .disabled(!known)
+                .tooltip(if known {
+                    "Chọn thư mục khác cho công ty này — tệp đã tải được chuyển theo"
+                } else {
+                    "Lưu công ty trước, rồi đổi thư mục"
+                })
+                .on_click(cx.listener(|form, _, _, cx| form.pick_files_root(cx))),
+        );
+        if custom {
+            controls = controls.child(
+                Button::new("files-default")
+                    .small()
+                    .with_variant(ButtonVariant::Ghost)
+                    .label("Mặc định")
+                    .disabled(!known)
+                    .tooltip("Chuyển về thư mục mặc định của ứng dụng")
+                    .on_click(cx.listener(|form, _, _, cx| form.use_default_files_root(cx))),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .gap_1()
+            // The path gets its own line and may shrink: a deep folder name must
+            // never push the buttons out of the card.
+            .child(block(
+                "Thư mục lưu tệp",
+                "Nơi để XML, HTML và PDF của công ty này.",
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(self.files_root.clone()),
+                    )
+                    .child(controls),
+                muted,
+            ))
+            .children(self.files_error.as_ref().map(|error| {
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone())
+            }))
+    }
+
+    /// Asks the OS for a folder and points this company at it.
+    fn pick_files_root(&mut self, cx: &mut Context<Self>) {
+        if self.draft.id.trim().is_empty() {
+            return;
+        }
+        cx.spawn(async move |form, cx| {
+            let picked = cx
+                .background_spawn(async {
+                    crate::ui::export_dialog::ask_folder("Chọn thư mục lưu tệp hóa đơn")
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            form.update(cx, |form, cx| form.apply_files_root(path, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Puts the company back on the app's own folder.
+    fn use_default_files_root(&mut self, cx: &mut Context<Self>) {
+        self.apply_files_root(crate::infrastructure::FileStore::default_root_path(), cx);
+    }
+
+    /// Points the company at `root`. The move happens here, not on Save (the
+    /// folder is a disk fact, not a form field), and off the UI thread, because a
+    /// store can hold thousands of files.
+    fn apply_files_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let company_id = self.draft.id.clone();
+        if company_id.is_empty() {
+            return;
+        }
+        let shown = root.display().to_string();
+        cx.spawn(async move |form, cx| {
+            let moved = cx
+                .background_spawn(async move {
+                    crate::infrastructure::FileStore::set_root(&company_id, &root)
+                })
+                .await;
+            form.update(cx, |form, cx| {
+                match moved {
+                    Ok(()) => {
+                        form.files_root = shown;
+                        form.files_error = None;
+                    }
+                    Err(error) => form.files_error = Some(error.to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn invoice_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -500,64 +638,179 @@ impl Render for CompanyForm {
     }
 }
 
-/// Opens the company dialog. `is_new` only changes the wording; `on_save` gets
-/// the company as filled in when the user confirms.
-pub fn open_company_dialog(
+/// The folder the row shows: what the store resolves for this company, or the
+/// app's default while the company has no id yet.
+fn shown_root(draft: &Company) -> String {
+    if draft.id.trim().is_empty() {
+        crate::infrastructure::FileStore::default_root_path()
+    } else {
+        crate::infrastructure::FileStore::company_root(&draft.id)
+    }
+    .display()
+    .to_string()
+}
+
+/// The company settings in their own window: the same form, with room to
+/// breathe, a scroll region and a fixed footer. A popup sized itself to a fixed
+/// width, so a long folder path or a small screen could push the controls out of
+/// reach — a window that scrolls cannot.
+struct CompanyWindow {
+    form: Entity<CompanyForm>,
+    is_new: bool,
+    on_save: SaveHandler,
+}
+
+impl CompanyWindow {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let company = self.form.read(cx).company(cx);
+        (self.on_save)(&company, cx);
+        window.remove_window();
+    }
+}
+
+impl Render for CompanyWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let title = if self.is_new {
+            "Thêm công ty"
+        } else {
+            "Thông tin công ty"
+        };
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .px_6()
+                    .pt_5()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Thông tin, tài khoản, tệp và lịch tải dữ liệu của công ty."),
+                    ),
+            )
+            // The only scrollable part, so the footer never leaves the window.
+            .child(
+                div()
+                    .id("company-settings-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .max_w(px(760.))
+                            .mx_auto()
+                            .p_5()
+                            .child(self.form.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .px_6()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        Button::new("company-cancel")
+                            .small()
+                            .with_variant(ButtonVariant::Secondary)
+                            .label("Hủy")
+                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                    )
+                    .child(
+                        Button::new("company-save")
+                            .small()
+                            .with_variant(ButtonVariant::Primary)
+                            .label("Lưu")
+                            .on_click(cx.listener(|window, _, win, cx| window.save(win, cx))),
+                    ),
+            )
+    }
+}
+
+/// Opens the company settings in their own window. `is_new` only changes the
+/// wording; `on_save` gets the company as filled in when the user confirms.
+pub fn open_company_window(
     draft: Company,
     is_new: bool,
-    window: &mut Window,
     cx: &mut App,
     on_save: impl Fn(&Company, &mut App) + 'static,
 ) {
-    // The dialog builder may run again while open, so the inputs outlive it.
-    let form = cx.new(|cx| CompanyForm::new(draft, window, cx));
+    let title = if is_new {
+        "Thêm công ty"
+    } else {
+        "Thông tin công ty"
+    };
+    // Centred on the screen, with a readable minimum: the form scrolls inside.
+    let window_size = size(px(720.), px(620.));
+    let bounds = cx
+        .primary_display()
+        .map(|display| {
+            let area = display.visible_bounds();
+            Bounds {
+                origin: area.center() - point(window_size.width / 2., window_size.height / 2.),
+                size: window_size,
+            }
+        })
+        .unwrap_or_else(|| Bounds {
+            origin: point(px(120.), px(120.)),
+            size: window_size,
+        });
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        kind: WindowKind::Dialog,
+        window_min_size: Some(size(px(560.), px(420.))),
+        ..Default::default()
+    };
+
     let on_save: SaveHandler = Rc::new(on_save);
-    // Focus the name field once, on the first build, so the user can type.
-    let focus_name = Rc::new(Cell::new(true));
-
-    window.open_alert_dialog(cx, move |alert, _window, _cx| {
-        let form_for_body = form.clone();
-        let form_for_save = form.clone();
-        let on_save = on_save.clone();
-        let focus_name = focus_name.clone();
-
-        alert
-            .title(if is_new {
-                "Thêm công ty"
-            } else {
-                "Thông tin công ty"
-            })
-            .description("Thông tin, tài khoản và lịch tải dữ liệu của công ty.")
-            .ok_text("Lưu")
-            .cancel_text("Hủy")
-            .show_cancel(true)
-            .width(px(560.))
-            .content(move |content, window, cx| {
-                if focus_name.replace(false) {
-                    form_for_body
-                        .read(cx)
-                        .name
-                        .focus_handle(cx)
-                        .focus(window, cx);
-                }
-                content.child(form_for_body.clone())
-            })
-            .on_ok(move |_, _, cx| {
-                let company = form_for_save.read(cx).company(cx);
-                on_save(&company, cx);
-                true
-            })
+    let _ = cx.open_window(options, move |window, cx| {
+        let form = cx.new(|cx| CompanyForm::new(draft, window, cx));
+        cx.new(move |_| CompanyWindow {
+            form,
+            is_new,
+            on_save,
+        })
     });
 }
 
 #[cfg(test)]
 mod tests {
     // No `use super::*`: that glob pulls GPUI's `test` attribute in.
-    use super::CompanyForm;
+    use super::{CompanyForm, shown_root};
     use crate::domain::{Account, Company, CompanySettings, DocumentType, InvoiceSync};
     use gpui_kit::{
         AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window, WindowHandle,
     };
+
+    #[test]
+    fn a_company_without_an_id_shows_the_app_s_default_folder() {
+        assert_eq!(
+            shown_root(&Company::new("", "Công ty mới")),
+            crate::infrastructure::FileStore::default_root_path()
+                .display()
+                .to_string()
+        );
+    }
 
     /// Hosts the form in a window; the form itself needs a window to build.
     struct FormHost(Entity<CompanyForm>);

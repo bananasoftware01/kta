@@ -41,6 +41,9 @@ pub struct FetchRangeRequested(pub WorkspaceTab);
 /// reading the list again.
 pub struct DetailPassRequested(pub WorkspaceTab);
 
+/// The user wants to point this company's invoice files at another folder.
+pub struct FileRootRequested(pub WorkspaceTab);
+
 /// Which days a tab shows, and the one filter that matters when even a quarter
 /// holds thousands of invoices. The side is not a filter: each tab *is* one book.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -730,6 +733,7 @@ impl DataViewPanel {
         let panel = cx.entity();
         let folder_panel = panel.clone();
         let export_panel = panel.clone();
+        let root_panel = panel.clone();
         let side = self.target.item_kind.side();
         Button::new("data-view-more")
             .small()
@@ -740,6 +744,7 @@ impl DataViewPanel {
             .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                 let folder_panel = folder_panel.clone();
                 let export_panel = export_panel.clone();
+                let root_panel = root_panel.clone();
                 menu.item(PopupMenuItem::new("Xuất Excel…").on_click(move |_, _, cx| {
                     export_panel.update(cx, |panel, cx| {
                         cx.emit(ExportRequested(panel.target.clone()))
@@ -754,7 +759,14 @@ impl DataViewPanel {
                                 side,
                                 panel.filter.period.range,
                             );
-                            crate::ui::reveal::open_folder(&folder);
+                            crate::ui::reveal::open_folder(&panel.target.company_id, &folder);
+                        })
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Đổi thư mục tệp…").on_click(move |_, _, cx| {
+                        root_panel.update(cx, |panel, cx| {
+                            cx.emit(FileRootRequested(panel.target.clone()))
                         })
                     }),
                 )
@@ -1121,6 +1133,7 @@ impl EventEmitter<PanelActivated> for DataViewPanel {}
 impl EventEmitter<FilterChanged> for DataViewPanel {}
 impl EventEmitter<FetchRangeRequested> for DataViewPanel {}
 impl EventEmitter<DetailPassRequested> for DataViewPanel {}
+impl EventEmitter<FileRootRequested> for DataViewPanel {}
 
 #[cfg(test)]
 mod tests {

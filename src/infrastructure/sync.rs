@@ -664,7 +664,11 @@ mod tests {
                 "{}",
                 file.path
             );
-            assert!(db.files.path_of(&file.path).is_file(), "{}", file.path);
+            assert!(
+                db.files.path_of(&file.company_id, &file.path).is_file(),
+                "{}",
+                file.path
+            );
         }
     }
 

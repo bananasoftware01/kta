@@ -254,7 +254,7 @@ impl InvoiceDetailPanel {
                             })
                             .on_click(cx.listener(|panel, _, _, _| {
                                 if let Some(path) = panel.invoice.file_path.clone() {
-                                    crate::ui::reveal::open(&path);
+                                    crate::ui::reveal::open(&panel.invoice.company_id, &path);
                                 }
                             })),
                     )
@@ -308,7 +308,9 @@ impl InvoiceDetailPanel {
                                     "html",
                                     &detail.to_html(),
                                 ) {
-                                    Some(path) => crate::ui::reveal::open(&path),
+                                    Some(path) => {
+                                        crate::ui::reveal::open(&panel.invoice.company_id, &path)
+                                    }
                                     None => panel.set_error("Không ghi được bản HTML".into(), cx),
                                 }
                             })),
