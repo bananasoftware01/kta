@@ -1,6 +1,10 @@
-//! The one dialog that adds a company and edits its settings: name, tax code,
-//! the hoadondientu and dichvucong accounts, what to import from each, and how
-//! often.
+//! The one place that adds a company and edits its settings: name, tax code,
+//! the hoadondientu and dichvucong accounts, what to import from each, how often,
+//! and where its files live. It opens in its own window (`WindowKind::Normal`, a
+//! real top-level `NSWindow`: movable, resizable, in the Window menu), not a
+//! fixed-size popup and not a sheet: the content scrolls and the footer stays
+//! put, so a long folder path or a small screen cannot push the buttons out of
+//! reach.
 //!
 //! The settings are split into tabs so each screen stays short: a company tab
 //! with two fields, then one tab per service holding an account card, a "what
@@ -11,6 +15,7 @@
 //! The hoadondientu values drive the invoice import that runs in the
 //! background; the dichvucong ones are stored until that import exists.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -656,8 +661,9 @@ fn shown_root(draft: &Company) -> String {
 /// reach — a window that scrolls cannot.
 struct CompanyWindow {
     form: Entity<CompanyForm>,
-    is_new: bool,
     on_save: SaveHandler,
+    /// The name field takes the focus once, when the window first draws.
+    focused: Cell<bool>,
 }
 
 impl CompanyWindow {
@@ -669,37 +675,30 @@ impl CompanyWindow {
 }
 
 impl Render for CompanyWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Ready to type the moment it opens, like a rename field.
+        if !self.focused.replace(true) {
+            self.form.read(cx).name.focus_handle(cx).focus(window, cx);
+        }
         let theme = cx.theme().clone();
-        let title = if self.is_new {
-            "Thêm công ty"
-        } else {
-            "Thông tin công ty"
-        };
 
         v_flex()
             .size_full()
             .bg(theme.background)
+            // The window's own title bar names it ("Thêm công ty" / "Thông tin
+            // công ty"), so the content does not repeat it — one line of context
+            // is enough.
             .child(
-                v_flex()
-                    .gap_1()
+                div()
+                    .w_full()
                     .px_6()
-                    .pt_5()
+                    .pt_4()
                     .pb_3()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Thông tin, tài khoản, tệp và lịch tải dữ liệu của công ty."),
-                    ),
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Thông tin, tài khoản, tệp và lịch tải dữ liệu của công ty."),
             )
             // The only scrollable part, so the footer never leaves the window.
             .child(
@@ -750,7 +749,7 @@ pub fn open_company_window(
     is_new: bool,
     cx: &mut App,
     on_save: impl Fn(&Company, &mut App) + 'static,
-) {
+) -> Result<()> {
     let title = if is_new {
         "Thêm công ty"
     } else {
@@ -777,20 +776,29 @@ pub fn open_company_window(
             title: Some(title.into()),
             ..Default::default()
         }),
-        kind: WindowKind::Dialog,
+        // A free-standing window, not `WindowKind::Dialog`: that one is a panel
+        // presented as a sheet attached to the main window — it cannot be moved,
+        // does not resize on its own and blocks the window behind it, which is
+        // not what "settings in a window" should feel like.
+        kind: WindowKind::Normal,
         window_min_size: Some(size(px(560.), px(420.))),
         ..Default::default()
     };
 
     let on_save: SaveHandler = Rc::new(on_save);
-    let _ = cx.open_window(options, move |window, cx| {
+    // `gpui_kit::open_window`, not `cx.open_window`: the kit puts its own window
+    // `Root` around the view, which is what supplies tooltips, overlays and
+    // focus coordination. Without it the settings window would look right and
+    // quietly lose its tooltips.
+    open_window(options, cx, move |window, cx| {
         let form = cx.new(|cx| CompanyForm::new(draft, window, cx));
         cx.new(move |_| CompanyWindow {
             form,
-            is_new,
             on_save,
+            focused: Cell::new(false),
         })
-    });
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

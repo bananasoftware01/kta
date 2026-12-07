@@ -27,6 +27,10 @@
       `Thử lại`). The row dot's tooltip explains green vs grey. The `Nhật ký tải`
       dock opens itself on a click, so the bar, the count and `Hủy` are in one
       place instead of a second bar in the tab.
+- [x] a failed download reports itself in the `Nhật ký tải`, not as a banner above
+      the table: the queue line keeps the whole error (it wraps instead of being
+      cut off), so it can be read again later. The banner is left for things that
+      are not a read: export, file folder, settings window.
 - [x] no more `0/0 đã tải` lines: a detail pass the store says has nothing to
       read is not started at all; one that runs with an empty range says
       `không có chi tiết nào cần tải`.

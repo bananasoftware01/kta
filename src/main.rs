@@ -12,6 +12,16 @@ fn main() {
         init(cx);
         theme::restore(cx);
 
+        // More than one window now (the main one plus company settings), and
+        // there is no dock/menu handler that could reopen one, so a windowless
+        // process would be stuck: quit when the last window goes.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         // Open at the usable area of the screen: the platform's restored frame
         // can be taller than the display, which leaves the status bar (and the
         // bottom of the app) off screen.

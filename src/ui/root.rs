@@ -403,7 +403,6 @@ impl Root {
         let Some(range) = range.clip_to(today) else {
             // Never do nothing silently: a range that has not started yet says so.
             let message = format!("Khoảng {} chưa tới", range.from.format("%d/%m/%Y"));
-            self.sync_error = Some(format!("{}: {message}", company.name));
             self.set_fetch_state(&job, FetchState::Failed(message.clone()), cx);
             self.push_log(
                 self.log_entry(&company, side, range, LogState::Failed, message, cx),
@@ -540,6 +539,8 @@ impl Root {
             let _guard = guard;
             let any_failed = any_failed.clone();
             let stop = stop.clone();
+            // The failure's own words, for the queue line the user reads later.
+            let mut failure: Option<String> = None;
             for (done, chunk) in chunks.iter().copied().enumerate() {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -578,10 +579,15 @@ impl Root {
                 if failed {
                     any_failed.store(true, Ordering::Relaxed);
                 }
-                root.update(cx, |root, cx| {
-                    root.apply_range_fetch(&job, chunk, result, cx)
-                })
-                .ok();
+                let message = root
+                    .update(cx, |root, cx| {
+                        root.apply_range_fetch(&job, chunk, result, cx)
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(message) = message {
+                    failure = Some(message);
+                }
                 if failed {
                     break;
                 }
@@ -601,9 +607,15 @@ impl Root {
                     return;
                 }
                 if failed {
-                    // A failure has already written its message into the log and
-                    // the header; the queue still moves on.
-                    root.update_log(log_id, LogState::Failed, String::new(), None, cx);
+                    // The queue line carries the reason: the banner is gone, so
+                    // this is the one place the user can read it again.
+                    root.update_log(
+                        log_id,
+                        LogState::Failed,
+                        failure.clone().unwrap_or_else(|| "Tải lỗi".to_string()),
+                        None,
+                        cx,
+                    );
                 } else {
                     root.progress.remove(&job);
                     root.set_fetch_state(&job, FetchState::Idle, cx);
@@ -755,10 +767,15 @@ impl Root {
                     (Ok(_), false) => {
                         root.update_log(log_id, LogState::Done, details_note(done, total), None, cx)
                     }
-                    (Err(error), false) => {
-                        root.update_log(log_id, LogState::Failed, error.to_string(), None, cx);
-                        root.sync_error = Some(format!("Không tải được chi tiết hóa đơn: {error}"));
-                    }
+                    // The line's note *is* the report now: no banner, and the
+                    // text stays in the log for as long as the log keeps it.
+                    (Err(error), false) => root.update_log(
+                        log_id,
+                        LogState::Failed,
+                        format!("Không tải được chi tiết hóa đơn: {error}"),
+                        None,
+                        cx,
+                    ),
                 }
                 let failure = match (&result, stopped) {
                     (Err(error), false) => Some(error.to_string()),
@@ -938,17 +955,22 @@ impl Root {
 
     /// Applies one month's result: the tab re-reads the store, so a finished
     /// month shows its invoices before the rest of the range is done.
+    /// Returns the failure message, if the chunk failed: the caller puts it on
+    /// the read's queue line, which is where a user looks for it later. The
+    /// banner above the workspace is for things that are not a read — a failed
+    /// export, a folder that could not move — not for "the portal said no".
     fn apply_range_fetch(
         &mut self,
         job: &Job,
         range: DateRange,
         result: RepositoryResult<RangeFetch>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         match result {
             Ok(_) => {
                 self.workspace.refresh_counts();
                 self.refresh_invoice_panel(&job.company_id, cx);
+                None
             }
             Err(error) => {
                 let message = format!(
@@ -959,12 +981,9 @@ impl Root {
                     }
                     .label()
                 );
-                self.sync_error = Some(match self.workspace.company(&job.company_id) {
-                    Some(company) => format!("{}: {message}", company.name),
-                    None => message.clone(),
-                });
-                self.set_fetch_state(job, FetchState::Failed(message), cx);
+                self.set_fetch_state(job, FetchState::Failed(message.clone()), cx);
                 cx.notify();
+                Some(message)
             }
         }
     }
@@ -1039,9 +1058,15 @@ impl Root {
 
     fn open_company_settings(&mut self, company: Company, is_new: bool, cx: &mut Context<Self>) {
         let root = cx.entity();
-        open_company_window(company, is_new, cx, move |company, cx| {
+        let opened = open_company_window(company, is_new, cx, move |company, cx| {
             root.update(cx, |root, cx| root.save_company(company, cx));
         });
+        // A window that cannot open must say so: an ignored Result is a click
+        // that does nothing.
+        if let Err(error) = opened {
+            self.sync_error = Some(format!("Không mở được cửa sổ cài đặt: {error}"));
+            cx.notify();
+        }
     }
 
     fn save_company(&mut self, company: &Company, cx: &mut Context<Self>) {
@@ -2260,12 +2285,12 @@ mod tests {
                 assert!(note.ends_with("Sai mật khẩu"), "{note}");
                 assert!(matches!(panel.read(cx).data, ViewData::Invoices(_)));
                 assert!(root.reading.borrow().is_empty(), "the run is over");
-                assert!(
-                    root.sync_error
-                        .as_deref()
-                        .is_some_and(|error| error.contains("Acme")),
-                    "a run nobody watched still reports itself"
-                );
+                // No banner: the queue line is where the reason lives, and it
+                // stays there for the next look.
+                assert!(root.sync_error.is_none(), "a read failure is not a banner");
+                let failed = root.log.first().expect("a log line");
+                assert_eq!(failed.state, LogState::Failed);
+                assert!(failed.note.contains("Sai mật khẩu"), "{}", failed.note);
             })
             .unwrap();
     }
@@ -2552,7 +2577,10 @@ mod tests {
                 let panel = root.open_panels[&tab].clone();
                 let note = panel.read(cx).header_note();
                 assert!(note.starts_with("Tải lỗi"), "{note}");
-                assert!(root.sync_error.is_some(), "and above the workspace");
+                assert!(root.sync_error.is_none(), "the queue says it, not a banner");
+                let failed = root.log.first().expect("a log line");
+                assert_eq!(failed.state, LogState::Failed);
+                assert!(failed.note.contains("chưa tới"), "{}", failed.note);
                 assert!(root.reading.borrow().is_empty(), "nothing was started");
             })
             .unwrap();
@@ -2699,12 +2727,13 @@ mod tests {
                 let failed = root.log.first().expect("a log line");
                 assert_eq!(failed.state, LogState::Failed);
                 assert!(
-                    failed.note.contains("Sai mật khẩu") || failed.note.is_empty(),
-                    "{}",
+                    failed.note.contains("Sai mật khẩu"),
+                    "the line keeps the reason: {}",
                     failed.note
                 );
-                // The failure is also reported in the tab and above the workspace.
-                assert!(root.sync_error.is_some());
+                // The tab repeats it while it matters; nothing sits above the
+                // workspace for a read that failed.
+                assert!(root.sync_error.is_none());
             })
             .unwrap();
     }

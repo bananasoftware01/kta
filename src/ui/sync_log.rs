@@ -178,11 +178,17 @@ impl SyncLogPanel {
                         ))
                     }),
             )
+            // A failure's note is the only place its reason is written down, so
+            // it wraps instead of truncating: the whole message, readable again
+            // long after the banner would have gone.
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .when(entry.state == LogState::Failed, |note| {
+                        note.whitespace_normal()
+                    })
+                    .when(entry.state != LogState::Failed, |note| note.truncate())
                     .text_color(if entry.state == LogState::Failed {
                         theme.danger
                     } else {
