@@ -42,6 +42,8 @@ pub struct InvoiceQuery {
     pub statuses: Vec<InvoiceStatus>,
     /// Matched against number, symbol, partner name and partner tax code.
     pub search: String,
+    /// Rows to skip, so a tab reads one page at a time instead of the lot.
+    pub offset: usize,
 }
 
 impl InvoiceQuery {
@@ -52,6 +54,7 @@ impl InvoiceQuery {
             sides: Vec::new(),
             statuses: Vec::new(),
             search: String::new(),
+            offset: 0,
         }
     }
 }
@@ -63,10 +66,11 @@ pub struct InvoicePage {
     pub rows: Vec<Invoice>,
     /// How many invoices the filter matched.
     pub total: usize,
+    /// Rows skipped: which page of `total` these rows are.
+    pub offset: usize,
     /// Sum of every matched invoice, in whole đồng.
     pub total_vnd: u64,
-    /// Set when `total` exceeded the row cap, so the table says so instead of
-    /// silently dropping the tail.
+    /// More rows match than this page holds, so there is a next page.
     pub truncated: bool,
     /// How much of the queried range the store has actually read.
     pub coverage: RangeCoverage,
@@ -75,6 +79,12 @@ pub struct InvoicePage {
     /// happens to be drawing.
     pub details: DetailCoverage,
 }
+
+/// How many rows one page of the invoice table holds. A page is small enough
+/// that a query is quick and the memory it takes is flat, and big enough that a
+/// screen of scrolling does not keep asking the store for more — the table
+/// itself is virtualized, so this is about the query, not the drawing.
+pub const PAGE_SIZE: usize = 50;
 
 /// How many invoices of a range have their detail (line items) on disk. The
 /// second phase of a read fills these in behind the list, so this is the fact
@@ -170,6 +180,36 @@ impl ExportSheet {
             Self::InvoiceDetail | Self::ProductList | Self::VatSummary
         )
     }
+}
+
+/// One XML file read from disk, before it belongs anywhere.
+pub struct XmlInvoice {
+    /// The file it came from.
+    pub path: std::path::PathBuf,
+    /// The row the list would show. `company_id` and `side` are empty/placeholder
+    /// here: the invoice belongs to no company until it is imported into one.
+    pub invoice: Invoice,
+    /// What the file says, parsed the same way the detail view reads a stored
+    /// invoice — so the tab is the real thing, not a summary.
+    pub detail: InvoiceDetail,
+}
+
+/// Port for taking an invoice from a file instead of the portal. `read` only
+/// parses — a file can be viewed like any document, with no company in mind —
+/// and `import` is where it has to prove it belongs to a company and a book.
+pub trait XmlImport: Send + Sync {
+    /// Reads one file. Nothing is validated against a company here, because
+    /// there may not be one yet.
+    fn read(&self, path: &std::path::Path) -> RepositoryResult<XmlInvoice>;
+    /// Checks the file against `company` and `side`, then stores it: the XML in
+    /// the file store, the row in the database, the parsed detail as the cache
+    /// the detail view reads. Refuses a file that is not that company's invoice.
+    fn import(
+        &self,
+        company: &Company,
+        side: InvoiceSide,
+        path: &std::path::Path,
+    ) -> RepositoryResult<Invoice>;
 }
 
 /// Port for writing an Excel file. Implemented by the infrastructure layer, so
@@ -543,6 +583,7 @@ mod tests {
             Ok(InvoicePage {
                 rows: Vec::new(),
                 total: 0,
+                offset: 0,
                 total_vnd: 0,
                 truncated: false,
                 coverage: RangeCoverage::default(),

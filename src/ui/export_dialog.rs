@@ -132,6 +132,16 @@ pub fn ask_save_path(default_name: &str) -> Option<PathBuf> {
     run_osascript(&script)
 }
 
+/// Asks the OS for one file with the native panel, filtered to `kind` (`xml`).
+/// Blocks like the others, so it belongs on a background task.
+pub fn ask_open_file(prompt: &str, kind: &str) -> Option<PathBuf> {
+    let prompt = prompt.replace(['"', '\\'], "");
+    let kind = kind.replace(['"', '\\'], "");
+    run_osascript(&format!(
+        "POSIX path of (choose file with prompt \"{prompt}\" of type {{\"{kind}\"}})"
+    ))
+}
+
 /// Asks the OS for a folder with the native panel. Blocks like `ask_save_path`,
 /// so it belongs on a background task too.
 pub fn ask_folder(prompt: &str) -> Option<PathBuf> {

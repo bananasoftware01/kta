@@ -16,9 +16,31 @@ use super::invoice::format_vnd;
 /// read straight off the stamp can be a day early.
 const VN_OFFSET_HOURS: i64 = 7;
 
+/// Where this invoice's detail came from. The detail view says so, because the
+/// same invoice can arrive from the portal or from a file the user opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InvoiceSource {
+    /// Fetched from hoadondientu.
+    #[default]
+    Portal,
+    /// Read from an XML file the user picked.
+    File,
+}
+
+impl InvoiceSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Portal => "Cổng thuế",
+            Self::File => "Tệp XML",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct InvoiceDetail {
     pub number: String,
+    /// Which door this record came in through: the portal, or a file.
+    pub source: InvoiceSource,
     pub symbol: String,
     /// Ngày lập, in Vietnam time.
     pub issued_on: Option<NaiveDate>,
@@ -218,6 +240,11 @@ impl InvoiceDetail {
             .unwrap_or_else(|| items.iter().map(|item| item.amount).sum());
 
         Some(Self {
+            source: if text(object.get("source")).eq_ignore_ascii_case("file") {
+                InvoiceSource::File
+            } else {
+                InvoiceSource::Portal
+            },
             number: {
                 let printed = text(object.get("shdonText"));
                 if printed.is_empty() {
@@ -298,24 +325,27 @@ impl InvoiceDetail {
         html.push_str(&escape(&self.symbol));
         html.push(' ');
         html.push_str(&escape(&self.number));
+        // The paper's own colours, not the app's: this is what prints, and it
+        // mirrors the rendition the GDT template draws (the hddt project's
+        // `xml-to-html.ts`): white sheet, black ink, a gold rule, Times New Roman.
         html.push_str(
             "</title><style>\
-body{font-family:\"Times New Roman\",Times,serif;font-size:13px;color:#111;margin:0;padding:24px}\
-.sheet{max-width:800px;margin:0 auto}\
-h1{font-size:17px;text-align:center;margin:0 0 2px}\
-.sub{text-align:center;color:#444;margin:0 0 12px}\
+body{font-family:\"Times New Roman\",Times,serif;font-size:13px;color:#111;margin:0;padding:24px;background:#f4f1ee}\
+.sheet{max-width:794px;margin:0 auto;background:#fff;border:2px solid #915715;padding:24px}\
+h1{font-size:17px;text-align:center;margin:0 0 2px;text-transform:uppercase}\
+.sub{text-align:center;color:#111;margin:0 0 12px}\
 .parties{display:flex;gap:24px;margin:12px 0;padding-bottom:8px;border-bottom:1px solid #bbb}\
 .parties>div{flex:1}\
-.label{color:#555;font-size:11px;text-transform:uppercase;letter-spacing:.04em}\
+.label{font-weight:600;font-size:13px}\
 table{width:100%;border-collapse:collapse;margin:10px 0}\
-th,td{border:1px solid #999;padding:4px 6px;vertical-align:top}\
-th{background:#f2f2f2;font-weight:600;text-align:left}\
+th,td{border:1px solid #333;padding:4px 6px;vertical-align:top}\
+th{font-weight:600;text-align:center}\
 .r{text-align:right}.c{text-align:center}\
 .totals{margin-left:auto;width:60%}.totals td{border:none;padding:2px 6px}\
-.totals .k{color:#555}.totals .v{text-align:right;font-weight:600}\
+.totals .k{color:#111}.totals .v{text-align:right}\
 .words{margin-top:8px;font-style:italic}\
-.sign{margin-top:24px;color:#555;font-size:11px}\
-@media print{body{padding:0}}\
+.sign{margin-top:24px;color:#111;font-size:11px}\
+@media print{body{padding:0;background:#fff}.sheet{border:2px solid #915715}}\
 </style></head><body><div class=\"sheet\">",
         );
         html.push_str(&format!("<h1>{}</h1>", escape(&self.form)));

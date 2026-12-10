@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::application::{
     CompanyRepository, DetailCoverage, DocumentRepository, InvoicePage, InvoiceQuery,
-    InvoiceRepository, RepositoryError, RepositoryResult,
+    InvoiceRepository, PAGE_SIZE, RepositoryError, RepositoryResult,
 };
 use crate::domain::{
     Company, DateRange, Document, DocumentStatus, DocumentType, Invoice, InvoiceSide,
@@ -25,11 +25,6 @@ use super::files::FileStore;
 /// Schema version. `PRAGMA user_version` tracks it, and `migrate` upgrades
 /// what an older install left behind.
 const SCHEMA_VERSION: i64 = 7;
-
-/// Hard cap on the rows one tab draws. The table is virtualized, so this is
-/// about memory and query time, not rendering; the header still reports the
-/// filtered total and says when the cap was hit.
-const MAX_ROWS: usize = 20_000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS companies (
@@ -342,6 +337,45 @@ impl SqliteRepository {
         Ok(())
     }
 
+    /// The id of the invoice with this identity in one book, if the store has
+    /// it. An import asks before it writes: the same invoice must not land twice.
+    pub fn find_invoice(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        seller_tax_code: &str,
+        symbol: &str,
+        number: &str,
+    ) -> RepositoryResult<Option<String>> {
+        self.connection()?
+            .query_row(
+                "SELECT id FROM invoices
+                 WHERE company_id = ?1 AND side = ?2 AND seller_tax_code = ?3
+                   AND symbol = ?4 AND number = ?5",
+                params![company_id, side.as_str(), seller_tax_code, symbol, number],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_error)
+    }
+
+    /// One invoice as the table shows it, by id — what an import answers with.
+    pub fn find_invoice_by_id(
+        &self,
+        company_id: &str,
+        invoice_id: &str,
+    ) -> RepositoryResult<Option<Invoice>> {
+        Ok(self
+            .select(
+                "i.id = ?",
+                vec![Value::Text(invoice_id.to_string())],
+                company_id,
+                None,
+            )?
+            .into_iter()
+            .next())
+    }
+
     /// Every indexed file of one company, for the startup check.
     pub fn files_of(&self, company_id: &str) -> RepositoryResult<Vec<InvoiceFile>> {
         self.files(Some(company_id))
@@ -546,16 +580,18 @@ impl SqliteRepository {
         Ok(connection)
     }
 
+    /// One page of rows. `page` is `(limit, offset)`; `None` reads everything the
+    /// filter matches, which is what an export asks for.
     fn select(
         &self,
         filter: &str,
         values: Vec<Value>,
         company_id: &str,
-        limit: Option<usize>,
+        page: Option<(usize, usize)>,
     ) -> RepositoryResult<Vec<Invoice>> {
         let connection = self.connection()?;
-        let limit = limit
-            .map(|limit| format!(" LIMIT {limit}"))
+        let limit = page
+            .map(|(limit, offset)| format!(" LIMIT {limit} OFFSET {offset}"))
             .unwrap_or_default();
         let mut statement = connection
             .prepare(&format!(
@@ -679,7 +715,7 @@ impl InvoiceRepository for SqliteRepository {
     }
 
     /// Filters in SQL: the totals cover every matching row, the rows themselves
-    /// stop at `MAX_ROWS`.
+    /// are one page of `PAGE_SIZE`.
     fn detail_missing(
         &self,
         company_id: &str,
@@ -712,11 +748,18 @@ impl InvoiceRepository for SqliteRepository {
             )
             .map_err(sql_error)?;
 
-        let invoices = self.select(&filter, values, &query.company_id, Some(MAX_ROWS))?;
+        let offset = query.offset;
+        let invoices = self.select(
+            &filter,
+            values,
+            &query.company_id,
+            Some((PAGE_SIZE, offset)),
+        )?;
 
         let total = total.max(0) as usize;
         Ok(InvoicePage {
-            truncated: total > invoices.len(),
+            truncated: total > offset + invoices.len(),
+            offset,
             total,
             total_vnd: total_vnd.max(0) as u64,
             coverage: match query.sides.first() {
@@ -866,7 +909,9 @@ struct RawInvoice {
 #[cfg(test)]
 mod tests {
     use super::{InvoiceFile, SqliteRepository};
-    use crate::application::{CompanyRepository, InvoiceQuery, InvoiceRepository, Workspace};
+    use crate::application::{
+        CompanyRepository, InvoiceQuery, InvoiceRepository, PAGE_SIZE, Workspace,
+    };
     use crate::domain::{Company, DateRange, DocumentType, Invoice, InvoiceSide, InvoiceStatus};
     use crate::infrastructure::FileStore;
     use chrono::NaiveDate;
@@ -1300,6 +1345,56 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|invoice| invoice.invoice_id == first.invoice_id)
+        );
+    }
+
+    #[test]
+    fn a_tab_reads_one_page_at_a_time_and_still_knows_the_whole_total() {
+        let db = TempDb::new("pages");
+        db.repository
+            .save(Company::new("c1", "Acme"))
+            .expect("saved");
+        // More rows than a page, so there is a second one.
+        let invoices: Vec<Invoice> = (0..PAGE_SIZE + 37)
+            .map(|index| {
+                let mut invoice = invoice(
+                    &format!("i{index}"),
+                    (index % 28) as u32 + 1,
+                    InvoiceSide::Purchase,
+                    InvoiceStatus::New,
+                    1_000,
+                );
+                invoice.number = format!("{index:08}");
+                invoice
+            })
+            .collect();
+        db.repository
+            .upsert_invoices("c1", &invoices)
+            .expect("invoices");
+
+        let first = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .expect("query");
+        assert_eq!(first.rows.len(), PAGE_SIZE, "one page of rows");
+        assert_eq!(first.total, PAGE_SIZE + 37, "the total is every match");
+        assert_eq!(first.offset, 0);
+        assert!(first.truncated, "there is another page");
+
+        let mut second_query = InvoiceQuery::range("c1", march());
+        second_query.offset = PAGE_SIZE;
+        let second = db.repository.query(&second_query).expect("query");
+        assert_eq!(second.rows.len(), 37, "the tail of the list");
+        assert_eq!(second.offset, PAGE_SIZE);
+        assert_eq!(second.total, PAGE_SIZE + 37);
+        assert!(!second.truncated, "nothing after the last page");
+
+        // The two pages do not overlap: paging is a real skip, not a re-read.
+        assert!(
+            first
+                .rows
+                .iter()
+                .all(|row| second.rows.iter().all(|other| other.id != row.id))
         );
     }
 

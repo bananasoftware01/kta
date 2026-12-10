@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::application::{
     ExcelExport, ExportSheet, FetchProgress, InvoiceSync, RangeFetch, RepositoryError,
-    RepositoryResult, Workspace, WorkspaceTab,
+    RepositoryResult, Workspace, WorkspaceTab, XmlImport,
 };
 use crate::domain::{
     Company, CompanyItemKind, DateRange, Invoice, InvoiceDetail, InvoiceSide, Period,
@@ -26,15 +26,23 @@ use gpui_kit::*;
 use crate::ui::company_dialog::open_company_window;
 use crate::ui::data_view::{
     DataViewPanel, DetailPassRequested, DetailRequested, ExportRequested, FetchRangeRequested,
-    FetchState, FileRootRequested, FilterChanged, PanelActivated, PanelClosed, ViewData,
+    FetchState, FileRootRequested, FilterChanged, ImportXmlRequested, PanelActivated, PanelClosed,
+    ViewData,
 };
-use crate::ui::detail_panel::{DetailActivated, DetailClosed, DetailState, InvoiceDetailPanel};
+use crate::ui::detail_panel::{
+    DetailActivated, DetailClosed, DetailState, InvoiceDetailPanel, PendingImport, XmlImported,
+};
 use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
 };
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
 use crate::ui::status_bar::{StatusBar, ToggleExplorer, ToggleHistory};
 use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState, SyncLogPanel};
+
+// The app's first key binding: opening a file is a window action, the way an
+// editor's ⌘O is, and it is reachable with no company open.
+use gpui_kit as gpui;
+gpui::actions!(kta, [OpenXmlFile]);
 
 pub struct Root {
     dock_area: Entity<DockArea>,
@@ -43,6 +51,9 @@ pub struct Root {
     invoice_sync: Arc<dyn InvoiceSync + Send + Sync>,
     /// Spreadsheet writer, supplied by the composition root.
     excel: Option<Arc<dyn ExcelExport>>,
+    /// Reads an invoice XML the user opens by hand, supplied by the composition
+    /// root; without it the menu entry does nothing.
+    xml_import: Option<Arc<dyn XmlImport>>,
     /// The sheets the last export asked for, offered again next time.
     export_sheets: Vec<ExportSheet>,
     open_panels: HashMap<WorkspaceTab, Entity<DataViewPanel>>,
@@ -52,8 +63,9 @@ pub struct Root {
     explorer: Entity<ExplorerPanel>,
     /// Why the last company save failed, shown above the workspace.
     save_error: Option<RepositoryError>,
-    /// Why the last read failed, shown above the workspace so a background run
-    /// the user never watched still reports itself.
+    /// Why the last thing that is not a read failed — an export, a file folder,
+    /// a settings window — shown above the workspace. Read failures do not land
+    /// here: they are written on their queue line and read back from the log.
     sync_error: Option<String>,
     /// Stop flags of the reads in flight, so the user can cancel one.
     stops: HashMap<Job, Arc<AtomicBool>>,
@@ -70,6 +82,10 @@ pub struct Root {
     /// What is in front, for the title bar's breadcrumb: a list, or an invoice
     /// opened from one.
     in_front: Option<InFront>,
+    /// The tabs in the order they were last in front, newest first. Closing a
+    /// tab goes back to the one the user came from — the order they worked in —
+    /// instead of the tab that happens to sit next to it in the bar.
+    tab_history: Vec<InFront>,
     /// Id the next log line gets; running lines are found and updated by it.
     next_log_id: u64,
     /// Books with a list read in progress. Shared with the running task so the
@@ -105,6 +121,9 @@ struct Detail {
 
 /// How many log lines the dock keeps; older ones fall off the end.
 const LOG_LINES: usize = 200;
+
+/// How many tabs the "back to where I was" history keeps.
+const TAB_HISTORY: usize = 24;
 
 /// How a range reads in the log: one month, a few days, a year.
 fn range_label(range: DateRange) -> String {
@@ -208,6 +227,7 @@ impl Root {
             workspace,
             invoice_sync,
             excel: None,
+            xml_import: None,
             export_sheets: ExportSheet::ALL.to_vec(),
             open_panels,
             detail_tabs: HashMap::new(),
@@ -221,6 +241,7 @@ impl Root {
             log_panel,
             status_bar: status_bar.clone(),
             in_front: None,
+            tab_history: Vec::new(),
             next_log_id: 1,
             reading: Rc::new(RefCell::new(HashSet::new())),
             detailing: Rc::new(RefCell::new(HashSet::new())),
@@ -1028,10 +1049,15 @@ impl Root {
     fn refresh_invoice_panel(&mut self, company_id: &str, cx: &mut Context<Self>) {
         let panels = self.invoice_panels(company_id);
         for (side, panel) in panels {
-            let filter = panel.read(cx).filter().clone();
+            // The page the tab is on, not the first one: a read that finishes
+            // must not throw the user back to the top of the list.
+            let (filter, offset) = {
+                let panel = panel.read(cx);
+                (panel.filter().clone(), panel.offset())
+            };
             let page = self
                 .workspace
-                .query_invoices(&filter.to_query(company_id, side));
+                .query_invoices(&filter.to_query(company_id, side, offset));
             panel.update(cx, |panel, cx| panel.set_page(page, cx));
         }
     }
@@ -1129,6 +1155,119 @@ impl Root {
         self
     }
 
+    pub fn with_xml_import(mut self, import: Arc<dyn XmlImport>) -> Self {
+        self.xml_import = Some(import);
+        self
+    }
+
+    /// Opens one invoice XML from disk as an invoice tab, from a book the user is
+    /// already looking at: the company and the side are known, so the tab offers
+    /// `Nhập vào` straight away.
+    fn open_xml_file(&mut self, tab: WorkspaceTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(side) = tab.item_kind.side() else {
+            return;
+        };
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        self.open_xml(Some((tab, company, side)), window, cx);
+    }
+
+    /// The same, with no company in mind: a file is a document, the way an editor
+    /// opens one, and the import asks where it goes.
+    fn open_xml_standalone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_xml(None, window, cx);
+    }
+
+    fn open_xml(
+        &mut self,
+        target: Option<(WorkspaceTab, Company, InvoiceSide)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(import) = self.xml_import.clone() else {
+            return;
+        };
+        let handle = window.window_handle();
+        let root = cx.entity();
+        cx.spawn(async move |_, cx| {
+            // The open panel is a blocking OS dialog: never on the UI thread.
+            let picked = cx
+                .background_spawn(async {
+                    crate::ui::export_dialog::ask_open_file("Chọn tệp hóa đơn XML", "xml")
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            cx.update_window(handle, |_, window, cx| {
+                root.update(cx, |root, cx| {
+                    root.preview_xml(&path, target.clone(), import.clone(), window, cx);
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the file and opens it as a detail tab.
+    #[allow(clippy::too_many_arguments)]
+    fn preview_xml(
+        &mut self,
+        path: &std::path::Path,
+        target: Option<(WorkspaceTab, Company, InvoiceSide)>,
+        import: Arc<dyn XmlImport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match import.read(path) {
+            // The tab needs a list to point back at, for its breadcrumb. A file
+            // opened on its own has none: it is a document, not a row of a book.
+            Ok(preview) => {
+                let front = target.as_ref().map(|(tab, _, _)| tab.clone());
+                let companies = self
+                    .workspace
+                    .groups()
+                    .iter()
+                    .map(|group| group.company.clone())
+                    .collect();
+                let pending = PendingImport {
+                    path: path.to_path_buf(),
+                    target: target.map(|(_, company, side)| (company, side)),
+                    companies,
+                    import,
+                };
+                let (tab, invoice) = match front {
+                    Some(tab) => (tab, preview.invoice),
+                    None => (
+                        WorkspaceTab::new(
+                            String::new(),
+                            preview
+                                .path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "Tệp XML".into()),
+                            crate::domain::CompanyItemKind::Documents,
+                        ),
+                        preview.invoice,
+                    ),
+                };
+                self.open_detail_panel(
+                    tab,
+                    invoice,
+                    Some(preview.detail),
+                    Some(pending),
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.sync_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     /// Asks which sheets, then where to save them.
     fn ask_export(&mut self, tab: WorkspaceTab, window: &mut Window, cx: &mut Context<Self>) {
         let root = cx.entity();
@@ -1167,7 +1306,8 @@ impl Root {
         let Some(panel) = self.open_panels.get(&tab).cloned() else {
             return;
         };
-        let query = panel.read(cx).filter().to_query(&tab.company_id, side);
+        // An export is the whole filter, not the page on screen.
+        let query = panel.read(cx).filter().to_query(&tab.company_id, side, 0);
         // A sheet built from the invoice lines is only as complete as the
         // details on disk: read the missing ones first, so the file the user
         // gets is not quietly half empty.
@@ -1291,10 +1431,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.in_front = Some(InFront::Detail(Box::new(Detail {
+        let front = InFront::Detail(Box::new(Detail {
             target: target.clone(),
             invoice: invoice.clone(),
-        })));
+        }));
+        self.in_front = Some(front.clone());
+        self.remember_front(front);
         cx.notify();
         if let Some(panel) = self.detail_tabs.get(&invoice.id).cloned()
             && self
@@ -1309,47 +1451,129 @@ impl Root {
             return;
         }
 
-        let panel =
-            cx.new(|cx| InvoiceDetailPanel::new(invoice.clone(), target.clone(), window, cx));
         let detail = self
             .workspace
             .invoice_detail(&invoice.id)
             .ok()
             .flatten()
             .and_then(|json| InvoiceDetail::from_json(&json));
-        match detail {
-            Some(detail) => panel.update(cx, |panel, cx| panel.set_detail(detail, cx)),
-            None => {
-                // The detail endpoint identifies an invoice by its day, so the
-                // one invoice the tab needs is read on its own; the rest of the
-                // day stays queued.
-                if let Some(company) = self.workspace.company(&invoice.company_id).cloned() {
-                    let day = DateRange::new(invoice.issued_on, invoice.issued_on);
-                    self.start_detail_pass(
-                        company,
-                        invoice.side,
-                        day,
-                        Some(invoice.id.clone()),
-                        None,
-                        cx,
-                    );
-                }
-            }
+        let needs_read = detail.is_none();
+        if needs_read && let Some(company) = self.workspace.company(&invoice.company_id).cloned() {
+            // The detail endpoint identifies an invoice by its day, so the one
+            // invoice the tab needs is read on its own; the rest of the day stays
+            // queued.
+            let day = DateRange::new(invoice.issued_on, invoice.issued_on);
+            self.start_detail_pass(
+                company,
+                invoice.side,
+                day,
+                Some(invoice.id.clone()),
+                None,
+                cx,
+            );
         }
+        self.open_detail_panel(target, invoice, detail, None, window, cx);
+    }
+
+    /// Adds a detail tab: the invoice, its parsed detail when there is one, and
+    /// — for a file that is not in the store yet — what importing it would do.
+    fn open_detail_panel(
+        &mut self,
+        target: WorkspaceTab,
+        invoice: Invoice,
+        detail: Option<InvoiceDetail>,
+        pending: Option<PendingImport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let front = InFront::Detail(Box::new(Detail {
+            target: target.clone(),
+            invoice: invoice.clone(),
+        }));
+        self.in_front = Some(front.clone());
+        self.remember_front(front);
+        cx.notify();
+
+        let panel = match (detail, pending) {
+            (Some(detail), Some(pending)) => cx.new(|cx| {
+                InvoiceDetailPanel::preview(
+                    invoice.clone(),
+                    target.clone(),
+                    detail,
+                    pending,
+                    window,
+                    cx,
+                )
+            }),
+            (detail, _) => {
+                let panel = cx
+                    .new(|cx| InvoiceDetailPanel::new(invoice.clone(), target.clone(), window, cx));
+                if let Some(detail) = detail {
+                    panel.update(cx, |panel, cx| panel.set_detail(detail, cx));
+                }
+                panel
+            }
+        };
 
         let sub_activated = cx.subscribe(&panel, |root, _, event: &DetailActivated, cx| {
-            root.in_front = Some(InFront::Detail(Box::new(Detail {
+            let front = InFront::Detail(Box::new(Detail {
                 target: event.target.clone(),
                 invoice: event.invoice.clone(),
-            })));
+            }));
+            root.in_front = Some(front.clone());
+            root.remember_front(front);
             cx.notify();
         });
-        let sub = cx.subscribe_in(&panel, window, |root, _, event: &DetailClosed, _, cx| {
-            root.detail_tabs.remove(&event.0);
+        let sub = cx.subscribe_in(
+            &panel,
+            window,
+            |root, _, event: &DetailClosed, window, cx| {
+                root.detail_tabs.remove(&event.0);
+                let was_front = matches!(
+                    &root.in_front,
+                    Some(InFront::Detail(detail)) if detail.invoice.id == event.0
+                );
+                root.forget_detail(&event.0);
+                if was_front {
+                    root.in_front = None;
+                    // Deferred: this runs inside the dock's own update.
+                    let root_entity = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        root_entity.update(cx, |root, cx| root.restore_front(window, cx));
+                    });
+                }
+                cx.notify();
+            },
+        );
+        // A preview that was imported is an invoice now: the book shows its row,
+        // and the tab it was opened from jumps to the invoice's own month so the
+        // row is in front of the user instead of quietly stored elsewhere.
+        let sub_imported = cx.subscribe(&panel, |root, emitter, event: &XmlImported, cx| {
+            let invoice = &event.0;
+            // The row that was written may be one the store already had, under
+            // its own id: the tab follows the invoice, not the file's guess.
+            root.detail_tabs
+                .retain(|_, held| held.entity_id() != emitter.entity_id());
+            root.detail_tabs.insert(invoice.id.clone(), emitter.clone());
+            root.refresh_invoice_panel(&invoice.company_id, cx);
+            root.refresh_explorer(Some(&invoice.company_id), cx);
+            let book = root
+                .open_panels
+                .iter()
+                .find(|(tab, _)| {
+                    tab.company_id == invoice.company_id
+                        && tab.item_kind.side() == Some(invoice.side)
+                })
+                .map(|(_, panel)| panel.clone());
+            if let Some(panel) = book {
+                let period = Period::of(crate::domain::PeriodKind::Month, invoice.issued_on);
+                panel.update(cx, |panel, cx| panel.show_period(period, cx));
+            }
             cx.notify();
         });
         self._subscriptions.push(sub);
         self._subscriptions.push(sub_activated);
+        self._subscriptions.push(sub_imported);
 
         self.detail_tabs.insert(invoice.id.clone(), panel.clone());
         // One tab per invoice, in the list's own tab group: a full-width read,
@@ -1402,25 +1626,37 @@ impl Root {
     ) {
         let sub_activated = cx.subscribe(panel, |root, _, event: &PanelActivated, cx| {
             root.in_front = Some(InFront::List(event.0.clone()));
+            root.remember_front(InFront::List(event.0.clone()));
             // The title bar shows it, and this view is not the dock's child.
             cx.notify();
             root.explorer.update(cx, |exp, cx| {
                 exp.set_active_target(Some(&event.0), cx);
             });
         });
-        let sub_closed = cx.subscribe(panel, |root, _, event: &PanelClosed, cx| {
-            root.open_panels.remove(&event.0);
-            if matches!(&root.in_front, Some(InFront::List(open)) if open == &event.0) {
-                root.in_front = None;
-                cx.notify();
-            }
-            // The sidebar still has the closed tab selected, and its guard
-            // ignores a repeat click on the same row. Clearing lets the row
-            // open the tab again; a neighbouring panel re-selects itself a
-            // frame later.
-            root.explorer
-                .update(cx, |exp, cx| exp.set_active_target(None, cx));
-        });
+        let sub_closed =
+            cx.subscribe_in(panel, window, |root, _, event: &PanelClosed, window, cx| {
+                root.open_panels.remove(&event.0);
+                let was_front =
+                    matches!(&root.in_front, Some(InFront::List(open)) if open == &event.0);
+                root.forget_tab(&event.0);
+                if was_front {
+                    root.in_front = None;
+                    // The dock picks the next tab in bar order; the user expects the
+                    // one they came from. Deferred, because this runs inside the
+                    // dock's own update.
+                    let root_entity = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        root_entity.update(cx, |root, cx| root.restore_front(window, cx));
+                    });
+                    cx.notify();
+                }
+                // The sidebar still has the closed tab selected, and its guard
+                // ignores a repeat click on the same row. Clearing lets the row
+                // open the tab again; `restore_front` re-selects the row of the
+                // tab it goes back to, a frame later.
+                root.explorer
+                    .update(cx, |exp, cx| exp.set_active_target(None, cx));
+            });
         let sub_filter = cx.subscribe(panel, |root, _, event: &FilterChanged, cx| {
             root.refresh_invoice_panel(&event.0.company_id, cx);
         });
@@ -1443,6 +1679,13 @@ impl Root {
         let sub_root = cx.subscribe(panel, |root, _, event: &FileRootRequested, cx| {
             root.choose_file_root(event.0.clone(), cx);
         });
+        let sub_import = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &ImportXmlRequested, window, cx| {
+                root.open_xml_file(event.0.clone(), window, cx);
+            },
+        );
         let sub_pass = cx.subscribe_in(
             panel,
             window,
@@ -1478,6 +1721,61 @@ impl Root {
         self._subscriptions.push(sub_detail);
         self._subscriptions.push(sub_export);
         self._subscriptions.push(sub_root);
+        self._subscriptions.push(sub_import);
+    }
+
+    /// Records the tab now in front, so closing it can go back to the one the
+    /// user came from.
+    fn remember_front(&mut self, front: InFront) {
+        self.tab_history.retain(|entry| !same_tab(entry, &front));
+        self.tab_history.insert(0, front);
+        self.tab_history.truncate(TAB_HISTORY);
+    }
+
+    /// Drops a closed tab from the history, so it is never restored.
+    fn forget_tab(&mut self, tab: &WorkspaceTab) {
+        self.tab_history
+            .retain(|entry| !matches!(entry, InFront::List(open) if open == tab));
+    }
+
+    fn forget_detail(&mut self, invoice_id: &str) {
+        self.tab_history.retain(
+            |entry| !matches!(entry, InFront::Detail(detail) if detail.invoice.id == invoice_id),
+        );
+    }
+
+    /// After a close: the most recently used tab that is still open. The dock
+    /// hands focus to the next panel in *layout* order; this is the order the
+    /// user actually worked in, so it wins — both the selection and the focus,
+    /// or the dock's handoff would undo it.
+    fn restore_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.tab_history.iter().find_map(|entry| match entry {
+            InFront::List(tab) => self
+                .open_panels
+                .get(tab)
+                .map(|panel| (entry.clone(), panel.entity_id())),
+            InFront::Detail(detail) => self
+                .detail_tabs
+                .get(&detail.invoice.id)
+                .map(|panel| (entry.clone(), panel.entity_id())),
+        });
+        let Some((front, entity_id)) = next else {
+            self.in_front = None;
+            cx.notify();
+            return;
+        };
+        let id = PanelId::from(entity_id);
+        self.in_front = Some(front.clone());
+        if let InFront::List(tab) = &front {
+            self.explorer
+                .update(cx, |exp, cx| exp.set_active_target(Some(tab), cx));
+        }
+        self.dock_area
+            .update(cx, |area, cx| area.select_panel(id, window, cx));
+        if let Some(view) = self.dock_area.read(cx).panel(id) {
+            view.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn open_or_select_tab(
@@ -1492,6 +1790,7 @@ impl Root {
             self.in_front = Some(InFront::List(tab.clone()));
             cx.notify();
         }
+        self.remember_front(InFront::List(tab.clone()));
         let existing = self.open_panels.get(&tab).cloned();
         let is_in_dock = existing.as_ref().is_some_and(|panel| {
             let id = PanelId::from(panel.entity_id());
@@ -1511,9 +1810,9 @@ impl Root {
         let (data, coverage) = match tab.item_kind {
             CompanyItemKind::Invoices(side) => {
                 let filter = crate::ui::data_view::InvoiceFilter::current();
-                let page = self
-                    .workspace
-                    .query_invoices(&filter.to_query(&tab.company_id, side));
+                let page =
+                    self.workspace
+                        .query_invoices(&filter.to_query(&tab.company_id, side, 0));
                 let coverage = page
                     .as_ref()
                     .map(|page| page.coverage.clone())
@@ -1544,6 +1843,16 @@ impl Root {
             );
         });
         self.subscribe_panel(&panel, window, cx);
+    }
+}
+
+/// Whether two history entries name the same tab: a list by its target, a detail
+/// by its invoice.
+fn same_tab(a: &InFront, b: &InFront) -> bool {
+    match (a, b) {
+        (InFront::List(left), InFront::List(right)) => left == right,
+        (InFront::Detail(left), InFront::Detail(right)) => left.invoice.id == right.invoice.id,
+        _ => false,
     }
 }
 
@@ -1625,8 +1934,12 @@ impl Root {
             Some(InFront::Detail(detail)) => {
                 let Detail { target, invoice } = detail.as_ref();
                 crumbs.push(chevron());
-                crumbs.push(back(target.clone(), target.item_kind.to_string()));
-                crumbs.push(chevron());
+                // A file opened on its own came from no list: there is nothing to
+                // go back to.
+                if !target.company_id.is_empty() {
+                    crumbs.push(back(target.clone(), target.item_kind.to_string()));
+                    crumbs.push(chevron());
+                }
                 crumbs.push(text(format!(
                     "Tháng {}/{}",
                     invoice.issued_on.month(),
@@ -1663,6 +1976,24 @@ impl Root {
                             .text_color(theme.muted_foreground),
                     ),
             )
+            // The right cluster is where an editor puts its actions (Zed: split,
+            // search, panels, settings). The app has one app-wide action — open a
+            // file — so this is here, not in the bottom bar: the bottom bar is for
+            // switches and status.
+            .child(
+                h_flex().flex_shrink_0().gap_1().items_center().child(
+                    Button::new("title-open-xml")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::FileText)
+                        .label("Mở tệp")
+                        .tooltip("Mở tệp XML hóa đơn  ⌘O")
+                        .accessibility_label("Mở tệp XML hóa đơn")
+                        .on_click(
+                            cx.listener(|root, _, window, cx| root.open_xml_standalone(window, cx)),
+                        ),
+                ),
+            )
             .into_any_element()
     }
 }
@@ -1675,6 +2006,11 @@ impl Render for Root {
 
         v_flex()
             .size_full()
+            .on_action(
+                cx.listener(|root, _: &OpenXmlFile, window, cx| {
+                    root.open_xml_standalone(window, cx)
+                }),
+            )
             .child(title_bar)
             .children(self.workspace.error().map(|error| {
                 h_flex()
@@ -1712,9 +2048,24 @@ impl Render for Root {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(theme.foreground)
                             .child(error.clone()),
+                    )
+                    // A banner that cannot be dismissed is a banner that stays
+                    // until something else happens; it can be closed.
+                    .child(
+                        Button::new("dismiss-sync-error")
+                            .xsmall()
+                            .with_variant(ButtonVariant::Ghost)
+                            .icon(IconName::Close)
+                            .tooltip("Đóng thông báo")
+                            .on_click(cx.listener(|root, _, _, cx| {
+                                root.sync_error = None;
+                                cx.notify();
+                            })),
                     )
                     .into_any_element()
             }))
@@ -1733,9 +2084,22 @@ impl Render for Root {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(theme.foreground)
                             .child(format!("Không lưu được công ty: {error}")),
+                    )
+                    .child(
+                        Button::new("dismiss-save-error")
+                            .xsmall()
+                            .with_variant(ButtonVariant::Ghost)
+                            .icon(IconName::Close)
+                            .tooltip("Đóng thông báo")
+                            .on_click(cx.listener(|root, _, _, cx| {
+                                root.save_error = None;
+                                cx.notify();
+                            })),
                     )
                     .into_any_element()
             }))
@@ -1750,7 +2114,7 @@ mod tests {
     // `#[gpui_kit::test]` expansion would then resolve back to.
     use std::sync::Arc;
 
-    use super::{Job, Root};
+    use super::{InFront, Job, Root};
 
     /// The file store beside a test's database, emptied first.
     fn kta_files(db: &std::path::Path) -> crate::infrastructure::FileStore {
@@ -1768,7 +2132,7 @@ mod tests {
         InvoiceSide, InvoiceStatus, Period, PeriodKind, RangeCoverage, month_start,
     };
     use crate::infrastructure::{GdtInvoiceSync, SqliteRepository};
-    use crate::ui::data_view::{FetchState, ViewData};
+    use crate::ui::data_view::{FetchState, PanelClosed, ViewData};
     use crate::ui::detail_panel::DetailState;
     use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState};
     use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
@@ -1832,6 +2196,7 @@ mod tests {
                 .collect();
             Ok(InvoicePage {
                 total: rows.len(),
+                offset: 0,
                 total_vnd: rows.iter().map(|invoice| invoice.total_vnd).sum(),
                 truncated: false,
                 details: DetailCoverage::default(),
@@ -2052,6 +2417,153 @@ mod tests {
             .unwrap();
     }
 
+    /// An XML opened from disk is an invoice tab: the same panel, the same
+    /// layout, with the import button in its header. Importing it turns the tab
+    /// into an ordinary one and puts the row in front of the user.
+    #[gpui_kit::test]
+    fn an_opened_xml_is_an_invoice_tab_and_importing_it_shows_the_row(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("kta-preview-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        let mut company = Company::new("c1", "Acme");
+        company.settings.tax_code = "0101248141".into();
+        let stored = CompanyRepository::save(&repository, company).expect("saved");
+        let xml = path.with_extension("xml");
+        std::fs::write(&xml, crate::domain::xml::SAMPLE_XML).expect("xml");
+
+        cx.skip_drawing();
+        let files_for_sync = files.clone();
+        let window = cx.add_window({
+            let repository = repository.clone();
+            let saved = repository.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    Arc::new(GdtInvoiceSync::new(repository, files_for_sync)),
+                    window,
+                    cx,
+                )
+            }
+        });
+        let invoice_id = "0101248141-C25TAA-00000783";
+        let tab = WorkspaceTab::new(
+            stored.id.clone(),
+            stored.name.clone(),
+            CompanyItemKind::Invoices(InvoiceSide::Sold),
+        );
+        let import: Arc<dyn crate::application::XmlImport> = Arc::new(
+            crate::infrastructure::XmlImporter::new(repository.clone(), files.clone()),
+        );
+
+        window
+            .update(cx, |root, window, cx| {
+                // The book the file belongs to is open, as it would be from the
+                // menu that starts this flow.
+                root.open_or_select_tab(tab.clone(), window, cx);
+                let company = root.workspace.company(&stored.id).cloned().expect("company");
+                root.preview_xml(
+                    &xml,
+                    Some((tab.clone(), company.clone(), InvoiceSide::Sold)),
+                    import,
+                    window,
+                    cx,
+                );
+
+                let panel = root
+                    .detail_tabs
+                    .get(invoice_id)
+                    .cloned()
+                    .expect("the file opened as an invoice tab");
+                assert!(panel.read(cx).has_pending_import(), "nothing imported yet");
+                assert!(
+                    matches!(&root.in_front, Some(InFront::Detail(detail)) if detail.invoice.number == "00000783")
+                );
+
+                panel.update(cx, |panel, cx| {
+                    panel.import_pending(company.clone(), InvoiceSide::Sold, cx)
+                });
+                let invoice = panel.read(cx).invoice().clone();
+                assert!(!panel.read(cx).has_pending_import());
+                assert_eq!(invoice.id, invoice_id);
+                assert!(invoice.file_path.is_some(), "the file is indexed now");
+                assert!(root.sync_error.is_none(), "an import is not a failure");
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, cx| {
+                // The book tab was moved to the invoice's own month.
+                let panel = root.open_panels[&tab].read(cx);
+                assert_eq!(panel.period_label(), "Tháng 08/2026");
+                assert_eq!(
+                    root.workspace
+                        .query_invoices(&crate::application::InvoiceQuery::range(
+                            &stored.id,
+                            crate::domain::DateRange::new(
+                                NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
+                                NaiveDate::from_ymd_opt(2026, 8, 31).unwrap(),
+                            )
+                        ))
+                        .expect("query")
+                        .total,
+                    1,
+                    "the row is in the store"
+                );
+            })
+            .unwrap();
+    }
+
+    /// Closing a tab goes back to the tab that was in front before it, not to
+    /// the one that happens to sit next to it in the tab bar.
+    #[gpui_kit::test]
+    fn closing_a_tab_returns_to_the_tab_the_user_came_from(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        let sold = WorkspaceTab::new("c1", "Acme", CompanyItemKind::Invoices(InvoiceSide::Sold));
+        let bought = invoices_tab();
+        let documents = WorkspaceTab::new("c1", "Acme", CompanyItemKind::Documents);
+
+        window
+            .update(cx, |root, window, cx| {
+                // Sold, then purchases, then documents, then back to sold: in the
+                // bar they sit sold → purchases → documents.
+                for tab in [&sold, &bought, &documents, &sold] {
+                    root.open_or_select_tab(tab.clone(), window, cx);
+                }
+                assert!(matches!(&root.in_front, Some(InFront::List(tab)) if tab == &sold));
+
+                let panel = root.open_panels[&sold].clone();
+                panel.update(cx, |_, cx| cx.emit(PanelClosed(sold.clone())));
+            })
+            .unwrap();
+        // The restore is deferred: it runs after the dock's own handoff.
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, _| {
+                assert!(
+                    matches!(&root.in_front, Some(InFront::List(tab)) if tab == &documents),
+                    "the tab worked in before sold was documents, not the bar neighbour: {:?}",
+                    root.in_front
+                );
+                assert!(!root.open_panels.contains_key(&sold));
+            })
+            .unwrap();
+    }
+
     #[gpui_kit::test]
     fn clicking_an_open_tab_does_not_add_subscriptions(cx: &mut TestAppContext) {
         cx.skip_drawing();
@@ -2152,6 +2664,138 @@ mod tests {
                     assert!(matches!(panel.data, ViewData::Failed(_)));
                     assert_eq!(panel.summary(cx).1, "Không tải được dữ liệu");
                 });
+            })
+            .unwrap();
+    }
+
+    /// The table holds one page at a time, and the pager moves it: 250 rows is
+    /// two pages, and turning back lands on the same 200.
+    #[gpui_kit::test]
+    fn the_table_shows_one_page_and_the_pager_moves_it(cx: &mut TestAppContext) {
+        use crate::application::PAGE_SIZE;
+
+        let path = std::env::temp_dir().join(format!("kta-pages-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        let stored =
+            CompanyRepository::save(&repository, Company::new("c1", "Acme")).expect("saved");
+        let range = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 31).unwrap(),
+        );
+        let invoices: Vec<Invoice> = (0..PAGE_SIZE + 50)
+            .map(|index| {
+                let mut invoice = invoice();
+                invoice.id = format!("i{index}");
+                invoice.number = format!("{index:08}");
+                invoice.issued_on =
+                    NaiveDate::from_ymd_opt(2025, 3, (index % 28) as u32 + 1).expect("day");
+                invoice
+            })
+            .collect();
+        repository
+            .upsert_invoices(&stored.id, &invoices)
+            .expect("invoices");
+
+        cx.skip_drawing();
+        let window = cx.add_window({
+            let repository = repository.clone();
+            let saved = repository.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    Arc::new(GdtInvoiceSync::new(repository, files.clone())),
+                    window,
+                    cx,
+                )
+            }
+        });
+        let tab = WorkspaceTab::new(
+            stored.id.clone(),
+            stored.name.clone(),
+            CompanyItemKind::Invoices(InvoiceSide::Purchase),
+        );
+        let stored_id = stored.id.clone();
+
+        let counts = |root: &Root, cx: &gpui_kit::App| {
+            let panel = root.open_panels[&tab].read(cx);
+            let ViewData::Invoices(state) = &panel.data else {
+                panic!("an invoice tab");
+            };
+            let delegate = state.read(cx).delegate();
+            (delegate.count(), delegate.total(), panel.offset())
+        };
+
+        // The store has the rows under the company id the tab asks for.
+        let direct = repository
+            .query(&crate::application::InvoiceQuery::range(&stored_id, range))
+            .expect("query");
+        assert_eq!(direct.total, PAGE_SIZE + 50, "seed rows are queryable");
+
+        // A filter change is answered after the update that asked for it, so
+        // each step gets its own update and a flush.
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |panel, cx| {
+                    panel.set_period(
+                        Period {
+                            kind: PeriodKind::Custom,
+                            range,
+                        },
+                        cx,
+                    )
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, cx| {
+                assert_eq!(counts(root, cx), (PAGE_SIZE, PAGE_SIZE + 50, 0));
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |panel, cx| panel.turn_page(1, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, cx| {
+                assert_eq!(counts(root, cx), (50, PAGE_SIZE + 50, PAGE_SIZE));
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |panel, cx| panel.turn_page(-1, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, cx| {
+                assert_eq!(counts(root, cx), (PAGE_SIZE, PAGE_SIZE + 50, 0));
+                // Changing the filter starts over at page one.
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |panel, cx| panel.turn_page(1, cx));
+                panel.update(cx, |panel, cx| {
+                    panel.set_period(
+                        Period {
+                            kind: PeriodKind::Custom,
+                            range,
+                        },
+                        cx,
+                    )
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, cx| {
+                assert_eq!(counts(root, cx).2, 0, "a filter change goes back to page 1");
             })
             .unwrap();
     }

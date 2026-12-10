@@ -18,7 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::application::{
-    DetailCoverage, InvoicePage, InvoiceQuery, RepositoryError, WorkspaceTab,
+    DetailCoverage, InvoicePage, InvoiceQuery, PAGE_SIZE, RepositoryError, WorkspaceTab,
 };
 use crate::domain::{
     CompanyItemKind, DateRange, Document, InvoiceSide, Period, PeriodKind, RangeCoverage,
@@ -44,6 +44,10 @@ pub struct DetailPassRequested(pub WorkspaceTab);
 /// The user wants to point this company's invoice files at another folder.
 pub struct FileRootRequested(pub WorkspaceTab);
 
+/// The user wants to open an invoice XML from disk and, if it belongs here,
+/// import it into this book.
+pub struct ImportXmlRequested(pub WorkspaceTab);
+
 /// Which days a tab shows, and the one filter that matters when even a quarter
 /// holds thousands of invoices. The side is not a filter: each tab *is* one book.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +69,7 @@ impl InvoiceFilter {
     ///
     /// The range is cut at today: the rest of a running month has no invoices
     /// yet, so counting it as "chưa tải" would be wrong.
-    pub fn to_query(&self, company_id: &str, side: InvoiceSide) -> InvoiceQuery {
+    pub fn to_query(&self, company_id: &str, side: InvoiceSide, offset: usize) -> InvoiceQuery {
         let today = Local::now().date_naive();
         let range = DateRange::new(
             self.period.range.from.min(today),
@@ -77,6 +81,7 @@ impl InvoiceFilter {
             sides: vec![side],
             statuses: Vec::new(),
             search: self.search.clone(),
+            offset,
         }
     }
 }
@@ -198,6 +203,10 @@ pub struct DataViewPanel {
     filter: InvoiceFilter,
     /// How much of the shown range the store has read.
     coverage: RangeCoverage,
+    /// Which page of the filtered rows the table is showing (rows skipped). A
+    /// page is `PAGE_SIZE` rows, so a company with a hundred thousand invoices
+    /// costs one page at a time — the table scrolls and draws only what fits.
+    offset: usize,
     fetch: FetchState,
     /// Details (line items) read so far, and how many the pass intended to read.
     details: (usize, usize),
@@ -259,6 +268,7 @@ impl DataViewPanel {
             data,
             filter: InvoiceFilter::current(),
             coverage,
+            offset: 0,
             fetch: FetchState::Idle,
             details: (0, 0),
             detailing: false,
@@ -275,7 +285,7 @@ impl DataViewPanel {
                     && let Some(input) = &panel.search
                 {
                     panel.filter.search = input.read(cx).value().to_string();
-                    cx.emit(FilterChanged(panel.target.clone()));
+                    panel.filter_changed(cx);
                 }
             });
             panel._subscriptions.push(subscription);
@@ -287,8 +297,7 @@ impl DataViewPanel {
                         kind: PeriodKind::Custom,
                         range: DateRange::new(from.date(), to.date()),
                     };
-                    cx.emit(FilterChanged(panel.target.clone()));
-                    cx.notify();
+                    panel.filter_changed(cx);
                 }
             });
             panel._subscriptions.push(subscription);
@@ -369,6 +378,15 @@ impl DataViewPanel {
     pub fn set_page(&mut self, page: Result<InvoicePage, RepositoryError>, cx: &mut Context<Self>) {
         match page {
             Ok(page) => {
+                // The list can shrink under the page on screen (a re-read that
+                // found fewer rows, a cancelled month): land on the last page that
+                // still has something instead of showing an empty one.
+                if page.rows.is_empty() && page.offset > 0 && page.total > 0 {
+                    self.offset = page.total.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
+                    cx.emit(FilterChanged(self.target.clone()));
+                    cx.notify();
+                    return;
+                }
                 self.coverage = page.coverage.clone();
                 self.detail_coverage = page.details;
                 if let ViewData::Invoices(state) = &self.data {
@@ -409,8 +427,45 @@ impl DataViewPanel {
     #[cfg(test)]
     pub(crate) fn set_period(&mut self, period: Period, cx: &mut Context<Self>) {
         self.filter.period = period;
+        self.filter_changed(cx);
+    }
+
+    /// Shows another period, the way the period control would. Used after an
+    /// import lands an invoice outside the month on screen: the row is put in
+    /// front of the user instead of being silently stored elsewhere.
+    pub fn show_period(&mut self, period: Period, cx: &mut Context<Self>) {
+        self.filter.period = period;
+        // The calendar is refreshed from the filter when it is next drawn, so
+        // this needs no window.
+        self.filter_changed(cx);
+    }
+
+    /// The rows skipped: which page the tab is on, for the query Root runs.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Any change to what is being listed goes back to the first page: page 5 of
+    /// the previous period is not page 5 of this one.
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.offset = 0;
         cx.emit(FilterChanged(self.target.clone()));
         cx.notify();
+    }
+
+    /// One page further (`1`) or back (`-1`). `has_more` comes from the page the
+    /// store just answered with, so the last page cannot overshoot.
+    pub(crate) fn turn_page(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let next = if direction < 0 {
+            self.offset.saturating_sub(PAGE_SIZE)
+        } else {
+            self.offset + PAGE_SIZE
+        };
+        if next != self.offset {
+            self.offset = next;
+            cx.emit(FilterChanged(self.target.clone()));
+            cx.notify();
+        }
     }
 
     fn loading(&self) -> bool {
@@ -510,10 +565,7 @@ impl DataViewPanel {
             ViewData::Invoices(state) => {
                 let delegate = state.read(cx).delegate();
                 let total = delegate.total();
-                let mut summary = format!("{} ₫", format_vnd(delegate.total_vnd()));
-                if delegate.truncated() {
-                    summary.push_str(&format!(" · chỉ {} dòng đầu", delegate.count()));
-                }
+                let summary = format!("{} ₫", format_vnd(delegate.total_vnd()));
                 (format!("{total} hóa đơn"), summary)
             }
             ViewData::Documents(state) => {
@@ -574,8 +626,7 @@ impl DataViewPanel {
                 .on_click(move |_, _, cx| {
                     panel.update(cx, |panel, cx| {
                         panel.filter.period = panel.filter.period.step(units);
-                        cx.emit(FilterChanged(panel.target.clone()));
-                        cx.notify();
+                        panel.filter_changed(cx);
                     })
                 })
         };
@@ -734,6 +785,7 @@ impl DataViewPanel {
         let folder_panel = panel.clone();
         let export_panel = panel.clone();
         let root_panel = panel.clone();
+        let import_panel = panel.clone();
         let side = self.target.item_kind.side();
         Button::new("data-view-more")
             .small()
@@ -745,6 +797,7 @@ impl DataViewPanel {
                 let folder_panel = folder_panel.clone();
                 let export_panel = export_panel.clone();
                 let root_panel = root_panel.clone();
+                let import_panel = import_panel.clone();
                 menu.item(PopupMenuItem::new("Xuất Excel…").on_click(move |_, _, cx| {
                     export_panel.update(cx, |panel, cx| {
                         cx.emit(ExportRequested(panel.target.clone()))
@@ -763,6 +816,11 @@ impl DataViewPanel {
                         })
                     }),
                 )
+                .item(PopupMenuItem::new("Mở tệp XML…").on_click(move |_, _, cx| {
+                    import_panel.update(cx, |panel, cx| {
+                        cx.emit(ImportXmlRequested(panel.target.clone()))
+                    })
+                }))
                 .item(
                     PopupMenuItem::new("Đổi thư mục tệp…").on_click(move |_, _, cx| {
                         root_panel.update(cx, |panel, cx| {
@@ -772,6 +830,77 @@ impl DataViewPanel {
                 )
             })
             .into_any_element()
+    }
+
+    /// The page the table is showing, and the two buttons that move it. Only
+    /// when there is more than one page: a footer for six rows would be noise.
+    ///
+    /// The table itself is virtualized, so drawing was never the slow part; a
+    /// page keeps the *query* and the memory flat, which is what a hundred
+    /// thousand invoices would otherwise cost on every refresh.
+    fn pager(
+        &self,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ViewData::Invoices(state) = &self.data else {
+            return None;
+        };
+        let delegate = state.read(cx).delegate();
+        let total = delegate.total();
+        if total <= PAGE_SIZE {
+            return None;
+        }
+        let offset = self.offset;
+        let shown = delegate.count();
+        let first = offset + 1;
+        let last = offset + shown;
+        let page = offset / PAGE_SIZE + 1;
+        let pages = total.div_ceil(PAGE_SIZE);
+
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .px_4()
+                .py_1()
+                .items_center()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    Button::new("page-prev")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::ChevronLeft)
+                        .tooltip("Trang trước")
+                        .disabled(offset == 0)
+                        .on_click(cx.listener(|panel, _, _, cx| panel.turn_page(-1, cx))),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(format!("Trang {page}/{pages}")),
+                )
+                .child(div().flex_shrink_0().child(format!(
+                    "{first}–{last} / {} hóa đơn",
+                    format_vnd(total as u64)
+                )))
+                .child(div().flex_1())
+                .child(
+                    Button::new("page-next")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::ChevronRight)
+                        .tooltip("Trang sau")
+                        .disabled(!delegate.truncated())
+                        .on_click(cx.listener(|panel, _, _, cx| panel.turn_page(1, cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The thin line under the bar. Always there on an invoice tab: it is the
@@ -849,8 +978,7 @@ impl DataViewPanel {
             _ => Period::of(kind, self.filter.period.range.from),
         };
         self.sync_calendar(window, cx);
-        cx.emit(FilterChanged(self.target.clone()));
-        cx.notify();
+        self.filter_changed(cx);
     }
 
     /// The book this tab shows; documents have none.
@@ -1106,6 +1234,7 @@ impl Render for DataViewPanel {
             .child(header)
             .when(is_invoices, |panel| panel.child(self.status_line(&theme)))
             .child(div().flex_1().min_h_0().size_full().child(body))
+            .children(self.pager(&theme, cx))
     }
 }
 
@@ -1134,6 +1263,7 @@ impl EventEmitter<FilterChanged> for DataViewPanel {}
 impl EventEmitter<FetchRangeRequested> for DataViewPanel {}
 impl EventEmitter<DetailPassRequested> for DataViewPanel {}
 impl EventEmitter<FileRootRequested> for DataViewPanel {}
+impl EventEmitter<ImportXmlRequested> for DataViewPanel {}
 
 #[cfg(test)]
 mod tests {
@@ -1153,7 +1283,7 @@ mod tests {
 
     #[test]
     fn the_filter_becomes_a_range_scoped_query_for_one_book() {
-        let query = InvoiceFilter::current().to_query("c1", InvoiceSide::Sold);
+        let query = InvoiceFilter::current().to_query("c1", InvoiceSide::Sold, 0);
         assert_eq!(query.company_id, "c1");
         // A running month is only queried up to today, whatever the month ends.
         assert_eq!(query.range.to, Local::now().date_naive());
@@ -1170,7 +1300,7 @@ mod tests {
             },
             search: "0109744141".into(),
         };
-        let query = filter.to_query("c2", InvoiceSide::Purchase);
+        let query = filter.to_query("c2", InvoiceSide::Purchase, 0);
         assert_eq!(query.sides, vec![InvoiceSide::Purchase]);
         assert_eq!(query.search, "0109744141");
         assert_eq!(query.range.days(), 3);
@@ -1186,7 +1316,7 @@ mod tests {
             ),
             search: String::new(),
         };
-        let query = filter.to_query("c1", InvoiceSide::Purchase);
+        let query = filter.to_query("c1", InvoiceSide::Purchase, 0);
         assert_eq!(query.range.days(), 90);
         assert_eq!(filter.period.label(), "Quý 1/2025");
     }

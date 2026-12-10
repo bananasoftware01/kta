@@ -5,10 +5,12 @@ mod files;
 mod grouping;
 mod invoice;
 mod range;
+pub(crate) mod xml;
 
 pub use company::{Account, Company, CompanySettings, DocumentSync, InvoiceSync, toggle_type};
 pub use detail::{
-    DetailExport, DetailItem, InvoiceDetail, Party, TaxGroup, parse_tax_rate, printed_number,
+    DetailExport, DetailItem, InvoiceDetail, InvoiceSource, Party, TaxGroup, parse_tax_rate,
+    printed_number,
 };
 pub use document::{Document, DocumentStatus, DocumentType};
 pub use files::{
@@ -20,3 +22,4 @@ pub use invoice::{Invoice, InvoiceSide, InvoiceStatus, format_vnd};
 pub use range::{
     DateRange, Period, PeriodKind, RangeCoverage, month_end, month_start, shift_months,
 };
+pub use xml::{ParsedInvoice, parse_invoice_xml};

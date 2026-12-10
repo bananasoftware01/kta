@@ -283,6 +283,7 @@ mod tests {
     fn page(rows: Vec<Invoice>, total: usize, total_vnd: u64) -> InvoicePage {
         InvoicePage {
             truncated: total > rows.len(),
+            offset: 0,
             rows,
             total,
             total_vnd,

@@ -13,6 +13,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rust_xlsxwriter = { version = "0.105.0", features = ["constant_memory"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# An invoice XML the user opens by hand is the same document the portal exports:
+# parsed instead of fetched, into the shape the detail view already reads.
+quick-xml = "0.38"
 sha2 = "0.10"
 ureq = { version = "3", features = ["json"] }
 # The XML export answers with a zip for some invoices.

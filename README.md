@@ -27,6 +27,30 @@
       `Thử lại`). The row dot's tooltip explains green vs grey. The `Nhật ký tải`
       dock opens itself on a click, so the bar, the count and `Hủy` are in one
       place instead of a second bar in the tab.
+- [x] import an invoice XML by hand: opened from the title bar (`Mở tệp`, ⌘O) or
+      from a book tab's `⋯` (`Mở tệp XML…`), it is an **invoice tab** — the same detail
+      layout as a stored invoice. From a book, the header is one `Nhập vào`; opened
+      on its own, it is `Nhập vào…` and you pick the company and the book, because a
+      file is just a file until you file it. Validation happens only on that click;
+      a refusal shows in a strip and the invoice stays readable. Importing writes
+      the file, the row and the detail, and moves the book tab to that invoice's
+      month.
+- [x] the red banners have a close button.
+- [x] the detail tab speaks the user's words: **`Bản gốc`** (the seller's PDF, or
+      the XML when there is no PDF) and **`Bản thuế`** — the tax rendition, drawn by
+      the app as a sheet you read here, with `In…` to print it. No "HTML", no
+      "XML" button, no external app to *look* at an invoice. The sheet ignores the
+      theme (white paper, black ink, Times New Roman, gold rule) and matches the
+      hddt project's official GDT rendition — in the app and on paper. Validation: the company needs a mã
+      số thuế, a sold invoice must have the company as its seller, a purchase one
+      as its buyer, and the same invoice imported twice updates one row. The detail
+      header says `nguồn: cổng thuế` or `nguồn: tệp xml`.
+- [x] the invoice list is paged (50 rows a page) with `‹ Trang 2/51 · 51–100 /
+      2.541 hóa đơn ›` under the table, so a big company costs one page per query
+      instead of twenty thousand rows. Filter changes go back to page one; Excel
+      still exports the whole filter.
+- [x] closing a tab goes back to the tab that was in front before it (the order
+      you worked in), not to the tab sitting next to it in the tab bar.
 - [x] a failed download reports itself in the `Nhật ký tải`, not as a banner above
       the table: the queue line keeps the whole error (it wraps instead of being
       cut off), so it can be read again later. The banner is left for things that

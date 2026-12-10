@@ -3,7 +3,9 @@ use std::sync::Arc;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use kta::application::{InvoiceSync, Workspace};
-use kta::infrastructure::{ExcelExporter, FileStore, GdtInvoiceSync, SqliteRepository};
+use kta::infrastructure::{
+    ExcelExporter, FileStore, GdtInvoiceSync, SqliteRepository, XmlImporter,
+};
 use kta::ui::root::Root;
 use kta::ui::theme;
 
@@ -15,6 +17,9 @@ fn main() {
         // More than one window now (the main one plus company settings), and
         // there is no dock/menu handler that could reopen one, so a windowless
         // process would be stuck: quit when the last window goes.
+        // The same action as the title bar's `Mở tệp`, and the only global one.
+        cx.bind_keys([KeyBinding::new("cmd-o", kta::ui::root::OpenXmlFile, None)]);
+
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -55,7 +60,8 @@ fn main() {
             // its index row goes, and the next detail pass reads it again.
             let _ = repository.forget_missing_files(&files);
             let invoice_sync: Arc<dyn InvoiceSync + Send + Sync> =
-                Arc::new(GdtInvoiceSync::new(repository.clone(), files));
+                Arc::new(GdtInvoiceSync::new(repository.clone(), files.clone()));
+            let xml_import = Arc::new(XmlImporter::new(repository.clone(), files));
             let workspace = Workspace::new(
                 Box::new(repository.clone()),
                 Box::new(repository.clone()),
@@ -64,6 +70,7 @@ fn main() {
             cx.new(|root_cx| {
                 Root::new(workspace, invoice_sync, win, root_cx)
                     .with_excel_export(Arc::new(ExcelExporter))
+                    .with_xml_import(xml_import)
             })
         })
         .expect("Failed to open window");
