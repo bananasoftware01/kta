@@ -4,7 +4,7 @@
 //! Deliberately flat — a header, two parties, the item table, the totals. No
 //! nested cards: the only heavy element is the table itself.
 
-use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::base::{ElementExt as _, h_flex, v_flex};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::description_list::DescriptionList;
@@ -13,6 +13,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableState};
+use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -21,23 +22,81 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::application::{WorkspaceTab, XmlImport};
-use crate::domain::{Invoice, InvoiceDetail, InvoiceSide, Party};
+use crate::domain::{Invoice, InvoiceDetail, InvoiceSide, Party, format_vnd};
 
 use crate::ui::detail_items_table::DetailItemsDelegate;
-
-/// The two ways to look at one invoice: the working view, and the sheet the tax
-/// authority would recognise.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PanelView {
-    #[default]
-    Detail,
-    /// `Bản thuế`: the invoice as the tax authority's rendition prints it, drawn
-    /// by this app — no file, no browser.
-    Rendition,
-}
+use crate::ui::webview::EmbeddedWebView;
 
 /// The user closed the detail tab: the root drops it from its open tabs.
 pub struct DetailClosed(pub String);
+
+/// The three ways to look at one invoice, in the same tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PanelView {
+    /// The working view: parties, lines, totals, the file actions.
+    #[default]
+    Detail,
+    /// `Bản thuế`: the tax authority's own rendition, drawn by its generator.
+    Rendition,
+    /// `Bản gốc`: the seller's PDF, shown by the system's PDF engine.
+    Original,
+}
+
+/// What one native document in the panel shows.
+enum WebSource {
+    /// An HTML page — the official rendition.
+    Page(String),
+    /// A file on disk — the seller's PDF.
+    File(PathBuf),
+}
+
+/// One native document: what it loads, and the web view once the panel has laid
+/// one out for it.
+struct WebDoc {
+    source: WebSource,
+    web: std::rc::Rc<std::cell::RefCell<Option<EmbeddedWebView>>>,
+    /// A line under the header when the document needs explaining (a stand-in,
+    /// say).
+    note: Option<String>,
+}
+
+impl WebDoc {
+    fn page(html: String) -> Self {
+        Self {
+            source: WebSource::Page(html),
+            web: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            note: None,
+        }
+    }
+
+    fn file(path: PathBuf, note: Option<String>) -> Self {
+        Self {
+            source: WebSource::File(path),
+            web: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            note,
+        }
+    }
+
+    fn has_note(&self) -> bool {
+        self.note.is_some()
+    }
+}
+
+/// One invoice's rendition, ready to show: the official page, dated the way the
+/// table and the detail view date it.
+fn rendition_of(detail_json: String, issued_on: chrono::NaiveDate) -> WebDoc {
+    WebDoc::page(crate::ui::official::page(&detail_json, Some(issued_on)))
+}
+
+/// The seller's document, ready to show: the PDF when it is there, the stand-in
+/// with a note when it is not.
+fn original_of(invoice: &Invoice) -> Option<WebDoc> {
+    let (path, mock) = crate::ui::reveal::original_pdf(invoice)?;
+    Some(WebDoc::file(
+        path,
+        mock.then(|| "PDF mẫu — chưa có bản gốc thật của hóa đơn này".to_string()),
+    ))
+}
 
 /// The file a preview is showing was imported: the invoice is in the store now,
 /// so the tab can turn into an ordinary detail tab and the book can show it.
@@ -55,6 +114,9 @@ pub struct PendingImport {
     pub companies: Vec<crate::domain::Company>,
     pub import: Arc<dyn XmlImport>,
 }
+
+/// The reload button on a detail tab: read this invoice's detail again.
+pub struct DetailReloadRequested(pub Invoice);
 
 /// This invoice's tab came to the front, with the list it was opened from, so
 /// the title bar can point back there.
@@ -84,6 +146,14 @@ pub struct InvoiceDetailPanel {
     /// Why the last import attempt failed, shown above the invoice.
     import_error: Option<String>,
     view: PanelView,
+    /// `Some` when this invoice can be rendered the official way: the detail JSON
+    /// is what the generator reads, whether the invoice is in the store or came
+    /// from a file.
+    rendition: Option<WebDoc>,
+    /// The seller's document: the PDF when it is there, the stand-in until then.
+    original: Option<WebDoc>,
+    /// Whether this tab is the one on screen; the web view hides when it is not.
+    active: bool,
     table: Entity<TableState<DetailItemsDelegate>>,
 }
 
@@ -91,10 +161,13 @@ impl InvoiceDetailPanel {
     pub fn new(
         invoice: Invoice,
         target: WorkspaceTab,
+        detail_json: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let table = cx.new(|cx| TableState::new(DetailItemsDelegate::new(Vec::new()), window, cx));
+        let original = original_of(&invoice);
+        let rendition = detail_json.map(|json| rendition_of(json, invoice.issued_on));
         Self {
             focus_handle: cx.focus_handle(),
             target,
@@ -104,6 +177,9 @@ impl InvoiceDetailPanel {
             pending: None,
             import_error: None,
             view: PanelView::Detail,
+            rendition,
+            original,
+            active: false,
             table,
         }
     }
@@ -115,12 +191,16 @@ impl InvoiceDetailPanel {
         invoice: Invoice,
         target: WorkspaceTab,
         detail: InvoiceDetail,
+        detail_json: String,
         pending: PendingImport,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let table = cx
             .new(|cx| TableState::new(DetailItemsDelegate::new(detail.items.clone()), window, cx));
+        let original = original_of(&invoice);
+        let issued_on = detail.issued_on.unwrap_or(invoice.issued_on);
+        let rendition = Some(rendition_of(detail_json, issued_on));
         Self {
             focus_handle: cx.focus_handle(),
             target,
@@ -130,6 +210,9 @@ impl InvoiceDetailPanel {
             pending: Some(pending),
             import_error: None,
             view: PanelView::Detail,
+            rendition,
+            original,
+            active: false,
             table,
         }
     }
@@ -153,7 +236,7 @@ impl InvoiceDetailPanel {
         match pending.import.import(&target, side, &pending.path) {
             Ok(invoice) => {
                 // The tab becomes an ordinary detail tab: the stored invoice
-                // carries its file path, so `Bản gốc` lights up.
+                // carries its file path, so the original becomes openable.
                 self.invoice = invoice.clone();
                 self.pending = None;
                 self.import_error = None;
@@ -164,14 +247,40 @@ impl InvoiceDetailPanel {
         cx.notify();
     }
 
-    pub fn set_detail(&mut self, detail: InvoiceDetail, cx: &mut Context<Self>) {
+    /// The detail arrived. `detail_json` is the same record in the portal's
+    /// shape, which is what the official rendition generator reads: without it a
+    /// tab that opened before the read could never offer `Bản thuế` until it was
+    /// closed and opened again.
+    pub fn set_detail(
+        &mut self,
+        detail: InvoiceDetail,
+        detail_json: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.table.update(cx, |table, cx| {
             *table.delegate_mut() = DetailItemsDelegate::new(detail.items.clone());
             table.refresh(cx);
         });
+        let issued_on = detail.issued_on.unwrap_or(self.invoice.issued_on);
         self.detail = Some(detail);
+        if let Some(json) = detail_json {
+            self.rendition = Some(rendition_of(json, issued_on));
+        }
         self.state = DetailState::Ready;
         cx.notify();
+    }
+
+    /// Back to the spinner: a read of this invoice's detail was asked for.
+    pub fn set_loading(&mut self, cx: &mut Context<Self>) {
+        self.state = DetailState::Loading;
+        cx.notify();
+    }
+
+    /// The reload button: the panel does not read the portal itself, it asks for
+    /// the read and says so while it waits.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.set_loading(cx);
+        cx.emit(DetailReloadRequested(self.invoice.clone()));
     }
 
     pub fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
@@ -189,11 +298,28 @@ impl InvoiceDetailPanel {
         self.view == PanelView::Rendition
     }
 
-    /// Switches to the tax rendition, for tests.
+    /// Whether the seller's document is the view on screen.
+    #[cfg(test)]
+    pub(crate) fn is_original(&self) -> bool {
+        self.view == PanelView::Original
+    }
+
+    /// Whether a seller's document (the stand-in counts) is available.
+    #[cfg(test)]
+    pub(crate) fn has_original(&self) -> bool {
+        self.original.is_some()
+    }
+
+    /// Whether this invoice can be rendered the official way at all.
+    #[cfg(test)]
+    pub(crate) fn has_rendition(&self) -> bool {
+        self.rendition.is_some()
+    }
+
+    /// Switches views, for tests.
     #[cfg(test)]
     pub(crate) fn show_rendition(&mut self, cx: &mut Context<Self>) {
-        self.view = PanelView::Rendition;
-        cx.notify();
+        self.show_view(PanelView::Rendition, cx);
     }
 
     /// Whether this tab is still showing a file that is not in the store.
@@ -303,40 +429,37 @@ impl InvoiceDetailPanel {
             .into_any_element()
     }
 
+    /// The document's own identity: who it is from (or to), and the four facts
+    /// that name it — số, ký hiệu, ngày, tổng. `Hóa đơn 210` said nothing the
+    /// number did not; a name is what a user recognises the invoice by.
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let has_file = self.invoice.file_path.is_some();
-        let has_detail = self.detail.is_some();
-        // A PDF is not fetched by the app, but it is where the others are: a
-        // PDF dropped in (or saved there from the HTML rendition's print
-        // dialog) is opened, and when there is none the folder it belongs in
-        // opens instead of a dead button.
-        let has_pdf = crate::ui::reveal::has_pdf(&self.invoice);
         let invoice = &self.invoice;
 
+        let title = {
+            let partner = invoice.partner_label();
+            if partner.is_empty() {
+                self.detail
+                    .as_ref()
+                    .map(|detail| detail.seller.name.clone())
+                    .unwrap_or_else(|| format!("Hóa đơn {}", invoice.number))
+            } else {
+                partner.to_string()
+            }
+        };
         let date = self
             .detail
             .as_ref()
             .and_then(|detail| detail.issued_on)
             .unwrap_or(invoice.issued_on);
         let mut meta = format!(
-            "{} · {} · {}",
-            invoice.symbol,
+            "Số {} · {} · {}",
             invoice.number,
+            invoice.symbol,
             date.format("%d/%m/%Y")
         );
-        if let Some(form) = self
-            .detail
-            .as_ref()
-            .map(|detail| detail.form.clone())
-            .filter(|form| !form.is_empty())
-        {
-            meta.push_str(&format!(" · {form}"));
-        }
-        // Where the record came from: the portal, or a file the user opened.
-        // Both can hold the same invoice, so the detail says which one this is.
-        if let Some(source) = self.detail.as_ref().map(|detail| detail.source) {
-            meta.push_str(&format!(" · nguồn: {}", source.label().to_lowercase()));
+        if invoice.total_vnd > 0 {
+            meta.push_str(&format!(" · {} ₫", format_vnd(invoice.total_vnd)));
         }
 
         h_flex()
@@ -356,7 +479,8 @@ impl InvoiceDetailPanel {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Hóa đơn {}", invoice.number)),
+                            .truncate()
+                            .child(title),
                     )
                     .child(
                         div()
@@ -367,6 +491,21 @@ impl InvoiceDetailPanel {
                     ),
             )
             .child(crate::ui::status_tag(invoice.status, &theme))
+            // Where the record came from: the portal, or a file the user opened.
+            // Both can hold the same invoice, so the detail says which one this is.
+            .when_some(
+                self.detail.as_ref().map(|detail| detail.source),
+                |row, source| {
+                    row.child(
+                        Tag::new()
+                            .with_variant(TagVariant::Secondary)
+                            .outline()
+                            .rounded_full()
+                            .small()
+                            .child(source.label().to_lowercase()),
+                    )
+                },
+            )
             .child(if let Some(pending) = &self.pending {
                 // A file that is not in the store yet has no original or
                 // rendition to open: the one action that matters is the write —
@@ -440,72 +579,18 @@ impl InvoiceDetailPanel {
                     })
                     .into_any_element()
             } else {
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(
-                        // The original: the seller's PDF when there is one, else
-                        // the XML, which is the legal record. One word for both,
-                        // because to the user it is the same document.
-                        Button::new("detail-original")
-                            .small()
-                            .with_variant(ButtonVariant::Ghost)
-                            .icon(IconName::File)
-                            .label("Bản gốc")
-                            .disabled(!has_file && !has_pdf)
-                            .tooltip(match (has_pdf, has_file) {
-                                (true, _) => "Mở bản gốc (PDF) của hóa đơn",
-                                (false, true) => "Mở bản gốc (XML) của hóa đơn",
-                                (false, false) => "Chưa có bản gốc của hóa đơn này",
-                            })
-                            .on_click(cx.listener(move |panel, _, _, _| {
-                                if has_pdf {
-                                    crate::ui::reveal::open_sibling(
-                                        &panel.invoice,
-                                        crate::domain::KIND_PDF,
-                                    );
-                                } else if let Some(path) = panel.invoice.file_path.clone() {
-                                    crate::ui::reveal::open(&panel.invoice.company_id, &path);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("detail-folder")
-                            .small()
-                            .with_variant(ButtonVariant::Ghost)
-                            .icon(IconName::FolderOpen)
-                            .label("Thư mục")
-                            .tooltip("Mở thư mục chứa các tệp của hóa đơn này")
-                            .on_click(cx.listener(|panel, _, _, _| {
-                                crate::ui::reveal::open_invoice_folder(&panel.invoice);
-                            })),
-                    )
-                    .child(
-                        // `Bản thuế`: the invoice as the tax authority's
-                        // rendition prints it. A view, not a file.
-                        Button::new("detail-rendition")
-                            .small()
-                            .with_variant(ButtonVariant::Secondary)
-                            .icon(IconName::FileText)
-                            .label("Bản thuế")
-                            .disabled(!has_detail)
-                            .tooltip("Xem bản thể hiện hóa đơn — bản mà cơ quan thuế đọc")
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.view = PanelView::Rendition;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element()
+                h_flex().flex_shrink_0().into_any_element()
             })
             .into_any_element()
     }
 
-    /// `Chi tiết | Bản thuế` and, on the rendition, the one thing that leaves the
-    /// app: the printer. The invoice is the same either way — this only changes
-    /// how it is read.
+    /// `Chi tiết | Bản thuế` and, on the rendition, the one action that leaves the
+    /// app: the printer. The invoice is the same either way.
     fn view_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let rendition = self.view == PanelView::Rendition;
+        let original = self.view == PanelView::Original;
+        let available = self.rendition.is_some();
         h_flex()
             .w_full()
             .gap_2()
@@ -529,8 +614,7 @@ impl InvoiceDetailPanel {
                             })
                             .label("Chi tiết")
                             .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.view = PanelView::Detail;
-                                cx.notify();
+                                panel.show_view(PanelView::Detail, cx);
                             })),
                     )
                     .child(
@@ -542,217 +626,270 @@ impl InvoiceDetailPanel {
                                 ButtonVariant::Ghost
                             })
                             .label("Bản thuế")
-                            .disabled(self.detail.is_none())
+                            .disabled(!available)
+                            .tooltip(if available {
+                                "Bản thể hiện hóa đơn — bản chuẩn Tổng cục Thuế"
+                            } else {
+                                "Chưa có chi tiết hóa đơn để dựng bản thể hiện"
+                            })
                             .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.view = PanelView::Rendition;
-                                cx.notify();
+                                panel.show_view(PanelView::Rendition, cx);
                             })),
                     ),
             )
-            .child(div().flex_1())
-            // Printing writes the rendition beside the invoice, so a file that
-            // has not been imported yet has nowhere to put it.
-            .when(rendition && self.pending.is_none(), |row| {
+            .child(
+                Button::new("detail-view-original")
+                    .xsmall()
+                    .with_variant(if original {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .label("Bản gốc")
+                    .disabled(self.original.is_none())
+                    .tooltip(if crate::ui::reveal::has_pdf(&self.invoice) {
+                        "Bản gốc (PDF) của hóa đơn"
+                    } else {
+                        "Chưa có bản gốc thật — đang hiện PDF mẫu"
+                    })
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.show_view(PanelView::Original, cx);
+                    })),
+            )
+            // A file that is not in the store has nothing to read again: the
+            // reload reads this invoice's detail from the portal.
+            .when(self.pending.is_none(), |row| {
                 row.child(
+                    Button::new("detail-reload")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::RefreshCw)
+                        .label("Tải lại")
+                        // A read is already running: a second one would only ask
+                        // the portal the same question twice.
+                        .disabled(matches!(self.state, DetailState::Loading))
+                        .tooltip("Đọc lại chi tiết hóa đơn này từ hoadondientu")
+                        .on_click(cx.listener(|panel, _, _, cx| panel.reload(cx))),
+                )
+            })
+            .child(div().flex_1())
+            // The invoice's folder: where its files live, whichever view is on
+            // screen.
+            .child(
+                Button::new("detail-folder")
+                    .xsmall()
+                    .with_variant(ButtonVariant::Ghost)
+                    .icon(IconName::FolderOpen)
+                    .label("Thư mục")
+                    .tooltip("Mở thư mục chứa các tệp của hóa đơn này")
+                    .on_click(cx.listener(|panel, _, _, _| {
+                        crate::ui::reveal::open_invoice_folder(&panel.invoice);
+                    })),
+            )
+            .when(rendition, |row| {
+                row.child(
+                    Button::new("detail-browser")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::Globe)
+                        .label("Trình duyệt")
+                        .tooltip("Mở bản thể hiện trong trình duyệt")
+                        .on_click(cx.listener(|panel, _, _, _| panel.open_rendition_in_browser())),
+                )
+                .child(
                     Button::new("detail-print")
                         .xsmall()
                         .with_variant(ButtonVariant::Ghost)
                         .icon(IconName::FileText)
                         .label("In…")
-                        .tooltip("In bản thuế — mở bản thể hiện để hệ thống in")
-                        .on_click(cx.listener(|panel, _, _, cx| panel.print(cx))),
+                        .tooltip("In bản thể hiện — hộp thoại in của hệ thống")
+                        .on_click(cx.listener(|panel, _, _, _| panel.print_rendition())),
+                )
+            })
+            .when(original, |row| {
+                row.child(
+                    Button::new("detail-original-out")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::FolderOpen)
+                        .label("Mở ngoài")
+                        .tooltip("Mở tệp PDF bằng ứng dụng mặc định")
+                        .on_click(cx.listener(|panel, _, _, _| {
+                            if let Some(doc) = &panel.original
+                                && let WebSource::File(path) = &doc.source
+                            {
+                                crate::ui::reveal::reveal_path(path);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("detail-original-print")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::FileText)
+                        .label("In…")
+                        .tooltip("In bản gốc — hộp thoại in của hệ thống")
+                        .on_click(cx.listener(|panel, _, _, _| panel.print_original())),
                 )
             })
             .into_any_element()
     }
 
-    /// Hands the rendition to the system's print path.
-    ///
-    /// shortcut: no PDF writer in this build, so the sheet is written as the HTML
-    /// rendition and opened in the browser, where ⌘P prints it. Add a PDF writer
-    /// (and send it to `lp`) when printing must not leave the app.
-    fn print(&mut self, cx: &mut Context<Self>) {
-        let Some(detail) = self.detail.clone() else {
-            return;
-        };
-        if self.pending.is_some() {
-            return;
+    /// A line under the header when the document on screen needs explaining — the
+    /// stand-in PDF, today.
+    fn view_note(&self, theme: &gpui_kit::component::Theme) -> Option<AnyElement> {
+        let doc = match self.view {
+            PanelView::Rendition => self.rendition.as_ref(),
+            PanelView::Original => self.original.as_ref(),
+            PanelView::Detail => None,
+        }?;
+        if !doc.has_note() {
+            return None;
         }
-        match crate::ui::reveal::write_derived(&self.invoice, "html", &detail.to_html()) {
-            Some(path) => crate::ui::reveal::open(&self.invoice.company_id, &path),
-            None => self.set_error("Không ghi được bản thể hiện để in".into(), cx),
-        }
-    }
-
-    /// The invoice as the tax authority's rendition prints it: a sheet, centred,
-    /// with the title, the parties, the lines, the totals, the words and the
-    /// signature — the same facts as the detail, in the order a paper invoice
-    /// puts them.
-    fn rendition(&self, detail: &InvoiceDetail, _cx: &mut Context<Self>) -> AnyElement {
-        // The official rendition's own colours, not the app's: an invoice is a
-        // paper document, so it looks the same in every theme — white sheet, black
-        // ink, the gold double rule the GDT template draws, Times New Roman. None
-        // of these come from `cx.theme()` on purpose (see `xml-to-html.ts` in the
-        // hddt project, which this mirrors).
-        let page = v_flex()
-            .w_full()
-            .max_w(px(794.)) // A4 at 96 dpi, the width of the GDT template
-            .mx_auto()
-            .p(px(24.))
-            .bg(rgb(0xffffff))
-            .font_family("Times New Roman")
-            .text_color(rgb(0x111111))
-            .text_size(px(13.))
-            .border_2()
-            .border_color(rgb(0x915715));
-
-        let mut sheet = page
-            // -- heading: the invoice's own name, then số/ký hiệu/ngày
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .text_center()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(detail.form.to_uppercase()),
-                    )
-                    .child(div().w_full().text_center().child(format!(
-                        "Số: {} · Ký hiệu: {}",
-                        detail.number, detail.symbol
-                    )))
-                    .child(div().w_full().text_center().child(match detail.issued_on {
-                        Some(date) => date.format("Ngày %d tháng %m năm %Y").to_string(),
-                        None => String::new(),
-                    })),
-            )
-            // -- the two parties, as the paper prints them
-            .child(rule())
-            .child(party_lines(
-                "Người bán",
-                vec![
-                    ("Đơn vị bán hàng", detail.seller.name.clone()),
-                    ("Mã số thuế", detail.seller.tax_code.clone()),
-                    ("Địa chỉ", detail.seller.address.clone()),
-                ],
-            ))
-            .child(rule())
-            .child(party_lines(
-                "Người mua",
-                vec![
-                    ("Họ tên người mua", detail.buyer.person.clone()),
-                    ("Tên đơn vị", detail.buyer.name.clone()),
-                    ("Mã số thuế", detail.buyer.tax_code.clone()),
-                    ("Địa chỉ", detail.buyer.address.clone()),
-                ],
-            ))
-            .child(rule())
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_8()
-                    .child(format!("Hình thức thanh toán: {}", detail.payment))
-                    .child(format!("Đồng tiền thanh toán: {}", detail.currency)),
-            )
-            // -- the lines, in the official column order
-            .child(items_table(detail));
-
-        // -- the totals block: cộng tiền hàng, each VAT rate, then the total
-        let money_line = |label: String, value: f64, bold: bool| {
+        Some(
             h_flex()
                 .w_full()
                 .gap_2()
-                .child(
-                    div()
-                        .w(px(260.))
-                        .map(|cell| {
-                            if bold {
-                                cell.font_weight(FontWeight::BOLD)
-                            } else {
-                                cell
-                            }
-                        })
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .w(px(120.))
-                        .text_right()
-                        .child(InvoiceDetail::money(value)),
-                )
+                .items_center()
+                .px_5()
+                .py_2()
+                .bg(theme.warning.opacity(0.12))
+                .text_xs()
+                .text_color(theme.warning)
+                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                .child(div().flex_1().min_w_0().child(doc.note.clone()?))
+                .into_any_element(),
+        )
+    }
+
+    /// Switches what the tab shows. Leaving the rendition hides the native view:
+    /// it floats above the GPUI scene, so it must never outlive its turn.
+    fn show_view(&mut self, view: PanelView, cx: &mut Context<Self>) {
+        self.view = view;
+        self.set_web_visible(view);
+        cx.notify();
+    }
+
+    /// Shows the native view of `view` (when this tab is on screen) and hides the
+    /// other one: a child view floats above the GPUI scene, so only the document
+    /// on screen may be visible.
+    fn set_web_visible(&self, view: PanelView) {
+        for (doc_view, doc) in [
+            (PanelView::Rendition, self.rendition.as_ref()),
+            (PanelView::Original, self.original.as_ref()),
+        ] {
+            if let Some(doc) = doc
+                && let Some(web) = doc.web.borrow().as_ref()
+            {
+                web.set_visible(self.active && doc_view == view);
+            }
+        }
+    }
+
+    /// Prints the sheet through the system's print panel: the web view prints
+    /// itself (`printOperationWithPrintInfo:`), so no browser and no PDF writer.
+    ///
+    /// shortcut: only the macOS backend can print today; elsewhere the page is
+    /// written to a temp file and opened, which is where the print dialog lives.
+    fn print_rendition(&mut self) {
+        let printed = self
+            .rendition
+            .as_ref()
+            .and_then(|doc| doc.web.borrow().as_ref().map(EmbeddedWebView::print))
+            .unwrap_or(false);
+        if !printed {
+            self.open_rendition_in_browser();
+        }
+    }
+
+    /// Prints the seller's document — the PDF prints through the same panel.
+    fn print_original(&mut self) {
+        if let Some(doc) = &self.original
+            && let Some(web) = doc.web.borrow().as_ref()
+        {
+            web.print();
+        }
+    }
+
+    /// The same sheet, in the browser: for a second screen, a bigger window, or a
+    /// machine whose print panel the app cannot reach.
+    fn open_rendition_in_browser(&mut self) {
+        let Some(rendition) = &self.rendition else {
+            return;
         };
-        sheet = sheet.child(rule()).child(money_line(
-            "Cộng tiền hàng".into(),
-            detail.before_tax,
-            false,
-        ));
-        for group in &detail.tax_groups {
-            sheet = sheet.child(money_line(
-                format!("Tiền thuế GTGT ({})", group.rate),
-                group.tax,
-                false,
-            ));
+        let path = std::env::temp_dir().join(format!("kta-hoadon-{}.html", self.invoice.number));
+        let WebSource::Page(page) = &rendition.source else {
+            return;
+        };
+        if std::fs::write(&path, page).is_ok() {
+            let _ = std::process::Command::new("open").arg(path).spawn();
         }
-        sheet = sheet.child(money_line(
-            "Tổng cộng tiền thanh toán".into(),
-            detail.total,
-            true,
-        ));
-        if !detail.total_words.is_empty() {
-            sheet = sheet.child(
-                div()
-                    .w_full()
-                    .italic()
-                    .child(format!("Số tiền viết bằng chữ: {}", detail.total_words)),
-            );
-        }
-        sheet = sheet.child(rule());
+    }
 
-        // -- the signature block, and the note that the signed original is the file
-        let sheet = sheet
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_8()
-                    .justify_between()
-                    .py_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .items_center()
-                            .child("Người mua hàng".to_string()),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .items_center()
-                            .child("Người bán hàng".to_string())
-                            .children(detail.signed_by.clone().map(|name| {
-                                div().text_size(px(11.)).child(format!("Ký bởi: {name}"))
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .pt_2()
-                    .text_size(px(10.))
-                    .child(
-                        "Bản thể hiện tạo từ dữ liệu chi tiết đã lưu; bản gốc có chữ ký số là tệp XML đi kèm.",
-                    ),
-            );
+    /// The rendition body: the native web view sits in this rectangle. It is
+    /// created on the first layout (a web view needs one), follows the rectangle
+    /// every frame, and shows only while this view and this tab are on screen.
+    /// A native document's body: the web view sits in this rectangle. It is
+    /// created on the first layout of its view (a web view needs one), follows the
+    /// rectangle every frame, and shows only while this view and this tab are on
+    /// screen.
+    fn web_body(&self, doc: &WebDoc, view: PanelView, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let web = doc.web.clone();
+        let source = match &doc.source {
+            WebSource::Page(html) => WebSource::Page(html.clone()),
+            WebSource::File(path) => WebSource::File(path.clone()),
+        };
+        let active = self.active && self.view == view;
+        let ready = std::rc::Rc::new(std::cell::Cell::new(web.borrow().is_some()));
 
-        // The sheet scrolls; the page around it is the app's, the paper is not.
         v_flex()
-            .id("invoice-rendition")
+            .relative()
             .size_full()
-            .p_6()
-            .overflow_y_scroll()
-            .bg(rgb(0xf4f1ee))
-            .child(sheet)
+            .child(
+                // Under the native view: the first frame, and any platform that
+                // refuses to make one.
+                v_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .when(!ready.get(), |hint| {
+                        hint.child(
+                            Icon::new(IconName::FileText)
+                                .size(px(28.))
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(match view {
+                                    PanelView::Original => "Đang mở bản gốc…",
+                                    _ => "Đang dựng bản thể hiện…",
+                                }),
+                        )
+                    }),
+            )
+            // Breathing room around the document: the page is the paper, the
+            // space around it is the app's. The padding sits on this wrapper and
+            // the web view is measured on the inner box.
+            .child(div().flex_1().min_h_0().px_4().pt_3().pb_4().child(
+                div().size_full().on_prepaint(move |bounds, window, _cx| {
+                    let mut web = web.borrow_mut();
+                    if web.is_none() {
+                        *web = match &source {
+                            WebSource::Page(html) => EmbeddedWebView::html(window, html, bounds),
+                            WebSource::File(path) => EmbeddedWebView::file(window, path, bounds),
+                        };
+                    }
+                    if let Some(view) = web.as_ref() {
+                        view.set_bounds(bounds);
+                        view.set_visible(active);
+                    }
+                }),
+            ))
             .into_any_element()
     }
 
@@ -854,16 +991,23 @@ impl Render for InvoiceDetailPanel {
         let theme = cx.theme().clone();
         let header = self.header(cx);
         let body = self.body(cx);
-        let body = match (self.view, self.detail.as_ref()) {
-            (PanelView::Rendition, Some(detail)) => self.rendition(&detail.clone(), cx),
-            _ => body,
+        let body = match self.view {
+            PanelView::Rendition => match &self.rendition {
+                Some(doc) => self.web_body(doc, PanelView::Rendition, cx),
+                None => body,
+            },
+            PanelView::Original => match &self.original {
+                Some(doc) => self.web_body(doc, PanelView::Original, cx),
+                None => body,
+            },
+            PanelView::Detail => body,
         };
-        let strip = self.detail.as_ref().map(|_| self.view_strip(cx));
         v_flex()
             .size_full()
             .bg(theme.background)
             .child(header)
-            .children(strip)
+            .child(self.view_strip(cx))
+            .children(self.view_note(&theme))
             .children(self.import_error.as_ref().map(|error| {
                 h_flex()
                     .w_full()
@@ -893,6 +1037,8 @@ impl BasePanel for InvoiceDetailPanel {
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
+        self.set_web_visible(self.view);
         if active {
             cx.emit(DetailActivated {
                 target: self.target.clone(),
@@ -902,6 +1048,14 @@ impl BasePanel for InvoiceDetailPanel {
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.active = false;
+        self.set_web_visible(PanelView::Detail);
+        if let Some(doc) = &self.rendition {
+            *doc.web.borrow_mut() = None;
+        }
+        if let Some(doc) = &self.original {
+            *doc.web.borrow_mut() = None;
+        }
         cx.emit(DetailClosed(self.invoice.id.clone()));
     }
 }
@@ -917,11 +1071,11 @@ impl Panel for InvoiceDetailPanel {
                     .small()
                     .text_color(theme.primary),
             )
-            .child(format!("HĐ {}", self.invoice.number))
+            .child(tab_label(&self.invoice))
     }
 
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some(format!("HĐ {}", self.invoice.number).into())
+        Some(tab_label(&self.invoice).into())
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -935,162 +1089,18 @@ impl Panel for InvoiceDetailPanel {
 
 impl EventEmitter<PanelEvent> for InvoiceDetailPanel {}
 impl EventEmitter<DetailClosed> for InvoiceDetailPanel {}
+impl EventEmitter<DetailReloadRequested> for InvoiceDetailPanel {}
 impl EventEmitter<XmlImported> for InvoiceDetailPanel {}
 impl EventEmitter<DetailActivated> for InvoiceDetailPanel {}
 
-/// A hairline on the paper. Grey ink, not the theme's border: the sheet must
-/// look the same in every theme.
-fn rule() -> AnyElement {
-    div()
-        .w_full()
-        .h(px(1.))
-        .bg(rgb(0xbbbbbb))
-        .into_any_element()
-}
-
-/// One party as the printed invoice has it: a heading, then label/value rows.
-/// Empty values are left out — a retail buyer has no name and no tax code, and a
-/// blank row would look like a missing fact.
-fn party_lines(title: &str, rows: Vec<(&str, String)>) -> AnyElement {
-    let mut block = v_flex()
-        .w_full()
-        .gap_0p5()
-        .child(div().font_weight(FontWeight::BOLD).child(title.to_string()));
-    for (label, value) in rows {
-        if value.trim().is_empty() {
-            continue;
-        }
-        block = block.child(
-            h_flex()
-                .w_full()
-                .gap_1()
-                .items_start()
-                .child(div().w(px(150.)).flex_shrink_0().child(label.to_string()))
-                .child(div().flex_1().min_w_0().child(value)),
-        );
+/// How one invoice is named in a tab and in the breadcrumb: the number a user
+/// reads out, and the ký hiệu that tells two invoices of one number apart.
+pub(crate) fn tab_label(invoice: &Invoice) -> String {
+    if invoice.symbol.is_empty() {
+        format!("HĐ {}", invoice.number)
+    } else {
+        format!("HĐ {} · {}", invoice.number, invoice.symbol)
     }
-    block.into_any_element()
-}
-
-/// One bordered cell of the item table.
-fn cell(width: Option<f32>, align_right: bool, text: String) -> AnyElement {
-    cell_styled(width, align_right, false, text)
-}
-
-/// A cell, optionally bold (the table's heading row).
-fn cell_styled(width: Option<f32>, align_right: bool, bold: bool, text: String) -> AnyElement {
-    let cell = h_flex()
-        .when_some(width, |cell, width| cell.w(px(width)).flex_shrink_0())
-        .map(|cell| if width.is_none() { cell.flex_1() } else { cell })
-        .px_1()
-        .py_1()
-        .border_r_1()
-        .border_b_1()
-        .border_color(rgb(0x333333))
-        .items_center()
-        .child(
-            div()
-                .w_full()
-                .map(|text_div| {
-                    if align_right {
-                        text_div.text_right()
-                    } else {
-                        text_div
-                    }
-                })
-                .map(|text_div| {
-                    if bold {
-                        text_div.font_weight(FontWeight::BOLD)
-                    } else {
-                        text_div
-                    }
-                })
-                .child(text),
-        );
-    cell.into_any_element()
-}
-
-/// The line items, in the official column order and with the official headings:
-/// a bordered grid drawn by the app, so no theme colour leaks into the paper.
-fn items_table(detail: &InvoiceDetail) -> AnyElement {
-    let widths: [Option<f32>; 10] = [
-        Some(38.),
-        Some(84.),
-        Some(70.),
-        None,
-        Some(46.),
-        Some(62.),
-        Some(84.),
-        Some(74.),
-        Some(64.),
-        Some(96.),
-    ];
-    let headings = [
-        "STT",
-        "Tính chất",
-        "Mã hàng",
-        "Tên hàng hóa, dịch vụ",
-        "ĐVT",
-        "Số lượng",
-        "Đơn giá",
-        "Chiết khấu",
-        "Thuế suất",
-        "Thành tiền",
-    ];
-    let right = [
-        false, false, false, false, false, true, true, true, false, true,
-    ];
-
-    let mut table = v_flex()
-        .w_full()
-        .border_t_1()
-        .border_l_1()
-        .border_color(rgb(0x333333));
-    table = table.child(
-        h_flex().w_full().children(
-            headings
-                .iter()
-                .enumerate()
-                .map(|(ix, heading)| cell_styled(widths[ix], right[ix], true, heading.to_string()))
-                .collect::<Vec<_>>(),
-        ),
-    );
-    for item in &detail.items {
-        let kind = match item.kind {
-            2 => "Khuyến mại",
-            3 => "Chiết khấu",
-            4 => "Ghi chú",
-            5 => "Đặc trưng",
-            _ => "Hàng hóa, dịch vụ",
-        };
-        let quantity = if item.quantity_absent {
-            String::new()
-        } else {
-            InvoiceDetail::quantity(item.quantity)
-        };
-        let values = [
-            item.stt.to_string(),
-            kind.to_string(),
-            item.code.clone(),
-            item.name.clone(),
-            item.unit.clone(),
-            quantity,
-            InvoiceDetail::money(item.price),
-            InvoiceDetail::money(item.discount),
-            item.tax_label(),
-            InvoiceDetail::money(item.amount),
-        ];
-        table = table.child(
-            h_flex().w_full().children(
-                values
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, value)| cell(widths[ix], right[ix], value))
-                    .collect::<Vec<_>>(),
-            ),
-        );
-    }
-    table.into_any_element()
 }
 
 /// `Hóa đơn bán ra` / `Hóa đơn mua vào`, for the picker and the tooltip.
@@ -1140,11 +1150,11 @@ mod tests {
         }
     }
 
-    /// `Bản thuế` is a second view of the same invoice, not another file: the
-    /// same parsed detail, the same line items, drawn the way a paper invoice
-    /// reads. The old file-chrome words are gone — nobody knows what "HTML" is.
+    /// The rendition is a view of the same tab, not another tab: the same panel
+    /// switches between the working view and the tax sheet, and the sheet is the
+    /// official generator's page.
     #[gpui_kit::test]
-    fn the_rendition_is_a_view_of_the_same_invoice(cx: &mut TestAppContext) {
+    fn the_rendition_lives_in_the_same_tab_as_the_detail(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let window = cx.add_window(|window, cx| {
             Host(cx.new(|cx| {
@@ -1153,28 +1163,47 @@ mod tests {
                     "Acme",
                     crate::domain::CompanyItemKind::Invoices(crate::domain::InvoiceSide::Purchase),
                 );
-                InvoiceDetailPanel::new(invoice(), target, window, cx)
+                InvoiceDetailPanel::new(
+                    invoice(),
+                    target,
+                    Some(r#"{"shdon":"00000783","nbten":"Bên bán","hdhhdvu":[]}"#.into()),
+                    window,
+                    cx,
+                )
             }))
         });
         window
             .update(cx, |host, window, cx| {
                 let panel = host.0.clone();
                 let detail = InvoiceDetail::from_json(
-                    r#"{"shdon": 783, "khhdon": "C26TLV", "thdon": "Hóa đơn GTGT",
-                        "nbten": "Bên bán", "nmmst": "0304043037",
+                    r#"{"shdon": 783, "khhdon": "C26TLV", "nbten": "Bên bán",
                         "hdhhdvu": [{"stt": 1, "ten": "Phí tư vấn", "thtien": 1111111}],
-                        "tgtttbso": 1200000, "tgtttbchu": "Một triệu hai trăm nghìn"}"#,
+                        "tgtttbso": 1200000}"#,
                 )
                 .expect("detail");
-                panel.update(cx, |panel, cx| panel.set_detail(detail, cx));
+                panel.update(cx, |panel, cx| panel.set_detail(detail, None, cx));
+                assert!(panel.read(cx).has_rendition(), "the JSON is what it needs");
                 assert!(!panel.read(cx).is_rendition(), "the working view first");
 
-                // The rendition lays out from the same parsed detail.
                 panel.update(cx, |panel, cx| panel.show_rendition(cx));
                 assert!(panel.read(cx).is_rendition());
-                let rows = panel.read(cx).table.read(cx).delegate().count();
-                assert_eq!(rows, 1, "the same line items, whichever view");
+                // A test window cannot make a native view: the panel draws its
+                // placeholder instead of panicking.
                 window.draw(cx).clear(cx);
+
+                // The seller's document is a third view of the same tab: the
+                // stand-in PDF when there is no real one.
+                assert!(panel.read(cx).has_original());
+                panel.update(cx, |panel, cx| {
+                    panel.show_view(super::PanelView::Original, cx)
+                });
+                assert!(panel.read(cx).is_original());
+                window.draw(cx).clear(cx);
+
+                panel.update(cx, |panel, cx| {
+                    panel.show_view(super::PanelView::Detail, cx)
+                });
+                assert!(!panel.read(cx).is_rendition() && !panel.read(cx).is_original());
             })
             .unwrap();
         cx.run_until_parked();
@@ -1190,7 +1219,7 @@ mod tests {
                     "Acme",
                     crate::domain::CompanyItemKind::Invoices(crate::domain::InvoiceSide::Purchase),
                 );
-                InvoiceDetailPanel::new(invoice(), target, window, cx)
+                InvoiceDetailPanel::new(invoice(), target, None, window, cx)
             }))
         });
         window
@@ -1203,12 +1232,57 @@ mod tests {
                         "tgtttbso": 1200000}"#,
                 )
                 .expect("detail");
-                panel.update(cx, |panel, cx| panel.set_detail(detail, cx));
+                panel.update(cx, |panel, cx| panel.set_detail(detail, None, cx));
                 assert_eq!(panel.read(cx).state(), &DetailState::Ready);
                 assert_eq!(panel.read(cx).invoice().id, "i1");
             })
             .unwrap();
         // Drawing is on in this test: the whole body is laid out once.
         cx.run_until_parked();
+    }
+
+    /// The reload button asks for the invoice again and shows that it is doing
+    /// so: the detail on screen is never mistaken for a fresh read.
+    #[gpui_kit::test]
+    fn a_reload_asks_for_the_invoice_and_shows_the_spinner(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.add_window(|window, cx| {
+            Host(cx.new(|cx| {
+                let target = crate::application::WorkspaceTab::new(
+                    "c1",
+                    "Acme",
+                    crate::domain::CompanyItemKind::Invoices(crate::domain::InvoiceSide::Purchase),
+                );
+                InvoiceDetailPanel::new(invoice(), target, None, window, cx)
+            }))
+        });
+        window
+            .update(cx, |host, _, cx| {
+                let panel = host.0.clone();
+                let detail = InvoiceDetail::from_json(
+                    r#"{"shdon": 783, "khhdon": "C26TLV", "nbten": "Bên bán",
+                        "hdhhdvu": [{"stt": 1, "ten": "Phí tư vấn", "thtien": 1111111}],
+                        "tgtttbso": 1200000}"#,
+                )
+                .expect("detail");
+                panel.update(cx, |panel, cx| panel.set_detail(detail, None, cx));
+
+                let seen = asked.clone();
+                cx.subscribe(&panel, move |_, _, _: &super::DetailReloadRequested, _| {
+                    seen.set(seen.get() + 1)
+                })
+                .detach();
+                panel.update(cx, |panel, cx| panel.reload(cx));
+                assert_eq!(
+                    panel.read(cx).state(),
+                    &DetailState::Loading,
+                    "the old detail is replaced by the spinner"
+                );
+            })
+            .unwrap();
+        // The event is delivered on the next tick.
+        cx.run_until_parked();
+        assert_eq!(asked.get(), 1, "the tab asked for its invoice again");
     }
 }

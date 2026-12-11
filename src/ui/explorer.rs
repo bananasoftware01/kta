@@ -202,18 +202,7 @@ impl Render for ExplorerPanel {
         let companies = self.companies.clone();
         v_flex()
             .size_full()
-            .child(
-                h_flex().px_2().pt_2().pb_1().child(
-                    Button::new("new-company")
-                        .small()
-                        .with_variant(ButtonVariant::Ghost)
-                        .icon(IconName::Plus)
-                        .label("Công ty mới")
-                        .tooltip("Thêm công ty và đặt mật khẩu máy chủ")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(NewCompanyRequested))),
-                ),
-            )
-            .child(div().flex_1().min_h_0().child(Tree::new(
+            .child(div().flex_1().min_h_0().pt_1().child(Tree::new(
                 &self.tree_state,
                 move |ix, entry, selected, _window, cx| {
                     let theme = cx.theme();
@@ -342,7 +331,19 @@ impl Panel for ExplorerPanel {
                     .small()
                     .text_color(theme.primary),
             )
-            .child("Companies")
+            .child("Công ty")
+    }
+
+    /// The one action this panel has: adding a company. It sits in the title
+    /// bar, so the list starts at the tree's first row.
+    fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
+        Some(vec![
+            Button::new("new-company")
+                .icon(IconName::Plus)
+                .accessibility_label("Thêm công ty và đặt mật khẩu máy chủ")
+                .tooltip("Thêm công ty và đặt mật khẩu máy chủ")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(NewCompanyRequested))),
+        ])
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {

@@ -36,12 +36,28 @@
       the file, the row and the detail, and moves the book tab to that invoice's
       month.
 - [x] the red banners have a close button.
+- [x] `Bản thuế` sits **in the invoice tab** (`Chi tiết | Bản thuế`), and it works
+      the same for an invoice opened from a file. It is the **official GDT
+      rendition**, not a lookalike: the hddt web
+      app's `lib/xml-to-html.ts` is compiled into `src/ui/official/rendition.js` and
+      run inside the viewer's web view, so the tab shows exactly what
+      `app/doc-file-xml` shows (gold double rule, GDT template, no app theme).
+- [x] the seller's PDF opens **in the app, in the same tab**: `Chi tiết | Bản thuế |
+      Bản gốc` are three views of one invoice, and `Bản gốc` draws the PDF with the
+      system web view (`wry` → WKWebView, WebView2 on Windows) — no Preview, no
+      browser, no second tab. `In…` prints it through the system print panel. Until
+      real originals are fetched, it shows a **stand-in PDF** with a `PDF mẫu` note. The same component is where the official HTML rendition goes
+      once we ship the GDT template.
+- [x] an invoice's tab is named `HĐ 210 · C26TAA` (number **and** ký hiệu), the
+      same label as the breadcrumb's last crumb.
+- [x] the detail tab's header names the invoice instead of repeating its number:
+      the other party as the title, then `Số … · ký hiệu · ngày · tổng ₫`, the
+      status tag and a `cổng thuế` / `tệp xml` chip; `Thư mục` moved to the strip.
 - [x] the detail tab speaks the user's words: **`Bản gốc`** (the seller's PDF, or
-      the XML when there is no PDF) and **`Bản thuế`** — the tax rendition, drawn by
-      the app as a sheet you read here, with `In…` to print it. No "HTML", no
-      "XML" button, no external app to *look* at an invoice. The sheet ignores the
-      theme (white paper, black ink, Times New Roman, gold rule) and matches the
-      hddt project's official GDT rendition — in the app and on paper. Validation: the company needs a mã
+      the XML when there is no PDF) and **`Bản thuế`** — the official GDT rendition,
+      in the same tab, with `In…` that opens the **system print panel** (the web
+      view prints itself) and `Trình duyệt` to open the same page in a browser. No
+      "HTML", no "XML" button, no external app needed to *look* at an invoice. Validation: the company needs a mã
       số thuế, a sold invoice must have the company as its seller, a purchase one
       as its buyer, and the same invoice imported twice updates one row. The detail
       header says `nguồn: cổng thuế` or `nguồn: tệp xml`.

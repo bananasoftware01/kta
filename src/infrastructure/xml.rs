@@ -112,11 +112,12 @@ impl XmlImporter {
 
 impl XmlImport for XmlImporter {
     fn read(&self, path: &Path) -> RepositoryResult<XmlInvoice> {
-        let (_, _, invoice, detail) = self.parse(path)?;
+        let (_, parsed, invoice, detail) = self.parse(path)?;
         Ok(XmlInvoice {
             path: path.to_path_buf(),
             invoice,
             detail,
+            detail_json: parsed.detail_json,
         })
     }
 
@@ -255,6 +256,13 @@ mod tests {
         assert_eq!(preview.invoice.number, "00000783");
         assert_eq!(preview.invoice.company_id, "");
         assert_eq!(preview.detail.items.len(), 1);
+        // The same facts in the portal's shape: the official rendition generator
+        // reads this, so a file can be rendered before it is imported.
+        assert!(
+            preview.detail_json.contains("shdon"),
+            "{}",
+            preview.detail_json
+        );
         assert!(preview.invoice.file_path.is_none());
     }
 

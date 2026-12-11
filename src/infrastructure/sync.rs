@@ -10,12 +10,14 @@ use chrono::{Local, NaiveDateTime};
 use crate::application::{
     FetchProgress, InvoiceSync, RangeFetch, RepositoryError, RepositoryResult,
 };
-use crate::domain::{Company, DateRange, InvoiceSide, InvoiceSync as InvoiceSettings, month_start};
+use crate::domain::{
+    Company, DateRange, Invoice, InvoiceSide, InvoiceSync as InvoiceSettings, month_start,
+};
 
 use super::files::FileStore;
 use super::gdt::{GdtClient, is_auth_error, xml_missing};
 use super::mock;
-use super::sqlite::{InvoiceFile, SqliteRepository};
+use super::sqlite::{InvoiceFile, PendingDetail, SqliteRepository};
 
 /// Pause between details. The detail endpoint is the portal's slowest, and the
 /// old app paced it at roughly one request every 1.7s.
@@ -268,6 +270,56 @@ impl InvoiceSync for GdtInvoiceSync {
             Some(error) if stored == 0 => Err(RepositoryError(error.0)),
             _ => Ok(stored),
         }
+    }
+
+    /// One invoice's detail, read again for the tab that shows it. The store's
+    /// copy is replaced, so the next read of that tab — and the table's tick —
+    /// sees the portal's answer.
+    fn reload_detail(&self, company: &Company, invoice: &Invoice) -> RepositoryResult<()> {
+        let account = &company.settings.invoices.account;
+        let username = account.username.trim();
+        let demo = mock::is_demo_account(username);
+        if username.is_empty() || (!demo && account.password.is_empty()) {
+            return Err(RepositoryError(
+                "Chưa đặt tài khoản hoadondientu cho công ty này".into(),
+            ));
+        }
+        // The detail endpoint is addressed by the invoice's identity, which the
+        // row already carries — no store read, and it works for an invoice whose
+        // files are all there.
+        let row = PendingDetail {
+            invoice_id: invoice.id.clone(),
+            seller_tax_code: invoice.seller_tax_code.clone(),
+            symbol: invoice.symbol.clone(),
+            number: invoice.number.clone(),
+            symbol_template: invoice.symbol_template.clone(),
+            issued_on: invoice.issued_on,
+            has_detail: true,
+        };
+        let fetch = |token: &str| {
+            if demo {
+                Ok(mock::detail(&invoice.id))
+            } else {
+                self.client.detail(token, &row)
+            }
+        };
+        let token = if demo {
+            String::new()
+        } else {
+            self.token(username, &account.password)?
+        };
+        let detail = match fetch(&token) {
+            // A session can expire between two reads; one fresh login is enough.
+            Err(error) if !demo && is_auth_error(&error.0) => {
+                self.forget_token();
+                let token = self.token(username, &account.password)?;
+                fetch(&token)
+            }
+            other => other,
+        }
+        .map_err(|error| RepositoryError(error.0))?;
+        self.repository
+            .save_detail(&invoice.id, &detail, Local::now().naive_local())
     }
 
     fn due(&self, company: &Company, now: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>> {
@@ -670,6 +722,42 @@ mod tests {
                 file.path
             );
         }
+    }
+
+    #[test]
+    fn a_reload_replaces_the_stored_detail_of_one_invoice() {
+        let db = TempDb::new("details-reload");
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
+        let company = demo_company(0);
+        let week = range((2024, 5, 1), (2024, 5, 7));
+        sync.fetch(
+            &company,
+            InvoiceSide::Purchase,
+            week,
+            &FetchProgress::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("list read");
+        let invoice = db
+            .repository
+            .query(&InvoiceQuery::range("c1", week))
+            .expect("query")
+            .rows[0]
+            .clone();
+
+        // An invoice the store has stale detail for — and no file, so no pass
+        // would ever look at it again.
+        db.repository
+            .save_detail(&invoice.id, "{\"hdhhdvu\":[]}", time(1, 9))
+            .unwrap();
+        sync.reload_detail(&company, &invoice)
+            .expect("the detail is read again");
+
+        let stored = db.repository.detail(&invoice.id).unwrap().unwrap();
+        assert!(
+            stored.contains("hdhhdvu") && stored != "{\"hdhhdvu\":[]}",
+            "the portal's answer replaced the stored copy: {stored}"
+        );
     }
 
     #[test]

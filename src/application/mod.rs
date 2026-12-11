@@ -192,6 +192,9 @@ pub struct XmlInvoice {
     /// What the file says, parsed the same way the detail view reads a stored
     /// invoice — so the tab is the real thing, not a summary.
     pub detail: InvoiceDetail,
+    /// The same facts in the portal's JSON shape: what the official rendition
+    /// generator reads, exactly as a stored invoice hands it.
+    pub detail_json: String,
 }
 
 /// Port for taking an invoice from a file instead of the portal. `read` only
@@ -340,6 +343,13 @@ pub trait InvoiceSync {
         progress: &FetchProgress,
         stop: &std::sync::atomic::AtomicBool,
     ) -> RepositoryResult<usize>;
+
+    /// Reads one invoice's detail again, whatever the store already holds, and
+    /// replaces it: the detail tab's reload. A sync with no portal behind it
+    /// leaves the store as it is.
+    fn reload_detail(&self, _company: &Company, _invoice: &Invoice) -> RepositoryResult<()> {
+        Ok(())
+    }
 
     /// The books whose current month is stale enough to read again by
     /// themselves. Only the current month is refreshed automatically: older

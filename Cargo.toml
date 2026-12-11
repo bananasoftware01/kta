@@ -16,6 +16,12 @@ serde_json = "1"
 # An invoice XML the user opens by hand is the same document the portal exports:
 # parsed instead of fetched, into the shape the detail view already reads.
 quick-xml = "0.38"
+# A real web view inside the window: the official HTML rendition and the
+# seller's PDF, rendered by the system engine instead of a lookalike.
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+# A file path turned into a URL: spaces and Vietnamese characters in a folder
+# name must not break the viewer.
+url = "2"
 sha2 = "0.10"
 ureq = { version = "3", features = ["json"] }
 # The XML export answers with a zip for some invoices.

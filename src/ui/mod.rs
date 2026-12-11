@@ -6,12 +6,14 @@ pub mod document_table;
 pub mod explorer;
 pub mod export_dialog;
 pub mod invoice_table;
+pub mod official;
 pub mod progress;
 pub mod reveal;
 pub mod root;
 pub mod status_bar;
 pub mod sync_log;
 pub mod theme;
+pub mod webview;
 
 use gpui_kit::component::Theme;
 use gpui_kit::component::tag::Tag;

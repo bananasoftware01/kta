@@ -30,7 +30,8 @@ use crate::ui::data_view::{
     ViewData,
 };
 use crate::ui::detail_panel::{
-    DetailActivated, DetailClosed, DetailState, InvoiceDetailPanel, PendingImport, XmlImported,
+    DetailActivated, DetailClosed, DetailReloadRequested, DetailState, InvoiceDetailPanel,
+    PendingImport, XmlImported,
 };
 use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
@@ -1255,7 +1256,7 @@ impl Root {
                 self.open_detail_panel(
                     tab,
                     invoice,
-                    Some(preview.detail),
+                    Some((preview.detail, preview.detail_json)),
                     Some(pending),
                     window,
                     cx,
@@ -1451,12 +1452,8 @@ impl Root {
             return;
         }
 
-        let detail = self
-            .workspace
-            .invoice_detail(&invoice.id)
-            .ok()
-            .flatten()
-            .and_then(|json| InvoiceDetail::from_json(&json));
+        let detail_json = self.workspace.invoice_detail(&invoice.id).ok().flatten();
+        let detail = detail_json.as_deref().and_then(InvoiceDetail::from_json);
         let needs_read = detail.is_none();
         if needs_read && let Some(company) = self.workspace.company(&invoice.company_id).cloned() {
             // The detail endpoint identifies an invoice by its day, so the one
@@ -1472,16 +1469,20 @@ impl Root {
                 cx,
             );
         }
-        self.open_detail_panel(target, invoice, detail, None, window, cx);
+        let loaded = detail.zip(detail_json);
+        self.open_detail_panel(target, invoice, loaded, None, window, cx);
     }
 
     /// Adds a detail tab: the invoice, its parsed detail when there is one, and
     /// — for a file that is not in the store yet — what importing it would do.
+    /// `loaded` is the invoice's parsed detail together with the JSON it came
+    /// from — the two always travel together, because the working view reads the
+    /// first and the official rendition generator reads the second.
     fn open_detail_panel(
         &mut self,
         target: WorkspaceTab,
         invoice: Invoice,
-        detail: Option<InvoiceDetail>,
+        loaded: Option<(InvoiceDetail, String)>,
         pending: Option<PendingImport>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1494,22 +1495,31 @@ impl Root {
         self.remember_front(front);
         cx.notify();
 
-        let panel = match (detail, pending) {
-            (Some(detail), Some(pending)) => cx.new(|cx| {
+        let panel = match (loaded, pending) {
+            (Some((detail, detail_json)), Some(pending)) => cx.new(|cx| {
                 InvoiceDetailPanel::preview(
                     invoice.clone(),
                     target.clone(),
                     detail,
+                    detail_json,
                     pending,
                     window,
                     cx,
                 )
             }),
-            (detail, _) => {
-                let panel = cx
-                    .new(|cx| InvoiceDetailPanel::new(invoice.clone(), target.clone(), window, cx));
-                if let Some(detail) = detail {
-                    panel.update(cx, |panel, cx| panel.set_detail(detail, cx));
+            (loaded, _) => {
+                let detail_json = loaded.as_ref().map(|(_, json)| json.clone());
+                let panel = cx.new(|cx| {
+                    InvoiceDetailPanel::new(
+                        invoice.clone(),
+                        target.clone(),
+                        detail_json,
+                        window,
+                        cx,
+                    )
+                });
+                if let Some((detail, json)) = loaded {
+                    panel.update(cx, |panel, cx| panel.set_detail(detail, Some(json), cx));
                 }
                 panel
             }
@@ -1523,6 +1533,11 @@ impl Root {
             root.in_front = Some(front.clone());
             root.remember_front(front);
             cx.notify();
+        });
+        // The tab's reload: one invoice read again, then the panel is handed
+        // what the store now holds — or why the portal refused.
+        let sub_reload = cx.subscribe(&panel, |root, _, event: &DetailReloadRequested, cx| {
+            root.reload_detail(event.0.clone(), cx);
         });
         let sub = cx.subscribe_in(
             &panel,
@@ -1573,6 +1588,7 @@ impl Root {
         });
         self._subscriptions.push(sub);
         self._subscriptions.push(sub_activated);
+        self._subscriptions.push(sub_reload);
         self._subscriptions.push(sub_imported);
 
         self.detail_tabs.insert(invoice.id.clone(), panel.clone());
@@ -1599,14 +1615,11 @@ impl Root {
                 continue;
             }
             let invoice = panel.read(cx).invoice().clone();
-            match self
-                .workspace
-                .invoice_detail(&invoice.id)
-                .ok()
-                .flatten()
-                .and_then(|json| InvoiceDetail::from_json(&json))
-            {
-                Some(detail) => panel.update(cx, |panel, cx| panel.set_detail(detail, cx)),
+            let stored = self.workspace.invoice_detail(&invoice.id).ok().flatten();
+            match stored.as_deref().and_then(InvoiceDetail::from_json) {
+                Some(detail) => {
+                    panel.update(cx, |panel, cx| panel.set_detail(detail, stored.clone(), cx))
+                }
                 // Nothing arrived and the pass is over: say why, so the tab does
                 // not sit on a spinner forever.
                 None => {
@@ -1616,6 +1629,42 @@ impl Root {
                 }
             }
         }
+    }
+
+    /// A detail tab's reload: one invoice's detail read again from the portal on
+    /// a background thread, then the tab is handed what the store now holds.
+    fn reload_detail(&mut self, invoice: Invoice, cx: &mut Context<Self>) {
+        let Some(company) = self.workspace.company(&invoice.company_id).cloned() else {
+            return;
+        };
+        let Some(panel) = self.detail_tabs.get(&invoice.id).cloned() else {
+            return;
+        };
+        let sync = self.invoice_sync.clone();
+        cx.spawn(async move |root, cx| {
+            let request = {
+                let sync = sync.clone();
+                let company = company.clone();
+                let invoice = invoice.clone();
+                async move { sync.reload_detail(&company, &invoice) }
+            };
+            let result = cx.background_spawn(request).await;
+            root.update(cx, |root, cx| {
+                let stored = root.workspace.invoice_detail(&invoice.id).ok().flatten();
+                let detail = stored.as_deref().and_then(InvoiceDetail::from_json);
+                panel.update(cx, |panel, cx| match (result, detail) {
+                    (Ok(()), Some(detail)) => panel.set_detail(detail, stored, cx),
+                    // The portal answered but nothing was stored: say so instead
+                    // of leaving the spinner up.
+                    (Ok(()), None) => panel
+                        .set_error("Không đọc được chi tiết hóa đơn từ máy chủ".to_string(), cx),
+                    (Err(error), _) => panel.set_error(error.to_string(), cx),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn subscribe_panel(
@@ -1946,7 +1995,7 @@ impl Root {
                     invoice.issued_on.year()
                 )));
                 crumbs.push(chevron());
-                crumbs.push(text(format!("HĐ {}", invoice.number)));
+                crumbs.push(text(crate::ui::detail_panel::tab_label(invoice)));
             }
             None => {}
         }
@@ -3660,7 +3709,7 @@ mod tests {
             })
         };
         let opened = texts(&mut visual);
-        let invoice_crumb = format!("HĐ {}", detail.number);
+        let invoice_crumb = crate::ui::detail_panel::tab_label(&detail);
         assert!(
             opened.contains(&invoice_crumb),
             "the invoice is the last crumb: {opened:?}"
