@@ -2464,6 +2464,10 @@ impl Root {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(id, window, cx);
             });
+            // The tab may already be the dock's selection while the keyboard is
+            // in a detail panel beside it; picking the list again means "back to
+            // the table", so the focus comes with it.
+            self.focus_panel(id, window, cx);
             return;
         }
 
@@ -5144,6 +5148,47 @@ mod tests {
                         .contains(&PanelId::from(panel.entity_id())),
                     "the list stays in the center"
                 );
+            })
+            .unwrap();
+    }
+
+    /// Picking the list in the explorer while a detail has the keyboard puts the
+    /// focus back in the table: with the detail in the right dock the list is
+    /// already the center dock's selection, so selecting it again is a no-op.
+    #[gpui_kit::test]
+    fn picking_the_list_again_takes_the_focus_back_from_the_detail(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        let tab = invoices_tab();
+
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                root.toggle_right_panel(window, cx);
+                root.show_detail(tab.clone(), invoice(), window, cx);
+                let detail = root.right_detail.clone().expect("detail in the right dock");
+                // Reading an invoice means the keyboard is in that panel.
+                let handle = detail.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                assert!(handle.is_focused(window));
+
+                root.open_or_select_tab(tab.clone(), window, cx);
+                let list = root.open_panels[&tab].clone();
+                assert!(matches!(&root.in_front, Some(InFront::List(open)) if open == &tab));
+                assert!(
+                    list.read(cx).focus_handle(cx).is_focused(window),
+                    "the keyboard is back in the table"
+                );
+                assert!(!detail.read(cx).focus_handle(cx).is_focused(window));
             })
             .unwrap();
     }
