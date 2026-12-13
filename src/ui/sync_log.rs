@@ -293,6 +293,23 @@ impl Panel for SyncLogPanel {
             })
     }
 
+    /// The dock has no close control of its own for this panel (closing the tab
+    /// would leave an empty strip), so the X rides beside the title bar's menu.
+    fn title_suffix(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        Some(
+            Button::new("log-close")
+                .xsmall()
+                .with_variant(ButtonVariant::Ghost)
+                .icon(IconName::Close)
+                .tooltip("Đóng nhật ký")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(LogCloseRequested))),
+        )
+    }
+
     /// `None` so the dock renders [`Self::title`], which is the only place the
     /// working spinner can live.
     fn tab_name(&self, _: &App) -> Option<SharedString> {
@@ -335,20 +352,7 @@ impl Render for SyncLogPanel {
                 .into_any_element()
         };
 
-        v_flex()
-            .size_full()
-            .bg(theme.background)
-            // The dock's tab has no close control (closing it would leave an
-            // empty strip), so the panel offers it.
-            .child(h_flex().w_full().justify_end().px_2().pt_1().child(
-                Button::new("log-close")
-                    .xsmall()
-                    .with_variant(ButtonVariant::Ghost)
-                    .icon(IconName::Close)
-                    .tooltip("Đóng nhật ký")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LogCloseRequested))),
-            ))
-            .child(body)
+        v_flex().size_full().bg(theme.background).child(body)
     }
 }
 
