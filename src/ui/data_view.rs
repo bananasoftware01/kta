@@ -3,6 +3,7 @@
 //! invoices to read unfiltered, and because "is this period even on my machine?"
 //! has to be answerable without guessing.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::Local;
@@ -18,7 +19,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::application::{
-    DetailCoverage, InvoicePage, InvoiceQuery, PAGE_SIZE, RepositoryError, WorkspaceTab,
+    DetailCoverage, InvoicePage, InvoiceQuery, InvoiceSort, PAGE_SIZE, RepositoryError,
+    WorkspaceTab,
 };
 use crate::domain::{
     CompanyItemKind, DateRange, Document, InvoiceSide, Period, PeriodKind, RangeCoverage,
@@ -55,6 +57,8 @@ pub struct InvoiceFilter {
     /// A month, a quarter, a year, or days the user picked.
     pub period: Period,
     pub search: String,
+    /// The column the table is ordered by.
+    pub sort: InvoiceSort,
 }
 
 impl InvoiceFilter {
@@ -62,6 +66,7 @@ impl InvoiceFilter {
         Self {
             period: Period::current(Local::now().date_naive()),
             search: String::new(),
+            sort: InvoiceSort::default(),
         }
     }
 
@@ -82,6 +87,7 @@ impl InvoiceFilter {
             statuses: Vec::new(),
             search: self.search.clone(),
             offset,
+            sort: self.sort,
         }
     }
 }
@@ -221,6 +227,8 @@ pub struct DataViewPanel {
     search: Option<Entity<InputState>>,
     /// The calendar opened by "Tùy chọn", drawn where the period label sits.
     custom_range: Option<Entity<DatePickerState>>,
+    /// A header click: tells the panel to re-read the rows in the new order.
+    on_sort: Rc<dyn Fn(InvoiceSort, &mut App)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -262,6 +270,18 @@ impl DataViewPanel {
             _ => None,
         };
 
+        let on_sort: Rc<dyn Fn(InvoiceSort, &mut App)> = {
+            let panel = cx.weak_entity();
+            Rc::new(move |sort, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.filter.sort = sort;
+                        panel.filter_changed(cx);
+                    })
+                    .ok();
+            })
+        };
+
         let mut panel = Self {
             target,
             focus_handle: cx.focus_handle(),
@@ -276,8 +296,17 @@ impl DataViewPanel {
             queued: 0,
             search: search.clone(),
             custom_range: custom_range.clone(),
+            on_sort: on_sort.clone(),
             _subscriptions: Vec::new(),
         };
+
+        // The table was built before the panel existed, so the callback that
+        // turns a header click into a query is attached here.
+        if let Some(table) = &table {
+            table.update(cx, |state, _| {
+                state.delegate_mut().set_on_sort(Some(on_sort.clone()));
+            });
+        }
 
         if let Some(input) = search {
             let subscription = cx.subscribe(&input, |panel, _, event: &InputEvent, cx| {
@@ -373,6 +402,13 @@ impl DataViewPanel {
         &self.filter
     }
 
+    /// Puts the cursor in this tab's search box, for ⌘F.
+    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.search {
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        }
+    }
+
     /// Applies a new page, which carries both the rows and how much of the range
     /// is on disk.
     pub fn set_page(&mut self, page: Result<InvoicePage, RepositoryError>, cx: &mut Context<Self>) {
@@ -391,8 +427,11 @@ impl DataViewPanel {
                 self.detail_coverage = page.details;
                 if let ViewData::Invoices(state) = &self.data {
                     let side = self.side();
+                    let on_sort = self.on_sort.clone();
+                    let sort = self.filter.sort;
                     state.update(cx, |state, cx| {
-                        *state.delegate_mut() = InvoiceTableDelegate::new(page, side);
+                        *state.delegate_mut() =
+                            InvoiceTableDelegate::with_sort(page, side, sort, Some(on_sort));
                         state.refresh(cx);
                     });
                 }
@@ -571,8 +610,8 @@ impl DataViewPanel {
             ViewData::Documents(state) => {
                 let delegate = state.read(cx).delegate();
                 (
-                    format!("{} files", delegate.count()),
-                    format!("Total Size: {} KB", delegate.total_size_kb()),
+                    format!("{} tệp", delegate.count()),
+                    format!("Tổng dung lượng: {} KB", delegate.total_size_kb()),
                 )
             }
             ViewData::Failed(_) => ("—".into(), "Không tải được dữ liệu".into()),
@@ -1086,36 +1125,40 @@ impl Panel for DataViewPanel {
             CompanyItemKind::Invoices(_) => IconName::FileText,
             CompanyItemKind::Documents => IconName::File,
         };
-        h_flex()
-            .gap_1p5()
-            .items_center()
-            .child(Icon::new(icon).small().text_color(theme.primary))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(self.target.title()),
-            )
-            .children(
-                self.running_progress()
-                    .and_then(ProgressState::percent)
-                    .map(|value| {
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{value:.0}%"))
-                    }),
-            )
-    }
-
-    fn tab_name(&self, _: &App) -> Option<SharedString> {
-        // The dock draws this when it does not draw `title`, so the progress
-        // has to be here too: a tab you are not looking at still says it is
-        // working.
-        Some(
-            match self.running_progress().and_then(ProgressState::percent) {
-                Some(value) => format!("{} · {value:.0}%", self.target.title()).into(),
-                None => self.target.title().into(),
+        let panel = cx.entity();
+        let close_panel = panel.clone();
+        // The progress rides in the title, so a tab you are not looking at still
+        // says it is working, and the title is also what the tab bar draws (a
+        // `tab_name` string would replace this element and lose the menu).
+        crate::ui::tab_menu::tab_menu(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(Icon::new(icon).small().text_color(theme.primary))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(self.target.title()),
+                )
+                .children(
+                    self.running_progress()
+                        .and_then(ProgressState::percent)
+                        .map(|value| {
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{value:.0}%"))
+                        }),
+                ),
+            format!("tab-menu-{:?}", cx.entity_id()),
+            move |cx| {
+                close_panel.update(cx, |_, cx| cx.emit(crate::ui::tab_menu::CloseTabRequested))
+            },
+            move |cx| {
+                panel.update(cx, |_, cx| {
+                    cx.emit(crate::ui::tab_menu::CloseOtherTabsRequested)
+                })
             },
         )
     }
@@ -1264,11 +1307,13 @@ impl EventEmitter<FetchRangeRequested> for DataViewPanel {}
 impl EventEmitter<DetailPassRequested> for DataViewPanel {}
 impl EventEmitter<FileRootRequested> for DataViewPanel {}
 impl EventEmitter<ImportXmlRequested> for DataViewPanel {}
+impl EventEmitter<crate::ui::tab_menu::CloseTabRequested> for DataViewPanel {}
+impl EventEmitter<crate::ui::tab_menu::CloseOtherTabsRequested> for DataViewPanel {}
 
 #[cfg(test)]
 mod tests {
     use super::{InvoiceFilter, SyncState, sync_state_for};
-    use crate::application::DetailCoverage;
+    use crate::application::{DetailCoverage, InvoiceSort};
     use crate::domain::RangeCoverage;
     use crate::domain::{InvoiceSide, Period, PeriodKind};
     use chrono::{Datelike, Local, NaiveDate};
@@ -1299,6 +1344,7 @@ mod tests {
                 ),
             },
             search: "0109744141".into(),
+            sort: InvoiceSort::default(),
         };
         let query = filter.to_query("c2", InvoiceSide::Purchase, 0);
         assert_eq!(query.sides, vec![InvoiceSide::Purchase]);
@@ -1315,6 +1361,7 @@ mod tests {
                 NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(),
             ),
             search: String::new(),
+            sort: InvoiceSort::default(),
         };
         let query = filter.to_query("c1", InvoiceSide::Purchase, 0);
         assert_eq!(query.range.days(), 90);

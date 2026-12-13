@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::application::{
     CompanyRepository, DetailCoverage, DocumentRepository, InvoicePage, InvoiceQuery,
-    InvoiceRepository, PAGE_SIZE, RepositoryError, RepositoryResult,
+    InvoiceRepository, InvoiceSort, PAGE_SIZE, RepositoryError, RepositoryResult,
 };
 use crate::domain::{
     Company, DateRange, Document, DocumentStatus, DocumentType, Invoice, InvoiceSide,
@@ -370,6 +370,7 @@ impl SqliteRepository {
                 "i.id = ?",
                 vec![Value::Text(invoice_id.to_string())],
                 company_id,
+                InvoiceSort::default(),
                 None,
             )?
             .into_iter()
@@ -587,12 +588,14 @@ impl SqliteRepository {
         filter: &str,
         values: Vec<Value>,
         company_id: &str,
+        sort: InvoiceSort,
         page: Option<(usize, usize)>,
     ) -> RepositoryResult<Vec<Invoice>> {
         let connection = self.connection()?;
         let limit = page
             .map(|(limit, offset)| format!(" LIMIT {limit} OFFSET {offset}"))
             .unwrap_or_default();
+        let direction = if sort.descending { "DESC" } else { "ASC" };
         let mut statement = connection
             .prepare(&format!(
                 "SELECT i.id, i.side, i.number, i.symbol, i.symbol_template, i.seller_tax_code,
@@ -602,7 +605,8 @@ impl SqliteRepository {
                  FROM invoices i
                  LEFT JOIN invoice_files f ON f.invoice_id = i.id
                  WHERE {filter}
-                 ORDER BY i.issued_on DESC, i.rowid DESC{limit}"
+                 ORDER BY {} {direction}, i.rowid DESC{limit}",
+                sort.key.column()
             ))
             .map_err(sql_error)?;
         let rows = statement
@@ -687,6 +691,29 @@ impl CompanyRepository for SqliteRepository {
             .map_err(sql_error)?;
         Ok(company)
     }
+
+    /// Everything that points at the company, in one transaction, so a failure
+    /// cannot leave invoices whose company is gone. Downloaded files stay.
+    fn delete(&self, company_id: &str) -> RepositoryResult<()> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction().map_err(sql_error)?;
+        let remove = [
+            "DELETE FROM invoice_details WHERE invoice_id IN
+                 (SELECT id FROM invoices WHERE company_id = ?1)",
+            "DELETE FROM invoice_files WHERE company_id = ?1",
+            "DELETE FROM invoices WHERE company_id = ?1",
+            "DELETE FROM documents WHERE company_id = ?1",
+            "DELETE FROM invoice_coverage WHERE company_id = ?1",
+            "DELETE FROM companies WHERE id = ?1",
+        ];
+        for statement in remove {
+            transaction
+                .execute(statement, params![company_id])
+                .map_err(sql_error)?;
+        }
+        transaction.commit().map_err(sql_error)?;
+        Ok(())
+    }
 }
 
 impl InvoiceRepository for SqliteRepository {
@@ -731,7 +758,13 @@ impl InvoiceRepository for SqliteRepository {
 
     fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
         let (filter, values) = invoice_filter(query);
-        self.select(&filter, values, &query.company_id, None)
+        self.select(
+            &filter,
+            values,
+            &query.company_id,
+            InvoiceSort::default(),
+            None,
+        )
     }
 
     fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage> {
@@ -753,6 +786,7 @@ impl InvoiceRepository for SqliteRepository {
             &filter,
             values,
             &query.company_id,
+            query.sort,
             Some((PAGE_SIZE, offset)),
         )?;
 
@@ -910,7 +944,8 @@ struct RawInvoice {
 mod tests {
     use super::{InvoiceFile, SqliteRepository};
     use crate::application::{
-        CompanyRepository, InvoiceQuery, InvoiceRepository, PAGE_SIZE, Workspace,
+        CompanyRepository, InvoiceQuery, InvoiceRepository, InvoiceSort, InvoiceSortKey, PAGE_SIZE,
+        Workspace,
     };
     use crate::domain::{Company, DateRange, DocumentType, Invoice, InvoiceSide, InvoiceStatus};
     use crate::infrastructure::FileStore;
@@ -1115,6 +1150,97 @@ mod tests {
         let mut nothing = InvoiceQuery::range("c1", march());
         nothing.search = "không có gì".into();
         assert_eq!(db.repository.query(&nothing).expect("empty").total, 0);
+    }
+
+    #[test]
+    fn a_column_sort_orders_every_matching_row_not_just_the_page() {
+        let db = TempDb::new("sort");
+        seed(&db.repository);
+        // A third row, so the order cannot be the insertion order by accident.
+        db.repository
+            .upsert_invoices(
+                "c1",
+                &[invoice(
+                    "c",
+                    1,
+                    InvoiceSide::Sold,
+                    InvoiceStatus::New,
+                    900_000,
+                )],
+            )
+            .expect("third row");
+
+        let mut query = InvoiceQuery::range("c1", march());
+        query.sort = InvoiceSort {
+            key: InvoiceSortKey::Total,
+            descending: false,
+        };
+        let page = db.repository.query(&query).expect("total ascending");
+        let order: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(order, vec!["c", "a", "b"]);
+
+        query.sort.descending = true;
+        let page = db.repository.query(&query).expect("total descending");
+        let order: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(order, vec!["b", "a", "c"]);
+
+        // The default is still newest first.
+        query.sort = InvoiceSort::default();
+        let page = db.repository.query(&query).expect("by date");
+        let order: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(order, vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn deleting_a_company_removes_its_rows_and_leaves_the_others() {
+        let db = TempDb::new("delete");
+        seed(&db.repository);
+        let invoice_id = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .expect("seed query")
+            .rows[0]
+            .id
+            .clone();
+        db.repository
+            .save_detail(
+                &invoice_id,
+                "{\"hdhhdvu\":[]}",
+                date(3).and_hms_opt(9, 0, 0).unwrap(),
+            )
+            .expect("detail");
+
+        db.repository
+            .upsert_invoices(
+                "c2",
+                &[Invoice {
+                    company_id: "c2".into(),
+                    id: "other".into(),
+                    ..invoice("x", 10, InvoiceSide::Sold, InvoiceStatus::New, 500)
+                }],
+            )
+            .expect("other company");
+        db.repository
+            .save(Company::new("c2", "Beta"))
+            .expect("second company");
+
+        db.repository.delete("c1").expect("deleted");
+
+        let companies = CompanyRepository::list(&db.repository).expect("listed");
+        assert_eq!(
+            companies
+                .iter()
+                .map(|company| company.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c2"]
+        );
+        assert_eq!(InvoiceRepository::count(&db.repository, "c1").unwrap(), 0);
+        assert_eq!(
+            InvoiceRepository::count(&db.repository, "c2").unwrap(),
+            1,
+            "the other company keeps its rows"
+        );
+        assert_eq!(db.repository.detail_json(&invoice_id).unwrap(), None);
     }
 
     #[test]

@@ -28,7 +28,7 @@ impl std::fmt::Display for CompanyItemKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invoices(side) => write!(f, "Hóa đơn {side}"),
-            Self::Documents => write!(f, "Documents"),
+            Self::Documents => write!(f, "Chứng từ"),
         }
     }
 }

@@ -74,6 +74,10 @@ const SCRIPT: &str = r#"(function () {
   try {
     var detail = JSON.parse(__PAYLOAD__);
     var html = generateHtmlFromDetail(detail);
+    // The template's signature box is a fixed 260px but does not wrap the
+    // certificate subject, so a long `nbcks` runs out past its green border.
+    html = html.replace('</head>',
+      '<style>.sign-box{box-sizing:border-box;overflow-wrap:anywhere;word-break:break-word}</style></head>');
     document.open();
     document.write(html);
     document.close();
@@ -105,6 +109,10 @@ mod tests {
         );
         assert!(html.contains("Times New Roman"));
         assert!(html.contains("generateHtmlFromDetail"));
+        assert!(
+            html.contains("overflow-wrap:anywhere"),
+            "the sign box must wrap a long certificate subject"
+        );
         // The payload is double-encoded, so the quote in the name cannot break it.
         assert!(
             html.contains(r#"\"CÔNG TY \\\"A\\\"\""#),

@@ -5,7 +5,7 @@
 use gpui_kit::base::h_flex;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme, IconName, Sizable};
+use gpui_kit::component::{ActiveTheme, IconName, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -17,12 +17,45 @@ pub struct ToggleExplorer;
 /// The bottom (sync log) dock was asked for.
 pub struct ToggleHistory;
 
+/// The right-hand invoice detail dock was asked for.
+pub struct ToggleRightPanel;
+
+/// Which docks are on screen, so their switches can look pressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelVisibility {
+    pub explorer: bool,
+    pub history: bool,
+    pub right: bool,
+}
+
 #[derive(Default)]
-pub struct StatusBar;
+pub struct StatusBar {
+    panels: PanelVisibility,
+}
 
 impl StatusBar {
     pub fn new(_cx: &mut Context<Self>) -> Self {
-        Self
+        Self {
+            // The explorer starts visible, like the sidebar in an editor.
+            panels: PanelVisibility {
+                explorer: true,
+                ..PanelVisibility::default()
+            },
+        }
+    }
+
+    /// Tells the bar which switches should read as on. Called by the root after
+    /// every dock change, so the icon never disagrees with what is on screen.
+    pub fn set_panels(&mut self, panels: PanelVisibility, cx: &mut Context<Self>) {
+        if self.panels != panels {
+            self.panels = panels;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panels(&self) -> PanelVisibility {
+        self.panels
     }
 }
 
@@ -47,6 +80,8 @@ impl Render for StatusBar {
                 Button::new("toggle-explorer")
                     .xsmall()
                     .with_variant(ButtonVariant::Ghost)
+                    .selected(self.panels.explorer)
+                    .toggled(self.panels.explorer)
                     .icon(IconName::PanelLeft)
                     .tooltip("Hiện/ẩn danh sách công ty")
                     .accessibility_label("Hiện/ẩn danh sách công ty")
@@ -56,6 +91,8 @@ impl Render for StatusBar {
                 Button::new("toggle-history")
                     .xsmall()
                     .with_variant(ButtonVariant::Ghost)
+                    .selected(self.panels.history)
+                    .toggled(self.panels.history)
                     .icon(IconName::SquareTerminal)
                     .tooltip("Hiện/ẩn nhật ký đồng bộ")
                     .accessibility_label("Hiện/ẩn nhật ký đồng bộ")
@@ -95,8 +132,22 @@ impl Render for StatusBar {
                         menu
                     }),
             )
+            // The right dock's switch sits at the right end, where the panel it
+            // opens is — the left buttons are for the left and bottom docks.
+            .child(
+                Button::new("toggle-right")
+                    .xsmall()
+                    .with_variant(ButtonVariant::Ghost)
+                    .selected(self.panels.right)
+                    .toggled(self.panels.right)
+                    .icon(IconName::PanelRight)
+                    .tooltip("Hiện/ẩn bảng chi tiết hóa đơn bên phải")
+                    .accessibility_label("Hiện/ẩn bảng chi tiết hóa đơn bên phải")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleRightPanel))),
+            )
     }
 }
 
 impl EventEmitter<ToggleExplorer> for StatusBar {}
 impl EventEmitter<ToggleHistory> for StatusBar {}
+impl EventEmitter<ToggleRightPanel> for StatusBar {}

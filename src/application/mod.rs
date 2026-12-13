@@ -27,6 +27,55 @@ pub trait CompanyRepository {
     /// Stores a company, creating it when its id is empty, and returns what was
     /// stored so the caller gets the assigned id.
     fn save(&self, company: Company) -> RepositoryResult<Company>;
+
+    /// Removes a company and everything stored for it. Files already on disk
+    /// are left alone: they are the user's, and deleting a row should not
+    /// delete a folder.
+    fn delete(&self, company_id: &str) -> RepositoryResult<()>;
+}
+
+/// One column the invoice table can be ordered by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InvoiceSortKey {
+    #[default]
+    IssuedOn,
+    Number,
+    Symbol,
+    Partner,
+    Total,
+    Status,
+}
+
+impl InvoiceSortKey {
+    /// The stored column, so the order is done by SQL over the whole filter
+    /// instead of by the one page that happens to be loaded.
+    pub fn column(self) -> &'static str {
+        match self {
+            Self::IssuedOn => "i.issued_on",
+            Self::Number => "i.number",
+            Self::Symbol => "i.symbol",
+            Self::Partner => "i.partner_name COLLATE NOCASE",
+            Self::Total => "i.total_vnd",
+            Self::Status => "i.status",
+        }
+    }
+}
+
+/// How the invoice table is ordered. The newest invoice first unless the user
+/// clicked a column header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InvoiceSort {
+    pub key: InvoiceSortKey,
+    pub descending: bool,
+}
+
+impl Default for InvoiceSort {
+    fn default() -> Self {
+        Self {
+            key: InvoiceSortKey::IssuedOn,
+            descending: true,
+        }
+    }
 }
 
 /// What an invoice tab asks for. Filtering happens in the store, so a company
@@ -44,6 +93,8 @@ pub struct InvoiceQuery {
     pub search: String,
     /// Rows to skip, so a tab reads one page at a time instead of the lot.
     pub offset: usize,
+    /// The column and direction the rows are ordered by.
+    pub sort: InvoiceSort,
 }
 
 impl InvoiceQuery {
@@ -55,6 +106,7 @@ impl InvoiceQuery {
             statuses: Vec::new(),
             search: String::new(),
             offset: 0,
+            sort: InvoiceSort::default(),
         }
     }
 }
@@ -465,6 +517,13 @@ impl Workspace {
         &self.groups
     }
 
+    /// Removes a company and its stored rows, and drops it from the sidebar.
+    pub fn delete_company(&mut self, company_id: &str) -> RepositoryResult<()> {
+        self.company_repo.delete(company_id)?;
+        self.groups.retain(|group| group.company.id != company_id);
+        Ok(())
+    }
+
     pub fn company(&self, company_id: &str) -> Option<&Company> {
         self.groups
             .iter()
@@ -566,6 +625,13 @@ mod tests {
             }
             Ok(company)
         }
+
+        fn delete(&self, _: &str) -> RepositoryResult<()> {
+            if self.fail {
+                return Err(RepositoryError("db down".into()));
+            }
+            Ok(())
+        }
     }
 
     impl InvoiceRepository for MockRepo {
@@ -647,6 +713,21 @@ mod tests {
         assert_eq!(workspace.error(), None);
         assert_eq!(invoice_loads.get(), 0);
         assert_eq!(document_loads.get(), 0);
+    }
+
+    #[test]
+    fn deleting_a_company_drops_it_from_the_sidebar() {
+        let (mut workspace, _, _) = workspace();
+        workspace.delete_company("c1").expect("deleted");
+        assert!(workspace.company("c1").is_none());
+        assert_eq!(
+            workspace
+                .groups()
+                .iter()
+                .map(|group| group.company.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c2"]
+        );
     }
 
     #[test]

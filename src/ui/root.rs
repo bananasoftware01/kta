@@ -17,10 +17,11 @@ use chrono::Datelike as _;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::dock::{
-    DockArea, DockLayout, DockPlacement, DockSkin, PanelId, PanelStyle, panel_handle,
+    DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelId, PanelStyle, panel_handle,
 };
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, WindowExt as _};
 use gpui_kit::*;
 
 use crate::ui::company_dialog::open_company_window;
@@ -37,13 +38,16 @@ use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
 };
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
-use crate::ui::status_bar::{StatusBar, ToggleExplorer, ToggleHistory};
-use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState, SyncLogPanel};
+use crate::ui::side_panel::EmptyDetailPanel;
+use crate::ui::status_bar::{StatusBar, ToggleExplorer, ToggleHistory, ToggleRightPanel};
+use crate::ui::sync_log::{
+    LogAction, LogActionRequested, LogCloseRequested, LogEntry, LogState, SyncLogPanel,
+};
 
 // The app's first key binding: opening a file is a window action, the way an
 // editor's ⌘O is, and it is reachable with no company open.
 use gpui_kit as gpui;
-gpui::actions!(kta, [OpenXmlFile]);
+gpui::actions!(kta, [OpenXmlFile, FocusSearch, OpenCommandPalette]);
 
 pub struct Root {
     dock_area: Entity<DockArea>,
@@ -61,6 +65,15 @@ pub struct Root {
     /// Open detail tabs, keyed by invoice id, so the same invoice is never
     /// opened twice but several invoices can be.
     detail_tabs: HashMap<String, Entity<InvoiceDetailPanel>>,
+    /// The detail currently shown in the right dock, if any. It is also in
+    /// `detail_tabs`: the right dock is a placement, not a second kind of tab.
+    right_detail: Option<Entity<InvoiceDetailPanel>>,
+    /// The right dock's empty-state panel, until a row is picked.
+    right_empty: Option<Entity<EmptyDetailPanel>>,
+    /// Whether the right dock is on. Kept here rather than read from the dock so
+    /// the status-bar switch can turn off in the same frame as the click, even
+    /// though the dock itself is removed on the next one.
+    right_visible: bool,
     explorer: Entity<ExplorerPanel>,
     /// Why the last company save failed, shown above the workspace.
     save_error: Option<RepositoryError>,
@@ -102,6 +115,9 @@ pub struct Root {
     progress: HashMap<Job, Progress>,
     /// Detail passes in flight, per book: starting a new one stops the old one.
     detail_passes: HashMap<Job, Arc<AtomicBool>>,
+    /// This window, so a callback in another window (the settings one) can
+    /// remove panels here, where a `Window` is needed.
+    window_handle: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -122,6 +138,17 @@ struct Detail {
 
 /// How many log lines the dock keeps; older ones fall off the end.
 const LOG_LINES: usize = 200;
+
+/// One line in the command palette, kept next to its label so a confirm can
+/// run it without searching the rendered list again.
+#[derive(Clone, Debug)]
+enum PaletteCommand {
+    Open(WorkspaceTab),
+    AddCompany,
+    OpenXml,
+    ToggleLog,
+    Export(WorkspaceTab),
+}
 
 /// How many tabs the "back to where I was" history keeps.
 const TAB_HISTORY: usize = 24;
@@ -232,6 +259,9 @@ impl Root {
             export_sheets: ExportSheet::ALL.to_vec(),
             open_panels,
             detail_tabs: HashMap::new(),
+            right_detail: None,
+            right_empty: None,
+            right_visible: false,
             explorer: explorer.clone(),
             save_error: None,
             sync_error: None,
@@ -248,6 +278,7 @@ impl Root {
             detailing: Rc::new(RefCell::new(HashSet::new())),
             progress: HashMap::new(),
             detail_passes: HashMap::new(),
+            window_handle: window.window_handle(),
             _subscriptions: Vec::new(),
         };
 
@@ -283,6 +314,7 @@ impl Root {
                 root.dock_area.update(cx, |area, cx| {
                     area.toggle_dock(DockPlacement::Left, window, cx)
                 });
+                root.sync_status_bar(cx);
             },
         );
         root._subscriptions.push(sub_explorer);
@@ -293,6 +325,13 @@ impl Root {
             |root, _, _: &ToggleHistory, window, cx| root.toggle_log(window, cx),
         );
         root._subscriptions.push(sub_history);
+
+        let sub_right = cx.subscribe_in(
+            &status_bar,
+            window,
+            |root, _, _: &ToggleRightPanel, window, cx| root.toggle_right_panel(window, cx),
+        );
+        root._subscriptions.push(sub_right);
 
         let sub_log = cx.subscribe(
             &root.log_panel,
@@ -309,9 +348,21 @@ impl Root {
         );
         root._subscriptions.push(sub_log);
 
+        let sub_log_close = cx.subscribe_in(
+            &root.log_panel,
+            window,
+            |root, _, _: &LogCloseRequested, window, cx| {
+                if root.dock_area.read(cx).has_dock(DockPlacement::Bottom) {
+                    root.toggle_log(window, cx);
+                }
+            },
+        );
+        root._subscriptions.push(sub_log_close);
+
         // The current month of every company whose cadence is due is read once
         // at startup, so the app keeps itself current without being asked.
         root.refresh_due_companies(cx);
+        root.sync_status_bar(cx);
 
         root
     }
@@ -354,6 +405,68 @@ impl Root {
         .detach();
     }
 
+    /// Mirrors the docks' state into the bottom bar, so a switch reads as on
+    /// exactly when its panel is on screen.
+    fn sync_status_bar(&mut self, cx: &mut Context<Self>) {
+        let (explorer, history) = {
+            let area = self.dock_area.read(cx);
+            (
+                area.has_dock(DockPlacement::Left) && area.is_dock_open(DockPlacement::Left),
+                area.has_dock(DockPlacement::Bottom) && area.is_dock_open(DockPlacement::Bottom),
+            )
+        };
+        let panels = crate::ui::status_bar::PanelVisibility {
+            explorer,
+            history,
+            right: self.right_visible,
+        };
+        self.status_bar
+            .update(cx, |bar, cx| bar.set_panels(panels, cx));
+    }
+
+    /// Shows or hides the right dock, where a picked row's detail lives while
+    /// the list stays on screen. It opens on an empty state, because the dock is
+    /// useful before an invoice is chosen and the user should see what it is for.
+    fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_area.read(cx).has_dock(DockPlacement::Right) {
+            // Let the close events run after this click: they update this same
+            // Root, and the dock update would otherwise borrow it twice.
+            self.right_detail = None;
+            self.right_empty = None;
+            self.right_visible = false;
+            self.sync_status_bar(cx);
+            let area = self.dock_area.clone();
+            window.defer(cx, move |window, cx| {
+                area.update(cx, |area, cx| {
+                    area.remove_dock(DockPlacement::Right, window, cx)
+                });
+            });
+            cx.notify();
+            return;
+        }
+        self.show_right_empty(window, cx);
+        cx.notify();
+    }
+
+    /// Puts the placeholder into the right dock, creating the dock when this is
+    /// the click that opens it.
+    fn show_right_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let empty = cx.new(EmptyDetailPanel::new);
+        self.right_empty = Some(empty.clone());
+        self.dock_area.update(cx, |area, cx| {
+            area.set_dock(
+                DockPlacement::Right,
+                DockLayout::tabs().panel_view(panel_handle(empty), cx),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Right, px(420.), window, cx);
+            area.set_dock_collapsible(DockPlacement::Right, false, window, cx);
+        });
+        self.right_visible = true;
+        self.sync_status_bar(cx);
+    }
+
     /// Shows the sync log, or takes it away entirely. Removing the dock rather
     /// than closing it is what keeps the 29px strip of its tab bar — and the
     /// title on it — off the screen while the log is hidden.
@@ -362,6 +475,7 @@ impl Root {
             self.dock_area.update(cx, |area, cx| {
                 area.remove_dock(DockPlacement::Bottom, window, cx)
             });
+            self.sync_status_bar(cx);
             return;
         }
         self.open_log(window, cx);
@@ -386,6 +500,7 @@ impl Root {
             // The only way out is the status bar button, so no collapse strip.
             area.set_dock_collapsible(DockPlacement::Bottom, false, window, cx);
         });
+        self.sync_status_bar(cx);
     }
 
     /// Reads the current month of every book whose auto-update is due.
@@ -1072,6 +1187,100 @@ impl Root {
             .collect()
     }
 
+    /// ⌘K: every company, every tab, and the app's few actions behind one
+    /// search box, so a company far down the sidebar is two keys away.
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let mut commands = Vec::new();
+        let mut items = Vec::new();
+
+        for group in self.workspace.groups() {
+            let company = &group.company;
+            let mut kinds = CompanyItemKind::INVOICES.to_vec();
+            kinds.push(CompanyItemKind::Documents);
+            for kind in kinds {
+                let tab = WorkspaceTab::new(company.id.clone(), company.name.clone(), kind);
+                items.push(CommandItem::new().label(format!("{} · {kind}", company.name)));
+                commands.push(PaletteCommand::Open(tab));
+            }
+        }
+        items.push(CommandItem::new().label("Thêm công ty…"));
+        commands.push(PaletteCommand::AddCompany);
+        items.push(CommandItem::new().label("Mở tệp XML…"));
+        commands.push(PaletteCommand::OpenXml);
+        items.push(CommandItem::new().label("Hiện/ẩn nhật ký tải"));
+        commands.push(PaletteCommand::ToggleLog);
+        if let Some(InFront::List(tab)) = &self.in_front {
+            items.push(CommandItem::new().label("Xuất Excel…"));
+            commands.push(PaletteCommand::Export(tab.clone()));
+        }
+
+        let commands = Rc::new(commands);
+        let root = cx.weak_entity();
+        let focus_state = state.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let items = items.clone();
+            let state = state.clone();
+            let commands = commands.clone();
+            let root = root.clone();
+            alert
+                .title("Bảng lệnh")
+                .width(px(520.))
+                .ok_text("Đóng")
+                .content(move |content, _, _| {
+                    let items = items.clone();
+                    let commands = commands.clone();
+                    let root = root.clone();
+                    content.child(
+                        Command::new(&state)
+                            .items(items)
+                            .placeholder("Tìm công ty, tab hoặc lệnh…")
+                            .max_h(px(360.))
+                            .on_confirm(move |index, window, cx| {
+                                let Some(command) = commands.get(index.row).cloned() else {
+                                    return;
+                                };
+                                root.update(cx, |root, cx| {
+                                    root.run_palette_command(command, window, cx)
+                                })
+                                .ok();
+                                window.close_dialog(cx);
+                            }),
+                    )
+                })
+        });
+        // The dialog takes the focus for itself; the palette's field is what the
+        // user is going to type into.
+        window.defer(cx, move |window, cx| {
+            focus_state.update(cx, |state, cx| state.focus(window, cx));
+        });
+    }
+
+    fn run_palette_command(
+        &mut self,
+        command: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            PaletteCommand::Open(tab) => self.open_or_select_tab(tab, window, cx),
+            PaletteCommand::AddCompany => self.add_company(window, cx),
+            PaletteCommand::OpenXml => self.open_xml_standalone(window, cx),
+            PaletteCommand::ToggleLog => self.toggle_log(window, cx),
+            PaletteCommand::Export(tab) => self.ask_export(tab, window, cx),
+        }
+    }
+
+    /// ⌘F: the search box of the list in front.
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(InFront::List(tab)) = self.in_front.clone() else {
+            return;
+        };
+        if let Some(panel) = self.open_panels.get(&tab) {
+            panel.update(cx, |panel, cx| panel.focus_search(window, cx));
+        }
+    }
+
     /// Opens the company dialog for a brand-new company.
     fn add_company(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.open_company_settings(Company::new("", ""), true, cx);
@@ -1083,11 +1292,202 @@ impl Root {
         self.open_company_settings(company, false, cx);
     }
 
-    fn open_company_settings(&mut self, company: Company, is_new: bool, cx: &mut Context<Self>) {
-        let root = cx.entity();
-        let opened = open_company_window(company, is_new, cx, move |company, cx| {
-            root.update(cx, |root, cx| root.save_company(company, cx));
+    /// Drops the company and every tab that belonged to it, so nothing on
+    /// screen keeps offering rows the store no longer has.
+    fn remove_company(&mut self, company_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.workspace.delete_company(company_id) {
+            self.sync_error = Some(format!("Không xóa được công ty: {error}"));
+            cx.notify();
+            return;
+        }
+
+        // Removal is deferred: the close events it raises update this Root, and
+        // running them inside this update would borrow it twice. The handlers
+        // drop the tabs from the maps and the history as each one closes.
+        let books: Vec<_> = self
+            .open_panels
+            .iter()
+            .filter(|(tab, _)| tab.company_id == company_id)
+            .map(|(_, panel)| panel.clone())
+            .collect();
+        for panel in books {
+            self.defer_remove_panel(panel, window, cx);
+        }
+
+        let details: Vec<_> = self
+            .detail_tabs
+            .values()
+            .filter(|panel| panel.read(cx).invoice().company_id == company_id)
+            .cloned()
+            .collect();
+        for panel in details {
+            self.defer_remove_panel(panel, window, cx);
+        }
+
+        if matches!(&self.in_front, Some(InFront::List(tab)) if tab.company_id == company_id)
+            || matches!(&self.in_front, Some(InFront::Detail(detail)) if detail.invoice.company_id == company_id)
+        {
+            self.in_front = None;
+        }
+        self.refresh_explorer(None, cx);
+        cx.notify();
+    }
+
+    /// Removes one center tab by its entity id, whatever kind it is. The
+    /// removal is deferred: the close event it raises updates this same Root, and
+    /// running that inside the click's own update would borrow it twice.
+    fn close_panel_entity(
+        &mut self,
+        id: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self
+            .open_panels
+            .values()
+            .find(|panel| panel.entity_id() == id)
+            .cloned()
+        {
+            self.defer_remove_panel(panel, window, cx);
+            return;
+        }
+        if let Some(panel) = self
+            .detail_tabs
+            .values()
+            .find(|panel| panel.entity_id() == id)
+            .cloned()
+        {
+            self.defer_remove_panel(panel, window, cx);
+        }
+    }
+
+    /// Closes every tab except `keep`, the way a browser's "close other tabs"
+    /// does. Only center tabs: the explorer and the log dock are not tabs the
+    /// user opened.
+    fn close_other_panels(
+        &mut self,
+        keep: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let books: Vec<_> = self
+            .open_panels
+            .values()
+            .filter(|panel| panel.entity_id() != keep)
+            .cloned()
+            .collect();
+        let details: Vec<_> = self
+            .detail_tabs
+            .values()
+            .filter(|panel| panel.entity_id() != keep)
+            .cloned()
+            .collect();
+        for panel in books {
+            self.defer_remove_panel(panel, window, cx);
+        }
+        for panel in details {
+            self.defer_remove_panel(panel, window, cx);
+        }
+    }
+
+    fn defer_remove_panel<P: Panel>(
+        &self,
+        panel: Entity<P>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let area = self.dock_area.clone();
+        window.defer(cx, move |window, cx| {
+            area.update(cx, |area, cx| area.remove_panel(panel, window, cx));
         });
+    }
+
+    /// ⌘1…⌘9: the nth tab in the center dock, ⌘9 the last one. Order is the tab
+    /// bar's, not the path the user took to get there.
+    fn select_tab_number(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<PanelId> = self.center_panel_ids(cx);
+        let Some(ix) = tab_index_for(number, ids.len()) else {
+            return;
+        };
+        let id = ids[ix];
+        self.dock_area
+            .update(cx, |area, cx| area.select_panel(id, window, cx));
+        self.focus_panel(id, window, cx);
+    }
+
+    /// Ctrl-Tab / Ctrl-Shift-Tab: the next or previous tab, wrapping.
+    fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<PanelId> = self.center_panel_ids(cx);
+        if ids.is_empty() {
+            return;
+        }
+        let current = self
+            .in_front_entity_id()
+            .map(PanelId::from)
+            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+            .unwrap_or(0);
+        let id = ids[cycled_index(current, step, ids.len())];
+        self.dock_area
+            .update(cx, |area, cx| area.select_panel(id, window, cx));
+        self.focus_panel(id, window, cx);
+    }
+
+    fn center_panel_ids(&self, cx: &App) -> Vec<PanelId> {
+        self.dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .map(|tree| tree.panels().collect())
+            .unwrap_or_default()
+    }
+
+    fn in_front_entity_id(&self) -> Option<gpui::EntityId> {
+        match &self.in_front {
+            Some(InFront::List(tab)) => self.open_panels.get(tab).map(|panel| panel.entity_id()),
+            Some(InFront::Detail(detail)) => self
+                .detail_tabs
+                .get(&detail.invoice.id)
+                .map(|panel| panel.entity_id()),
+            None => None,
+        }
+    }
+
+    fn focus_panel(&self, id: PanelId, window: &mut Window, cx: &mut App) {
+        if let Some(view) = self.dock_area.read(cx).panel(id) {
+            view.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    /// ⌘W: closes the tab in front.
+    fn close_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.in_front_entity_id() else {
+            return;
+        };
+        self.close_panel_entity(id, window, cx);
+    }
+
+    fn open_company_settings(&mut self, company: Company, is_new: bool, cx: &mut Context<Self>) {
+        let root = cx.weak_entity();
+        let root_for_delete = root.clone();
+        let window = self.window_handle;
+        let opened = open_company_window(
+            company,
+            is_new,
+            cx,
+            move |company, cx| {
+                root.update(cx, |root, cx| root.save_company(company, cx))
+                    .ok();
+            },
+            move |company_id, cx| {
+                // The panels to close live in this window, not in the settings
+                // one the click came from, so the removal runs here.
+                cx.update_window(window, |_, window, cx| {
+                    root_for_delete
+                        .update(cx, |root, cx| root.remove_company(company_id, window, cx))
+                        .ok();
+                })
+                .ok();
+            },
+        );
         // A window that cannot open must say so: an ignored Result is a click
         // that does nothing.
         if let Err(error) = opened {
@@ -1258,6 +1658,7 @@ impl Root {
                     invoice,
                     Some((preview.detail, preview.detail_json)),
                     Some(pending),
+                    DockPlacement::Center,
                     window,
                     cx,
                 );
@@ -1439,6 +1840,7 @@ impl Root {
         self.in_front = Some(front.clone());
         self.remember_front(front);
         cx.notify();
+        let right_open = self.dock_area.read(cx).has_dock(DockPlacement::Right);
         if let Some(panel) = self.detail_tabs.get(&invoice.id).cloned()
             && self
                 .dock_area
@@ -1446,16 +1848,54 @@ impl Root {
                 .panel(PanelId::from(panel.entity_id()))
                 .is_some()
         {
-            self.dock_area.update(cx, |area, cx| {
-                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
-            });
-            return;
+            let in_right = self
+                .right_detail
+                .as_ref()
+                .is_some_and(|right| right.entity_id() == panel.entity_id());
+            if in_right == right_open {
+                self.dock_area.update(cx, |area, cx| {
+                    area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+                });
+                return;
+            }
+            // The same invoice is open where the user no longer wants it: move
+            // the reading, not a second copy, into the right dock.
+            if right_open {
+                self.defer_remove_panel(panel, window, cx);
+            }
         }
 
+        if right_open {
+            // The list stays on screen; only the right dock's content changes.
+            if let Some(empty) = self.right_empty.take() {
+                self.defer_remove_panel(empty, window, cx);
+            }
+            if let Some(old) = self.right_detail.take() {
+                self.defer_remove_panel(old, window, cx);
+            }
+        }
+        let loaded = self.detail_for(&invoice, cx);
+        let placement = if right_open {
+            DockPlacement::Right
+        } else {
+            DockPlacement::Center
+        };
+        self.open_detail_panel(target, invoice, loaded, None, placement, window, cx);
+    }
+
+    /// The stored detail of one invoice, read on its own when the store does not
+    /// have it yet. Both placements use this, so a row clicked into the right
+    /// dock behaves exactly like one clicked into a tab.
+    fn detail_for(
+        &mut self,
+        invoice: &Invoice,
+        cx: &mut Context<Self>,
+    ) -> Option<(InvoiceDetail, String)> {
         let detail_json = self.workspace.invoice_detail(&invoice.id).ok().flatten();
         let detail = detail_json.as_deref().and_then(InvoiceDetail::from_json);
-        let needs_read = detail.is_none();
-        if needs_read && let Some(company) = self.workspace.company(&invoice.company_id).cloned() {
+        if detail.is_none()
+            && let Some(company) = self.workspace.company(&invoice.company_id).cloned()
+        {
             // The detail endpoint identifies an invoice by its day, so the one
             // invoice the tab needs is read on its own; the rest of the day stays
             // queued.
@@ -1469,8 +1909,7 @@ impl Root {
                 cx,
             );
         }
-        let loaded = detail.zip(detail_json);
-        self.open_detail_panel(target, invoice, loaded, None, window, cx);
+        detail.zip(detail_json)
     }
 
     /// Adds a detail tab: the invoice, its parsed detail when there is one, and
@@ -1484,6 +1923,7 @@ impl Root {
         invoice: Invoice,
         loaded: Option<(InvoiceDetail, String)>,
         pending: Option<PendingImport>,
+        placement: DockPlacement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1536,14 +1976,41 @@ impl Root {
         });
         // The tab's reload: one invoice read again, then the panel is handed
         // what the store now holds — or why the portal refused.
-        let sub_reload = cx.subscribe(&panel, |root, _, event: &DetailReloadRequested, cx| {
-            root.reload_detail(event.0.clone(), cx);
-        });
+        let sub_reload = cx.subscribe_in(
+            &panel,
+            window,
+            |root, _, event: &DetailReloadRequested, window, cx| {
+                root.reload_detail(event.0.clone(), window, cx);
+            },
+        );
         let sub = cx.subscribe_in(
             &panel,
             window,
-            |root, _, event: &DetailClosed, window, cx| {
-                root.detail_tabs.remove(&event.0);
+            |root, emitter, event: &DetailClosed, window, cx| {
+                // A panel replaced by a new one for the same invoice closes after
+                // the new one is in place; only the entry that still points at
+                // the closing panel may go.
+                if root
+                    .detail_tabs
+                    .get(&event.0)
+                    .is_some_and(|panel| panel.entity_id() == emitter.entity_id())
+                {
+                    root.detail_tabs.remove(&event.0);
+                }
+                // The right dock is a placement, not a second kind of tab: when
+                // its detail goes, the placeholder comes back so the dock is not
+                // a blank strip the user cannot explain.
+                if root
+                    .right_detail
+                    .as_ref()
+                    .is_some_and(|panel| panel.entity_id() == emitter.entity_id())
+                {
+                    root.right_detail = None;
+                    let root_entity = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        root_entity.update(cx, |root, cx| root.show_right_empty(window, cx));
+                    });
+                }
                 let was_front = matches!(
                     &root.in_front,
                     Some(InFront::Detail(detail)) if detail.invoice.id == event.0
@@ -1586,22 +2053,36 @@ impl Root {
             }
             cx.notify();
         });
+        let sub_close = cx.subscribe_in(
+            &panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseTabRequested, window, cx| {
+                root.close_panel_entity(emitter.entity_id(), window, cx);
+            },
+        );
+        let sub_close_others = cx.subscribe_in(
+            &panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseOtherTabsRequested, window, cx| {
+                root.close_other_panels(emitter.entity_id(), window, cx);
+            },
+        );
         self._subscriptions.push(sub);
+        self._subscriptions.push(sub_close);
+        self._subscriptions.push(sub_close_others);
         self._subscriptions.push(sub_activated);
         self._subscriptions.push(sub_reload);
         self._subscriptions.push(sub_imported);
 
         self.detail_tabs.insert(invoice.id.clone(), panel.clone());
+        if placement == DockPlacement::Right {
+            self.right_detail = Some(panel.clone());
+        }
         // One tab per invoice, in the list's own tab group: a full-width read,
-        // still draggable or splittable by hand when that is wanted.
+        // still draggable or splittable by hand when that is wanted. In the right
+        // dock it is the one view beside the list instead.
         self.dock_area.update(cx, |area, cx| {
-            area.add_panel_view(
-                panel_handle(panel.clone()),
-                DockPlacement::Center,
-                None,
-                window,
-                cx,
-            );
+            area.add_panel_view(panel_handle(panel.clone()), placement, None, window, cx);
         });
     }
 
@@ -1632,14 +2113,29 @@ impl Root {
     }
 
     /// A detail tab's reload: one invoice's detail read again from the portal on
-    /// a background thread, then the tab is handed what the store now holds.
-    fn reload_detail(&mut self, invoice: Invoice, cx: &mut Context<Self>) {
+    /// a background thread, then the tab is handed what the store now holds. The
+    /// queue opens itself and gets a line, because a reload is a read and the
+    /// line is where its outcome stays.
+    fn reload_detail(&mut self, invoice: Invoice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(company) = self.workspace.company(&invoice.company_id).cloned() else {
             return;
         };
         let Some(panel) = self.detail_tabs.get(&invoice.id).cloned() else {
             return;
         };
+        self.open_log(window, cx);
+        let day = DateRange::new(invoice.issued_on, invoice.issued_on);
+        let mut entry = self.log_entry(
+            &company,
+            invoice.side,
+            day,
+            LogState::Running,
+            "đang tải lại chi tiết".to_string(),
+            cx,
+        );
+        entry.what = format!("Tải lại {}", crate::ui::detail_panel::tab_label(&invoice));
+        let log_id = self.push_log(entry, cx);
+
         let sync = self.invoice_sync.clone();
         cx.spawn(async move |root, cx| {
             let request = {
@@ -1652,14 +2148,30 @@ impl Root {
             root.update(cx, |root, cx| {
                 let stored = root.workspace.invoice_detail(&invoice.id).ok().flatten();
                 let detail = stored.as_deref().and_then(InvoiceDetail::from_json);
-                panel.update(cx, |panel, cx| match (result, detail) {
-                    (Ok(()), Some(detail)) => panel.set_detail(detail, stored, cx),
+                match (result, detail) {
+                    (Ok(()), Some(detail)) => {
+                        panel.update(cx, |panel, cx| panel.set_detail(detail, stored, cx));
+                        root.update_log(
+                            log_id,
+                            LogState::Done,
+                            "đã cập nhật chi tiết".to_string(),
+                            None,
+                            cx,
+                        );
+                    }
                     // The portal answered but nothing was stored: say so instead
                     // of leaving the spinner up.
-                    (Ok(()), None) => panel
-                        .set_error("Không đọc được chi tiết hóa đơn từ máy chủ".to_string(), cx),
-                    (Err(error), _) => panel.set_error(error.to_string(), cx),
-                });
+                    (Ok(()), None) => {
+                        let message = "Không đọc được chi tiết hóa đơn từ máy chủ".to_string();
+                        panel.update(cx, |panel, cx| panel.set_error(message.clone(), cx));
+                        root.update_log(log_id, LogState::Failed, message, None, cx);
+                    }
+                    (Err(error), _) => {
+                        let message = error.to_string();
+                        panel.update(cx, |panel, cx| panel.set_error(message.clone(), cx));
+                        root.update_log(log_id, LogState::Failed, message, None, cx);
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -1763,6 +2275,22 @@ impl Root {
                 }
             },
         );
+        let sub_close = cx.subscribe_in(
+            panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseTabRequested, window, cx| {
+                root.close_panel_entity(emitter.entity_id(), window, cx);
+            },
+        );
+        let sub_close_others = cx.subscribe_in(
+            panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseOtherTabsRequested, window, cx| {
+                root.close_other_panels(emitter.entity_id(), window, cx);
+            },
+        );
+        self._subscriptions.push(sub_close);
+        self._subscriptions.push(sub_close_others);
         self._subscriptions.push(sub_activated);
         self._subscriptions.push(sub_closed);
         self._subscriptions.push(sub_filter);
@@ -1905,6 +2433,24 @@ fn same_tab(a: &InFront, b: &InFront) -> bool {
     }
 }
 
+/// Which center tab ⌘1…⌘9 selects. ⌘9 is the last tab, and a number larger than
+/// the bar is clamped, so a small set of tabs still answers every digit.
+fn tab_index_for(number: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(if number >= 9 {
+        len - 1
+    } else {
+        (number - 1).min(len - 1)
+    })
+}
+
+/// The index `step` tabs after `current`, wrapping at both ends.
+fn cycled_index(current: usize, step: isize, len: usize) -> usize {
+    (current as isize + step).rem_euclid(len as isize) as usize
+}
+
 /// A file-name-safe form of a company name.
 fn slug(name: &str) -> String {
     let cleaned: String = name
@@ -2030,18 +2576,33 @@ impl Root {
             // file — so this is here, not in the bottom bar: the bottom bar is for
             // switches and status.
             .child(
-                h_flex().flex_shrink_0().gap_1().items_center().child(
-                    Button::new("title-open-xml")
-                        .xsmall()
-                        .with_variant(ButtonVariant::Ghost)
-                        .icon(IconName::FileText)
-                        .label("Mở tệp")
-                        .tooltip("Mở tệp XML hóa đơn  ⌘O")
-                        .accessibility_label("Mở tệp XML hóa đơn")
-                        .on_click(
-                            cx.listener(|root, _, window, cx| root.open_xml_standalone(window, cx)),
-                        ),
-                ),
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("title-command-palette")
+                            .xsmall()
+                            .with_variant(ButtonVariant::Ghost)
+                            .icon(IconName::Search)
+                            .tooltip("Bảng lệnh: mở công ty, tab hoặc thao tác  ⌘K")
+                            .accessibility_label("Bảng lệnh")
+                            .on_click(cx.listener(|root, _, window, cx| {
+                                root.open_command_palette(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("title-open-xml")
+                            .xsmall()
+                            .with_variant(ButtonVariant::Ghost)
+                            .icon(IconName::FileText)
+                            .label("Mở tệp")
+                            .tooltip("Mở tệp XML hóa đơn  ⌘O")
+                            .accessibility_label("Mở tệp XML hóa đơn")
+                            .on_click(cx.listener(|root, _, window, cx| {
+                                root.open_xml_standalone(window, cx)
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -2060,6 +2621,36 @@ impl Render for Root {
                     root.open_xml_standalone(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|root, _: &FocusSearch, window, cx| root.focus_search(window, cx)),
+            )
+            .on_action(cx.listener(|root, _: &OpenCommandPalette, window, cx| {
+                root.open_command_palette(window, cx)
+            }))
+            // Browser-style tab keys: ⌘1…⌘9, ⌘W, and Ctrl-Tab / Ctrl-Shift-Tab
+            // to walk the bar. Handled on the root because a text input has no
+            // use for a platform-number or platform-W chord.
+            .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.modifiers.platform
+                    && let Some(digit) = keystroke.key.chars().next().and_then(|c| c.to_digit(10))
+                    && keystroke.key.len() == 1
+                    && (1..=9).contains(&digit)
+                {
+                    root.select_tab_number(digit as usize, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if keystroke.modifiers.platform && keystroke.key == "w" {
+                    root.close_front(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if keystroke.modifiers.control && keystroke.key == "tab" {
+                    root.cycle_tab(if keystroke.modifiers.shift { -1 } else { 1 }, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(title_bar)
             .children(self.workspace.error().map(|error| {
                 h_flex()
@@ -2163,7 +2754,23 @@ mod tests {
     // `#[gpui_kit::test]` expansion would then resolve back to.
     use std::sync::Arc;
 
-    use super::{InFront, Job, Root};
+    use super::{InFront, Job, Root, cycled_index, tab_index_for};
+
+    #[test]
+    fn cmd_digits_pick_a_tab_and_cmd_9_is_the_last_one() {
+        assert_eq!(tab_index_for(1, 3), Some(0));
+        assert_eq!(tab_index_for(3, 3), Some(2));
+        assert_eq!(tab_index_for(9, 3), Some(2), "⌘9 is the last tab");
+        assert_eq!(tab_index_for(5, 3), Some(2), "out of range clamps");
+        assert_eq!(tab_index_for(1, 0), None);
+    }
+
+    #[test]
+    fn cycling_tabs_wraps_at_both_ends() {
+        assert_eq!(cycled_index(0, -1, 3), 2);
+        assert_eq!(cycled_index(2, 1, 3), 0);
+        assert_eq!(cycled_index(1, 1, 3), 2);
+    }
 
     /// The file store beside a test's database, emptied first.
     fn kta_files(db: &std::path::Path) -> crate::infrastructure::FileStore {
@@ -2186,7 +2793,7 @@ mod tests {
     use crate::ui::sync_log::{LogAction, LogActionRequested, LogEntry, LogState};
     use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
     use gpui_kit::TestAppContext;
-    use gpui_kit::component::dock::DockPlacement;
+    use gpui_kit::component::dock::{DockPlacement, PanelId};
     use std::collections::VecDeque;
 
     /// A repository that answers everything with fixed data and counts reads.
@@ -2206,6 +2813,9 @@ mod tests {
         }
         fn save(&self, company: Company) -> RepositoryResult<Company> {
             Ok(company)
+        }
+        fn delete(&self, _: &str) -> RepositoryResult<()> {
+            Ok(())
         }
     }
 
@@ -2658,6 +3268,9 @@ mod tests {
             }
             fn save(&self, company: Company) -> RepositoryResult<Company> {
                 Ok(company)
+            }
+            fn delete(&self, _: &str) -> RepositoryResult<()> {
+                Ok(())
             }
         }
         impl InvoiceRepository for Failing {
@@ -3848,6 +4461,42 @@ mod tests {
         );
     }
 
+    /// The footer switches say which docks are on, not just what a click does.
+    #[gpui_kit::test]
+    fn the_status_bar_switches_show_which_docks_are_open(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+
+        window
+            .update(cx, |root, window, cx| {
+                let panels = |root: &Root, cx: &gpui_kit::App| root.status_bar.read(cx).panels();
+                assert!(panels(root, cx).explorer, "the sidebar starts open");
+                assert!(!panels(root, cx).history);
+                assert!(!panels(root, cx).right);
+
+                root.toggle_log(window, cx);
+                assert!(panels(root, cx).history, "the log opens: its icon is on");
+
+                root.toggle_right_panel(window, cx);
+                assert!(
+                    panels(root, cx).right,
+                    "the right panel opens: its icon is on"
+                );
+
+                root.toggle_right_panel(window, cx);
+                assert!(!panels(root, cx).right, "and turns off with the click");
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
     /// The header's buttons used to be pushed off the right edge once the note
     /// got long, which is why `Hủy` was invisible. Draw a busy tab with a long
     /// company name and assert the buttons are inside the window.
@@ -4219,6 +4868,87 @@ mod tests {
 
     /// Double-clicking a row shows the invoice's stored detail on the right,
     /// without asking the portal for anything.
+    /// Reloading a detail is a read: the queue opens and says so.
+    #[gpui_kit::test]
+    fn a_detail_reload_opens_the_log_with_a_line(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+
+        window
+            .update(cx, |root, window, cx| {
+                let invoice = invoice();
+                root.show_detail(invoices_tab(), invoice.clone(), window, cx);
+                let panel = root
+                    .detail_tabs
+                    .get(&invoice.id)
+                    .cloned()
+                    .expect("the detail tab opened");
+                panel.update(cx, |_, cx| {
+                    cx.emit(crate::ui::detail_panel::DetailReloadRequested(
+                        invoice.clone(),
+                    ))
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, cx| {
+                assert!(
+                    root.dock_area.read(cx).has_dock(DockPlacement::Bottom),
+                    "the reload opens Nhật ký"
+                );
+                let line = root.log.first().expect("one line for the reload");
+                assert!(line.what.starts_with("Tải lại"), "{}", line.what);
+            })
+            .unwrap();
+    }
+
+    /// With the right dock open, a row lands beside the list instead of in a
+    /// new center tab; closing the dock keeps the old behavior.
+    #[gpui_kit::test]
+    fn a_row_opens_in_the_right_dock_while_it_is_open(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+
+        window
+            .update(cx, |root, window, cx| {
+                root.toggle_right_panel(window, cx);
+                assert!(root.dock_area.read(cx).has_dock(DockPlacement::Right));
+                assert!(root.right_empty.is_some(), "it opens on the empty state");
+
+                root.show_detail(invoices_tab(), invoice(), window, cx);
+                let panel = root.right_detail.clone().expect("in the right dock");
+                assert!(
+                    root.dock_area
+                        .read(cx)
+                        .panel(PanelId::from(panel.entity_id()))
+                        .is_some()
+                );
+                assert!(
+                    !root
+                        .center_panel_ids(cx)
+                        .contains(&PanelId::from(panel.entity_id())),
+                    "the list stays in the center"
+                );
+            })
+            .unwrap();
+    }
+
     #[gpui_kit::test]
     fn opening_a_row_shows_its_stored_detail(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join(format!("kta-detail-{}.db", std::process::id()));

@@ -102,7 +102,7 @@ fn tree_items(
             .child(invoices)
             .child(TreeItem::new(
                 documents_id,
-                format!("Documents ({})", company.document_count),
+                format!("Chứng từ ({})", company.document_count),
             ))
         })
         .collect()
@@ -285,20 +285,22 @@ impl Render for ExplorerPanel {
                                     let label = format!("Sửa thông tin {}", company.name);
                                     let company_clicked = company.clone();
                                     row.child(div().flex_1()).child(
-                                        Button::new(format!("edit-company-{}", company.id))
-                                            .xsmall()
-                                            .with_variant(ButtonVariant::Ghost)
-                                            .icon(IconName::Settings)
-                                            .tooltip("Tên, mật khẩu máy chủ, tự động đồng bộ")
-                                            .accessibility_label(label)
-                                            .on_click(move |_, _, cx| {
-                                                panel.update(cx, |_, cx| {
-                                                    cx.emit(EditCompanyRequested(
-                                                        company_clicked.clone(),
-                                                    ))
-                                                })
-                                            }),
-                                    )
+                                    Button::new(format!("edit-company-{}", company.id))
+                                        .xsmall()
+                                        .with_variant(ButtonVariant::Ghost)
+                                        .icon(IconName::Settings)
+                                        .tooltip(
+                                            "Tên, tài khoản, tệp và lịch tải dữ liệu của công ty",
+                                        )
+                                        .accessibility_label(label)
+                                        .on_click(move |_, _, cx| {
+                                            panel.update(cx, |_, cx| {
+                                                cx.emit(EditCompanyRequested(
+                                                    company_clicked.clone(),
+                                                ))
+                                            })
+                                        }),
+                                )
                                 }),
                         )
                 },
@@ -396,7 +398,7 @@ mod tests {
         assert_eq!(invoices.children.len(), 2, "the two books, not one table");
         assert_eq!(invoices.children[0].label, "Hóa đơn Bán ra (12)");
         assert_eq!(invoices.children[1].label, "Hóa đơn Mua vào (34)");
-        assert_eq!(company.children[1].label, "Documents (5)");
+        assert_eq!(company.children[1].label, "Chứng từ (5)");
 
         // Each book opens its own tab; the folders above them open none.
         let sold = WorkspaceTab::new("c1", "Acme", CompanyItemKind::Invoices(InvoiceSide::Sold));

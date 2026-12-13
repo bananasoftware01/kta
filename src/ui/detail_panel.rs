@@ -1063,19 +1063,28 @@ impl BasePanel for InvoiceDetailPanel {
 impl Panel for InvoiceDetailPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        h_flex()
-            .gap_1p5()
-            .items_center()
-            .child(
-                Icon::new(IconName::FileText)
-                    .small()
-                    .text_color(theme.primary),
-            )
-            .child(tab_label(&self.invoice))
-    }
-
-    fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some(tab_label(&self.invoice).into())
+        let panel = cx.entity();
+        let close_panel = panel.clone();
+        crate::ui::tab_menu::tab_menu(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Icon::new(IconName::FileText)
+                        .small()
+                        .text_color(theme.primary),
+                )
+                .child(tab_label(&self.invoice)),
+            format!("tab-menu-{:?}", cx.entity_id()),
+            move |cx| {
+                close_panel.update(cx, |_, cx| cx.emit(crate::ui::tab_menu::CloseTabRequested))
+            },
+            move |cx| {
+                panel.update(cx, |_, cx| {
+                    cx.emit(crate::ui::tab_menu::CloseOtherTabsRequested)
+                })
+            },
+        )
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -1092,6 +1101,8 @@ impl EventEmitter<DetailClosed> for InvoiceDetailPanel {}
 impl EventEmitter<DetailReloadRequested> for InvoiceDetailPanel {}
 impl EventEmitter<XmlImported> for InvoiceDetailPanel {}
 impl EventEmitter<DetailActivated> for InvoiceDetailPanel {}
+impl EventEmitter<crate::ui::tab_menu::CloseTabRequested> for InvoiceDetailPanel {}
+impl EventEmitter<crate::ui::tab_menu::CloseOtherTabsRequested> for InvoiceDetailPanel {}
 
 /// How one invoice is named in a tab and in the breadcrumb: the number a user
 /// reads out, and the ký hiệu that tells two invoices of one number apart.

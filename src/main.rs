@@ -18,7 +18,11 @@ fn main() {
         // there is no dock/menu handler that could reopen one, so a windowless
         // process would be stuck: quit when the last window goes.
         // The same action as the title bar's `Mở tệp`, and the only global one.
-        cx.bind_keys([KeyBinding::new("cmd-o", kta::ui::root::OpenXmlFile, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-o", kta::ui::root::OpenXmlFile, None),
+            KeyBinding::new("cmd-k", kta::ui::root::OpenCommandPalette, None),
+            KeyBinding::new("cmd-f", kta::ui::root::FocusSearch, None),
+        ]);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

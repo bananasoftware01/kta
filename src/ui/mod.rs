@@ -10,8 +10,10 @@ pub mod official;
 pub mod progress;
 pub mod reveal;
 pub mod root;
+pub mod side_panel;
 pub mod status_bar;
 pub mod sync_log;
+pub mod tab_menu;
 pub mod theme;
 pub mod webview;
 

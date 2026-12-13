@@ -2,9 +2,24 @@ use std::rc::Rc;
 
 use crate::domain::{Document, DocumentStatus};
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+/// Orders `data` by one column key, the way the header click asked.
+fn sort_documents(data: &mut [Document], key: &str, descending: bool) {
+    data.sort_by(|a, b| {
+        let order = match key {
+            "title" => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            "doc_type" => a.doc_type.as_str().cmp(b.doc_type.as_str()),
+            "created_at" => a.created_at.cmp(&b.created_at),
+            "file_size" => a.file_size_kb.cmp(&b.file_size_kb),
+            "status" => a.status.as_str().cmp(b.status.as_str()),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if descending { order.reverse() } else { order }
+    });
+}
 
 pub struct DocumentTableDelegate {
     data: Rc<[Document]>,
@@ -16,11 +31,13 @@ impl DocumentTableDelegate {
         Self {
             data: data.into(),
             columns: vec![
-                Column::new("title", "Document Name").width(280.),
-                Column::new("doc_type", "Type").width(150.),
-                Column::new("created_at", "Date").width(120.),
-                Column::new("file_size", "Size").width(100.),
-                Column::new("status", "Status").width(130.),
+                Column::new("title", "Tên chứng từ").width(280.).sortable(),
+                Column::new("doc_type", "Loại").width(150.).sortable(),
+                Column::new("created_at", "Ngày").width(120.).sortable(),
+                Column::new("file_size", "Dung lượng")
+                    .width(100.)
+                    .sortable(),
+                Column::new("status", "Trạng thái").width(130.).sortable(),
             ],
         }
     }
@@ -45,6 +62,30 @@ impl TableDelegate for DocumentTableDelegate {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         self.columns[col_ix].clone()
+    }
+
+    /// All documents are already loaded, so the order is applied in place.
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        let Some(column) = self.columns.get(col_ix) else {
+            return;
+        };
+        let data = Rc::make_mut(&mut self.data);
+        match sort {
+            // The third click means "back to the table's own order": the newest
+            // first, not ascending by the column the user left.
+            ColumnSort::Default => sort_documents(data, "created_at", true),
+            other => sort_documents(
+                data,
+                column.key.as_ref(),
+                matches!(other, ColumnSort::Descending),
+            ),
+        }
     }
 
     fn render_td(
@@ -110,6 +151,21 @@ mod tests {
             file_size_kb,
             status: DocumentStatus::Active,
         }
+    }
+
+    #[test]
+    fn a_column_click_orders_the_documents_both_ways() {
+        let mut rows = vec![document(245), document(120), document(365)];
+        super::sort_documents(&mut rows, "file_size", true);
+        assert_eq!(
+            rows.iter().map(|row| row.file_size_kb).collect::<Vec<_>>(),
+            vec![365, 245, 120]
+        );
+        super::sort_documents(&mut rows, "file_size", false);
+        assert_eq!(
+            rows.iter().map(|row| row.file_size_kb).collect::<Vec<_>>(),
+            vec![120, 245, 365]
+        );
     }
 
     #[test]

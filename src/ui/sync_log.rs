@@ -59,6 +59,9 @@ pub enum LogAction {
 /// A row's control was clicked.
 pub struct LogActionRequested(pub LogAction);
 
+/// The panel's own close button: the dock takes the log away.
+pub struct LogCloseRequested;
+
 /// One line of the log: one read of one range, or one detail pass.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogEntry {
@@ -332,7 +335,20 @@ impl Render for SyncLogPanel {
                 .into_any_element()
         };
 
-        v_flex().size_full().bg(theme.background).child(body)
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            // The dock's tab has no close control (closing it would leave an
+            // empty strip), so the panel offers it.
+            .child(h_flex().w_full().justify_end().px_2().pt_1().child(
+                Button::new("log-close")
+                    .xsmall()
+                    .with_variant(ButtonVariant::Ghost)
+                    .icon(IconName::Close)
+                    .tooltip("Đóng nhật ký")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LogCloseRequested))),
+            ))
+            .child(body)
     }
 }
 
@@ -344,3 +360,4 @@ impl Focusable for SyncLogPanel {
 
 impl EventEmitter<PanelEvent> for SyncLogPanel {}
 impl EventEmitter<LogActionRequested> for SyncLogPanel {}
+impl EventEmitter<LogCloseRequested> for SyncLogPanel {}

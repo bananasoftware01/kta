@@ -1,12 +1,12 @@
 use std::rc::Rc;
 
-use crate::application::InvoicePage;
+use crate::application::{InvoicePage, InvoiceSort, InvoiceSortKey};
 use crate::domain::{Invoice, InvoiceSide, format_vnd};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -19,6 +19,40 @@ pub struct InvoiceTableDelegate {
     /// The filter matched more rows than the store loads into the table.
     truncated: bool,
     columns: Vec<Column>,
+    sort: InvoiceSort,
+    /// The panel that owns the query: a header click re-reads the rows in the
+    /// new order instead of sorting the page that happens to be loaded.
+    on_sort: Option<Rc<dyn Fn(InvoiceSort, &mut App)>>,
+}
+
+/// The column key the store can sort by, if it sorts at all.
+fn sort_key(column: &str) -> Option<InvoiceSortKey> {
+    match column {
+        "number" => Some(InvoiceSortKey::Number),
+        "symbol" => Some(InvoiceSortKey::Symbol),
+        "issued_on" => Some(InvoiceSortKey::IssuedOn),
+        "partner" => Some(InvoiceSortKey::Partner),
+        "total" => Some(InvoiceSortKey::Total),
+        "status" => Some(InvoiceSortKey::Status),
+        _ => None,
+    }
+}
+
+/// The order a header click asks for. GPUI cycles a sortable column
+/// `Default -> Descending -> Ascending -> Default`; the third click means "back
+/// to the table's own order", not "ascending again".
+fn invoice_sort(key: InvoiceSortKey, sort: ColumnSort) -> InvoiceSort {
+    match sort {
+        ColumnSort::Descending => InvoiceSort {
+            key,
+            descending: true,
+        },
+        ColumnSort::Ascending => InvoiceSort {
+            key,
+            descending: false,
+        },
+        ColumnSort::Default => InvoiceSort::default(),
+    }
 }
 
 /// The partner column names the other party: for a purchase invoice that is the
@@ -28,6 +62,19 @@ fn partner_column(side: InvoiceSide) -> &'static str {
         InvoiceSide::Sold => "Người mua",
         InvoiceSide::Purchase => "Người bán",
     }
+}
+
+/// One invoice as plain text, for the clipboard: the line a user would retype
+/// into a message.
+fn invoice_copy_text(invoice: &Invoice) -> String {
+    format!(
+        "{} · {} · {} · {} · {}",
+        invoice.number,
+        invoice.symbol,
+        invoice.issued_on.format("%d/%m/%Y"),
+        invoice.partner_label(),
+        format_vnd(invoice.total_vnd)
+    )
 }
 
 /// The table's own horizontal gap, with no vertical padding: columns keep the
@@ -47,7 +94,18 @@ impl InvoiceTableDelegate {
     /// only that the partner column names the other party correctly — a purchase
     /// invoice's partner is the seller, a sold invoice's is the buyer.
     pub fn new(page: InvoicePage, side: InvoiceSide) -> Self {
-        Self {
+        Self::with_sort(page, side, InvoiceSort::default(), None)
+    }
+
+    /// The table ordered by `sort`, with header clicks reported to `on_sort` so
+    /// the query can run again.
+    pub fn with_sort(
+        page: InvoicePage,
+        side: InvoiceSide,
+        sort: InvoiceSort,
+        on_sort: Option<Rc<dyn Fn(InvoiceSort, &mut App)>>,
+    ) -> Self {
+        let mut delegate = Self {
             data: page.rows.into(),
             total: page.total,
             total_vnd: page.total_vnd,
@@ -55,25 +113,63 @@ impl InvoiceTableDelegate {
             columns: vec![
                 Column::new("number", "Số HĐ")
                     .width(100.)
+                    .sortable()
                     .paddings(column_gap()),
                 Column::new("symbol", "Ký hiệu")
                     .width(90.)
+                    .sortable()
                     .paddings(column_gap()),
                 Column::new("issued_on", "Ngày lập")
                     .width(110.)
+                    .sortable()
                     .paddings(column_gap()),
                 Column::new("partner", partner_column(side))
                     .width(320.)
+                    .sortable()
                     .paddings(column_gap()),
                 Column::new("total", "Tổng tiền")
                     .width(130.)
                     .text_right()
+                    .sortable()
                     .paddings(column_gap()),
                 Column::new("status", "Trạng thái")
                     .width(120.)
+                    .sortable()
                     .paddings(column_gap()),
             ],
+            sort,
+            on_sort,
+        };
+        delegate.show_sort();
+        delegate
+    }
+
+    /// Puts the header's sort mark on the column the rows are ordered by.
+    fn show_sort(&mut self) {
+        for column in &mut self.columns {
+            if sort_key(&column.key).is_some() {
+                column.sort = Some(if sort_key(&column.key) == Some(self.sort.key) {
+                    if self.sort.descending {
+                        ColumnSort::Descending
+                    } else {
+                        ColumnSort::Ascending
+                    }
+                } else {
+                    ColumnSort::Default
+                });
+            }
         }
+    }
+
+    /// Lets the panel hear a header click.
+    pub fn set_on_sort(&mut self, on_sort: Option<Rc<dyn Fn(InvoiceSort, &mut App)>>) {
+        self.on_sort = on_sort;
+    }
+
+    /// Orders the rows by `sort` from the next read on.
+    pub fn set_sort(&mut self, sort: InvoiceSort) {
+        self.sort = sort;
+        self.show_sort();
     }
 
     /// Rows handed to the table (virtualized, so this is not "how much the user
@@ -123,6 +219,12 @@ impl TableDelegate for InvoiceTableDelegate {
         };
         // The folder is offered whether or not the file is there: it is where
         // the original, the HTML rendition and any PDF live.
+        let copy_text = invoice_copy_text(&invoice);
+        let menu = menu.item(
+            PopupMenuItem::new("Sao chép thông tin").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()))
+            }),
+        );
         let folder_invoice = invoice.clone();
         let menu = menu.item(
             PopupMenuItem::new("Mở thư mục")
@@ -155,6 +257,29 @@ impl TableDelegate for InvoiceTableDelegate {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         self.columns[col_ix].clone()
+    }
+
+    /// A header click: take the column and direction, then let the panel run
+    /// the query again. Sorting only the loaded page would be a lie as soon as
+    /// the list is longer than one page.
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some(key) = self
+            .columns
+            .get(col_ix)
+            .and_then(|column| sort_key(&column.key))
+        else {
+            return;
+        };
+        self.sort = invoice_sort(key, sort);
+        if let Some(on_sort) = self.on_sort.clone() {
+            on_sort(self.sort, cx);
+        }
     }
 
     fn render_td(
@@ -277,8 +402,10 @@ impl TableDelegate for InvoiceTableDelegate {
 mod tests {
     // No `use super::*`: that glob pulls GPUI's `test` attribute in, which
     // shadows Rust's `#[test]`.
-    use super::{InvoicePage, InvoiceTableDelegate, partner_column};
+    use super::{InvoicePage, InvoiceTableDelegate, invoice_sort, partner_column};
+    use crate::application::{InvoiceSort, InvoiceSortKey};
     use crate::domain::{Invoice, InvoiceSide, RangeCoverage};
+    use gpui_kit::component::table::ColumnSort;
 
     fn page(rows: Vec<Invoice>, total: usize, total_vnd: u64) -> InvoicePage {
         InvoicePage {
@@ -290,6 +417,31 @@ mod tests {
             coverage: RangeCoverage::default(),
             details: crate::application::DetailCoverage::default(),
         }
+    }
+
+    /// The third click must return to the default order, not repeat ascending.
+    #[test]
+    fn a_header_click_cycles_descending_ascending_then_default() {
+        let key = InvoiceSortKey::Total;
+        assert_eq!(
+            invoice_sort(key, ColumnSort::Descending),
+            InvoiceSort {
+                key,
+                descending: true
+            }
+        );
+        assert_eq!(
+            invoice_sort(key, ColumnSort::Ascending),
+            InvoiceSort {
+                key,
+                descending: false
+            }
+        );
+        assert_eq!(
+            invoice_sort(key, ColumnSort::Default),
+            InvoiceSort::default(),
+            "third click goes back to newest first"
+        );
     }
 
     #[test]

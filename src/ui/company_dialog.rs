@@ -25,9 +25,9 @@ use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable,
+    ActiveTheme as _, Disableable as _, IconName, Sizable, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
 };
 use gpui_kit::*;
 
@@ -36,6 +36,9 @@ use crate::domain::{
 };
 
 type SaveHandler = Rc<dyn Fn(&Company, &mut App)>;
+
+/// Removes a company by id, from the window that owns the workspace.
+type DeleteHandler = Rc<dyn Fn(&str, &mut App)>;
 
 /// Writes one on/off setting, so a checkbox row stays a plain tuple.
 type SetFlag = fn(&mut CompanySettings, bool);
@@ -66,6 +69,10 @@ pub struct CompanyForm {
     invoice_password: Entity<InputState>,
     document_username: Entity<InputState>,
     document_password: Entity<InputState>,
+    /// The tax code the accounts were last filled from, so editing it moves an
+    /// untouched username along without overwriting one the user typed.
+    last_tax_code: String,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl CompanyForm {
@@ -78,10 +85,11 @@ impl CompanyForm {
             "Ví dụ: 0101248141",
             false,
         );
+        let tax_code_value = draft.settings.tax_code.clone();
         let invoice_username = text_input(
             window,
             cx,
-            draft.settings.invoices.account.username.clone(),
+            account_username(&draft.settings.invoices.account.username, &tax_code_value),
             "Tên đăng nhập",
             false,
         );
@@ -95,7 +103,7 @@ impl CompanyForm {
         let document_username = text_input(
             window,
             cx,
-            draft.settings.documents.account.username.clone(),
+            account_username(&draft.settings.documents.account.username, &tax_code_value),
             "Tên đăng nhập",
             false,
         );
@@ -107,7 +115,8 @@ impl CompanyForm {
             true,
         );
         let files_root = shown_root(&draft);
-        Self {
+        let last_tax_code = tax_code_value;
+        let mut form = Self {
             tab: 0,
             draft,
             files_root,
@@ -118,7 +127,35 @@ impl CompanyForm {
             invoice_password,
             document_username,
             document_password,
-        }
+            last_tax_code,
+            _subscriptions: Vec::new(),
+        };
+
+        // The account usually is the tax code: fill it in as the user types it,
+        // but never clobber a username that is not the old tax code.
+        let subscription = cx.subscribe_in(
+            &form.tax_code,
+            window,
+            |form, _, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let tax_code = value(&form.tax_code, cx);
+                if tax_code == form.last_tax_code {
+                    return;
+                }
+                for input in [&form.invoice_username, &form.document_username] {
+                    let current = value(input, cx);
+                    if current.is_empty() || current == form.last_tax_code {
+                        let tax_code = tax_code.clone();
+                        input.update(cx, |state, cx| state.set_value(tax_code, window, cx));
+                    }
+                }
+                form.last_tax_code = tax_code;
+            },
+        );
+        form._subscriptions.push(subscription);
+        form
     }
 
     /// What the dialog saves right now. An empty name falls back to
@@ -330,7 +367,7 @@ impl CompanyForm {
                 [
                     row(
                         "Tài khoản",
-                        "hoadondientu.gdt.gov.vn · tài khoản demo: dữ liệu mẫu",
+                        "hoadondientu.gdt.gov.vn",
                         input(&self.invoice_username, 220.),
                         muted,
                     )
@@ -529,6 +566,16 @@ impl CompanyForm {
     }
 }
 
+/// The account to show for `username`: the stored one, or the tax code, which
+/// is what most logins use.
+fn account_username(username: &str, tax_code: &str) -> String {
+    if username.trim().is_empty() {
+        tax_code.trim().to_string()
+    } else {
+        username.to_string()
+    }
+}
+
 /// A trimmed input value, so stored settings never keep stray whitespace.
 fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().trim().to_string()
@@ -662,6 +709,8 @@ fn shown_root(draft: &Company) -> String {
 struct CompanyWindow {
     form: Entity<CompanyForm>,
     on_save: SaveHandler,
+    /// `None` while adding a company: there is nothing to delete yet.
+    on_delete: Option<DeleteHandler>,
     /// The name field takes the focus once, when the window first draws.
     focused: Cell<bool>,
 }
@@ -671,6 +720,37 @@ impl CompanyWindow {
         let company = self.form.read(cx).company(cx);
         (self.on_save)(&company, cx);
         window.remove_window();
+    }
+
+    /// Asks once, then removes the company and closes this window. The
+    /// confirmation lives here, next to the settings being edited, instead of on
+    /// a row in the sidebar where a mis-click is one pixel away.
+    fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(on_delete) = self.on_delete.clone() else {
+            return;
+        };
+        let company = self.form.read(cx).company(cx);
+        let id = company.id.clone();
+        let name = company.name.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let on_delete = on_delete.clone();
+            let id = id.clone();
+            alert
+                .title(format!("Xóa công ty “{name}”?"))
+                .description(
+                    "Hóa đơn, chứng từ và chi tiết đã lưu của công ty sẽ bị xóa khỏi \
+                     cơ sở dữ liệu. Tệp XML, HTML, PDF trong thư mục vẫn được giữ lại.",
+                )
+                .confirm()
+                .ok_text("Xóa")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Hủy")
+                .on_ok(move |_, window, cx| {
+                    on_delete(&id, cx);
+                    window.remove_window();
+                    true
+                })
+        });
     }
 }
 
@@ -718,12 +798,21 @@ impl Render for CompanyWindow {
             .child(
                 h_flex()
                     .w_full()
-                    .justify_end()
                     .gap_2()
                     .px_6()
                     .py_3()
                     .border_t_1()
                     .border_color(theme.border)
+                    .children(self.on_delete.as_ref().map(|_| {
+                        Button::new("company-delete")
+                            .small()
+                            .with_variant(ButtonVariant::Danger)
+                            .icon(IconName::Delete)
+                            .label("Xóa công ty…")
+                            .tooltip("Xóa công ty này và dữ liệu đã tải về máy")
+                            .on_click(cx.listener(|window, _, win, cx| window.ask_delete(win, cx)))
+                    }))
+                    .child(div().flex_1())
                     .child(
                         Button::new("company-cancel")
                             .small()
@@ -749,6 +838,7 @@ pub fn open_company_window(
     is_new: bool,
     cx: &mut App,
     on_save: impl Fn(&Company, &mut App) + 'static,
+    on_delete: impl Fn(&str, &mut App) + 'static,
 ) -> Result<()> {
     let title = if is_new {
         "Thêm công ty"
@@ -786,6 +876,8 @@ pub fn open_company_window(
     };
 
     let on_save: SaveHandler = Rc::new(on_save);
+    // A new company has no row yet, so there is nothing to delete.
+    let on_delete: Option<DeleteHandler> = (!is_new).then(|| Rc::new(on_delete) as DeleteHandler);
     // `gpui_kit::open_window`, not `cx.open_window`: the kit puts its own window
     // `Root` around the view, which is what supplies tooltips, overlays and
     // focus coordination. Without it the settings window would look right and
@@ -795,6 +887,7 @@ pub fn open_company_window(
         cx.new(move |_| CompanyWindow {
             form,
             on_save,
+            on_delete,
             focused: Cell::new(false),
         })
     })?;
@@ -892,6 +985,36 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    /// The tax code usually is the login: a new company shows it in both
+    /// accounts instead of leaving them blank.
+    #[gpui_kit::test]
+    fn an_empty_account_starts_from_the_tax_code(cx: &mut TestAppContext) {
+        let mut draft = Company::new("", "Acme");
+        draft.settings.tax_code = " 0101248141 ".into();
+        let window = open_form(cx, draft);
+
+        window
+            .update(cx, |host, _, cx| {
+                let company = host.0.read(cx).company(cx);
+                assert_eq!(company.settings.tax_code, "0101248141");
+                assert_eq!(
+                    company.settings.invoices.account.username, "0101248141",
+                    "the login is the tax code"
+                );
+                assert_eq!(company.settings.documents.account.username, "0101248141");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_typed_username_is_kept_over_the_tax_code() {
+        assert_eq!(super::account_username("", "0101248141"), "0101248141");
+        assert_eq!(
+            super::account_username("hddt-user", "0101248141"),
+            "hddt-user"
+        );
     }
 
     #[gpui_kit::test]

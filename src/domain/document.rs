@@ -92,10 +92,10 @@ impl DocumentStatus {
 impl std::fmt::Display for DocumentStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Active => write!(f, "Active"),
-            Self::Verified => write!(f, "Verified"),
-            Self::PendingReview => write!(f, "Pending Review"),
-            Self::Archived => write!(f, "Archived"),
+            Self::Active => write!(f, "Đang dùng"),
+            Self::Verified => write!(f, "Đã xác minh"),
+            Self::PendingReview => write!(f, "Chờ duyệt"),
+            Self::Archived => write!(f, "Lưu trữ"),
         }
     }
 }
