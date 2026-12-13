@@ -295,11 +295,7 @@ impl Panel for SyncLogPanel {
 
     /// The dock has no close control of its own for this panel (closing the tab
     /// would leave an empty strip), so the X rides beside the title bar's menu.
-    fn title_suffix(
-        &mut self,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         Some(
             Button::new("log-close")
                 .xsmall()

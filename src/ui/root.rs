@@ -11,7 +11,8 @@ use crate::application::{
     RepositoryResult, Workspace, WorkspaceTab, XmlImport,
 };
 use crate::domain::{
-    Company, CompanyItemKind, DateRange, Invoice, InvoiceDetail, InvoiceSide, Period,
+    Company, CompanyItemKind, DateRange, Invoice, InvoiceDetail, InvoiceSide, KIND_HTML, KIND_PDF,
+    KIND_XML, Period,
 };
 use chrono::Datelike as _;
 use gpui_kit::base::TestTextExt as _;
@@ -26,9 +27,9 @@ use gpui_kit::*;
 
 use crate::ui::company_dialog::open_company_window;
 use crate::ui::data_view::{
-    DataViewPanel, DetailPassRequested, DetailRequested, ExportRequested, FetchRangeRequested,
-    FetchState, FileRootRequested, FilterChanged, ImportXmlRequested, PanelActivated, PanelClosed,
-    ViewData,
+    DataViewPanel, DetailPassRequested, DetailRequested, ExportFilesRequested, ExportRequested,
+    FetchRangeRequested, FetchState, FileRootRequested, FilterChanged, ImportXmlRequested,
+    PanelActivated, PanelClosed, ViewData,
 };
 use crate::ui::detail_panel::{
     DetailActivated, DetailClosed, DetailReloadRequested, DetailState, InvoiceDetailPanel,
@@ -1821,6 +1822,86 @@ impl Root {
             .collect())
     }
 
+    /// Copies one kind of original — the XML, the seller's PDF, or the HTML
+    /// rendition — for every invoice the tab's filter matches, into a folder the
+    /// user picks. The whole filter, like the spreadsheet, not the page on
+    /// screen; invoices with nothing of that kind are counted, not invented.
+    fn ask_export_files(&mut self, tab: WorkspaceTab, kind: &'static str, cx: &mut Context<Self>) {
+        let Some(side) = tab.item_kind.side() else {
+            return;
+        };
+        let Some(panel) = self.open_panels.get(&tab).cloned() else {
+            return;
+        };
+        let query = panel.read(cx).filter().to_query(&tab.company_id, side, 0);
+        let rows = match self.workspace.all_invoices(&query) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.sync_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let plan = files_to_export(&rows, kind, |id| {
+            self.workspace.invoice_detail(id).ok().flatten()
+        });
+        let label = kind.to_uppercase();
+        if plan.copies.is_empty() && plan.generated.is_empty() {
+            self.sync_error = Some(format!("Không có tệp {label} nào để xuất."));
+            cx.notify();
+            return;
+        }
+        let missing = plan.missing;
+        let dialog_label = label.clone();
+        cx.spawn(async move |root, cx| {
+            // The folder panel is a blocking OS dialog: never on the UI thread.
+            let Some(dest) = cx
+                .background_spawn(async move {
+                    crate::ui::export_dialog::ask_folder(&format!(
+                        "Chọn thư mục để xuất tệp {dialog_label}"
+                    ))
+                })
+                .await
+            else {
+                return;
+            };
+            let dir = dest.clone();
+            let written = cx
+                .background_spawn(async move {
+                    let mut written = 0;
+                    for (source, name) in plan.copies {
+                        if std::fs::copy(&source, dir.join(&name)).is_ok() {
+                            written += 1;
+                        }
+                    }
+                    for (name, page) in plan.generated {
+                        if std::fs::write(dir.join(&name), page).is_ok() {
+                            written += 1;
+                        }
+                    }
+                    written
+                })
+                .await;
+            root.update(cx, |root, cx| {
+                if written == 0 {
+                    root.sync_error = Some(format!(
+                        "Không ghi được tệp {label} nào vào thư mục đã chọn."
+                    ));
+                } else {
+                    crate::ui::reveal::open_dir(&dest);
+                    if missing > 0 {
+                        root.sync_error = Some(format!(
+                            "Đã xuất {written} tệp {label}; {missing} hóa đơn không có tệp."
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Only called for a panel this root just created, so a panel never carries
     /// more than one set of subscriptions however often its tab is clicked.
     /// Opens one invoice's detail in its own center tab, from the store when it
@@ -2237,6 +2318,9 @@ impl Root {
                 root.ask_export(event.0.clone(), window, cx);
             },
         );
+        let sub_export_files = cx.subscribe(panel, |root, _, event: &ExportFilesRequested, cx| {
+            root.ask_export_files(event.target.clone(), event.kind, cx);
+        });
         let sub_root = cx.subscribe(panel, |root, _, event: &FileRootRequested, cx| {
             root.choose_file_root(event.0.clone(), cx);
         });
@@ -2297,6 +2381,7 @@ impl Root {
         self._subscriptions.push(sub_fetch);
         self._subscriptions.push(sub_detail);
         self._subscriptions.push(sub_export);
+        self._subscriptions.push(sub_export_files);
         self._subscriptions.push(sub_root);
         self._subscriptions.push(sub_import);
     }
@@ -2449,6 +2534,75 @@ fn tab_index_for(number: usize, len: usize) -> Option<usize> {
 /// The index `step` tabs after `current`, wrapping at both ends.
 fn cycled_index(current: usize, step: isize, len: usize) -> usize {
     (current as isize + step).rem_euclid(len as isize) as usize
+}
+
+/// What an export of one kind writes, worked out before the folder is picked so
+/// the background task only copies and writes. HTML is drawn from the stored
+/// detail here, which is what makes it exportable without a file on disk.
+struct FilesToExport {
+    /// `(source in the store, name in the destination)`.
+    copies: Vec<(std::path::PathBuf, String)>,
+    /// `(name, contents)` the app draws.
+    generated: Vec<(String, String)>,
+    /// Invoices with nothing of this kind to write.
+    missing: usize,
+}
+
+fn files_to_export(
+    rows: &[Invoice],
+    kind: &str,
+    mut detail_of: impl FnMut(&str) -> Option<String>,
+) -> FilesToExport {
+    let name_of = |invoice: &Invoice, kind: &str| {
+        crate::domain::invoice_file_path(
+            &invoice.company_id,
+            invoice.side,
+            invoice.issued_on,
+            &invoice.seller_tax_code,
+            &invoice.symbol,
+            &invoice.number,
+            kind,
+        )
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+    };
+    let mut plan = FilesToExport {
+        copies: Vec::new(),
+        generated: Vec::new(),
+        missing: 0,
+    };
+    for invoice in rows {
+        match kind {
+            KIND_XML => match &invoice.file_path {
+                Some(relative) => plan.copies.push((
+                    crate::ui::reveal::root(&invoice.company_id).join(relative),
+                    relative.rsplit('/').next().unwrap_or_default().to_string(),
+                )),
+                None => plan.missing += 1,
+            },
+            KIND_PDF => match crate::ui::reveal::pdf_path(invoice) {
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| name_of(invoice, KIND_PDF));
+                    plan.copies.push((path, name));
+                }
+                None => plan.missing += 1,
+            },
+            _ => match detail_of(&invoice.id) {
+                Some(json) => plan.generated.push((
+                    name_of(invoice, KIND_HTML),
+                    crate::ui::official::page(&json, Some(invoice.issued_on)),
+                )),
+                None => plan.missing += 1,
+            },
+        }
+    }
+    plan
 }
 
 /// A file-name-safe form of a company name.
@@ -2754,7 +2908,8 @@ mod tests {
     // `#[gpui_kit::test]` expansion would then resolve back to.
     use std::sync::Arc;
 
-    use super::{InFront, Job, Root, cycled_index, tab_index_for};
+    use super::{InFront, Job, Root, cycled_index, files_to_export, tab_index_for};
+    use crate::domain::{KIND_HTML, KIND_PDF, KIND_XML};
 
     #[test]
     fn cmd_digits_pick_a_tab_and_cmd_9_is_the_last_one() {
@@ -2763,6 +2918,50 @@ mod tests {
         assert_eq!(tab_index_for(9, 3), Some(2), "⌘9 is the last tab");
         assert_eq!(tab_index_for(5, 3), Some(2), "out of range clamps");
         assert_eq!(tab_index_for(1, 0), None);
+    }
+
+    #[test]
+    fn an_xml_export_copies_what_the_index_points_at() {
+        let relative = "c1/purchase/2026/08/xml/2026-08-14_0101248141-K25THA-1000.xml";
+        let mut with_file = invoice();
+        with_file.file_path = Some(relative.into());
+
+        let plan = files_to_export(&[with_file], KIND_XML, |_| None);
+        assert_eq!(plan.missing, 0);
+        assert_eq!(plan.copies.len(), 1);
+        assert_eq!(plan.copies[0].1, "2026-08-14_0101248141-K25THA-1000.xml");
+        assert!(plan.copies[0].0.ends_with(relative));
+
+        // No file indexed, nothing to copy.
+        let plan = files_to_export(&[invoice()], KIND_XML, |_| None);
+        assert!(plan.copies.is_empty());
+        assert_eq!(plan.missing, 1);
+    }
+
+    #[test]
+    fn an_invoice_without_the_file_is_counted_not_invented() {
+        // `pdf_path` looks on disk, so a bare invoice has no PDF.
+        let plan = files_to_export(&[invoice()], KIND_PDF, |_| None);
+        assert!(plan.copies.is_empty());
+        assert_eq!(plan.missing, 1);
+    }
+
+    #[test]
+    fn an_html_export_draws_each_invoice_from_its_stored_detail() {
+        let plan = files_to_export(&[invoice()], KIND_HTML, |_| {
+            Some(r#"{"shdon":"1000"}"#.into())
+        });
+        assert_eq!(plan.generated.len(), 1);
+        assert!(
+            plan.generated[0].0.ends_with(".html"),
+            "{}",
+            plan.generated[0].0
+        );
+        assert!(plan.generated[0].1.contains("generateHtmlFromDetail"));
+
+        let plan = files_to_export(&[invoice()], KIND_HTML, |_| None);
+        assert!(plan.generated.is_empty());
+        assert_eq!(plan.missing, 1);
     }
 
     #[test]

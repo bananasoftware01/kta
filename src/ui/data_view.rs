@@ -23,8 +23,8 @@ use crate::application::{
     WorkspaceTab,
 };
 use crate::domain::{
-    CompanyItemKind, DateRange, Document, InvoiceSide, Period, PeriodKind, RangeCoverage,
-    format_vnd,
+    CompanyItemKind, DateRange, Document, InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period,
+    PeriodKind, RangeCoverage, format_vnd,
 };
 
 use crate::ui::document_table::DocumentTableDelegate;
@@ -825,6 +825,9 @@ impl DataViewPanel {
         let export_panel = panel.clone();
         let root_panel = panel.clone();
         let import_panel = panel.clone();
+        let xml_panel = panel.clone();
+        let pdf_panel = panel.clone();
+        let html_panel = panel.clone();
         let side = self.target.item_kind.side();
         Button::new("data-view-more")
             .small()
@@ -837,9 +840,36 @@ impl DataViewPanel {
                 let export_panel = export_panel.clone();
                 let root_panel = root_panel.clone();
                 let import_panel = import_panel.clone();
+                let xml_panel = xml_panel.clone();
+                let pdf_panel = pdf_panel.clone();
+                let html_panel = html_panel.clone();
                 menu.item(PopupMenuItem::new("Xuất Excel…").on_click(move |_, _, cx| {
                     export_panel.update(cx, |panel, cx| {
                         cx.emit(ExportRequested(panel.target.clone()))
+                    })
+                }))
+                .item(PopupMenuItem::new("Xuất XML…").on_click(move |_, _, cx| {
+                    xml_panel.update(cx, |panel, cx| {
+                        cx.emit(ExportFilesRequested {
+                            target: panel.target.clone(),
+                            kind: KIND_XML,
+                        })
+                    })
+                }))
+                .item(PopupMenuItem::new("Xuất PDF…").on_click(move |_, _, cx| {
+                    pdf_panel.update(cx, |panel, cx| {
+                        cx.emit(ExportFilesRequested {
+                            target: panel.target.clone(),
+                            kind: KIND_PDF,
+                        })
+                    })
+                }))
+                .item(PopupMenuItem::new("Xuất HTML…").on_click(move |_, _, cx| {
+                    html_panel.update(cx, |panel, cx| {
+                        cx.emit(ExportFilesRequested {
+                            target: panel.target.clone(),
+                            kind: KIND_HTML,
+                        })
                     })
                 }))
                 .item(
@@ -1297,9 +1327,17 @@ pub struct DetailRequested(pub crate::domain::Invoice);
 /// The user asked for this tab's list as a spreadsheet.
 pub struct ExportRequested(pub WorkspaceTab);
 
+/// The user asked for this tab's invoices as files of one kind: the original
+/// XML, the seller's PDF, or the HTML rendition.
+pub struct ExportFilesRequested {
+    pub target: WorkspaceTab,
+    pub kind: &'static str,
+}
+
 impl EventEmitter<PanelEvent> for DataViewPanel {}
 impl EventEmitter<DetailRequested> for DataViewPanel {}
 impl EventEmitter<ExportRequested> for DataViewPanel {}
+impl EventEmitter<ExportFilesRequested> for DataViewPanel {}
 impl EventEmitter<PanelClosed> for DataViewPanel {}
 impl EventEmitter<PanelActivated> for DataViewPanel {}
 impl EventEmitter<FilterChanged> for DataViewPanel {}

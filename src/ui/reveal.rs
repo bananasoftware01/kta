@@ -135,6 +135,11 @@ pub fn original_pdf(invoice: &Invoice) -> Option<(PathBuf, bool)> {
     Some((path, true))
 }
 
+/// Opens a folder that is not under the store root — where an export landed.
+pub fn open_dir(path: &std::path::Path) {
+    let _ = std::process::Command::new("open").arg(path).spawn();
+}
+
 /// Reveals a path that is not under the store root — an exported file, say.
 pub fn reveal_path(path: &std::path::Path) {
     if !path.is_file() {
