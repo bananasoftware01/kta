@@ -4,8 +4,11 @@
 //! the old Next.js app proxied. The portal is slow and rate limited, so pages are
 //! fetched one at a time, paced by how the portal is currently answering.
 
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
 use serde_json::Value;
@@ -25,6 +28,8 @@ const PAGE_SIZE: usize = 100;
 const FALLBACK_PAGE_SIZE: usize = 25;
 /// A year of invoices never needs this many pages; it only stops a loop bug.
 const MAX_PAGES: usize = 500;
+/// How many times one page is asked again after a 429 before the read gives up.
+const MAX_RETRIES: u32 = 5;
 
 /// Pause between list requests, adapted to how the portal is answering: quick
 /// while it keeps up, patient as soon as it pushes back. The old app used a flat
@@ -175,6 +180,7 @@ impl GdtClient {
         let mut state: Option<String> = None;
         let mut pace = Pace::new();
         let mut size = PAGE_SIZE;
+        let mut retries = 0;
 
         for page in 0..MAX_PAGES {
             if stop.load(Ordering::Relaxed) {
@@ -199,6 +205,14 @@ impl GdtClient {
                     pace.back_off();
                     pace.rest();
                     size = FALLBACK_PAGE_SIZE;
+                    continue;
+                }
+                // A rate-limited or overloaded portal is worth waiting out: one
+                // 429 should not throw away a whole range.
+                if is_retryable(&message) && retries < MAX_RETRIES {
+                    retries += 1;
+                    pace.back_off();
+                    pace.rest();
                     continue;
                 }
                 return Err(GdtError(message));
@@ -226,6 +240,7 @@ impl GdtClient {
             if state.is_none() {
                 return Ok(invoices);
             }
+            retries = 0;
             pace.went_well();
             if page + 1 < MAX_PAGES {
                 pace.rest();
@@ -307,15 +322,16 @@ impl GdtClient {
 
     /// GET that keeps the body as bytes, for the endpoints that answer a file.
     fn get_bytes(&self, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, Vec<u8>)> {
+        let started = Instant::now();
         let mut request = portal_headers(self.agent.get(url));
         for (name, value) in extra {
             request = request.header(*name, value.as_str());
         }
         let mut response = request.call().map_err(net)?;
-        Ok((
-            response.status().as_u16(),
-            response.body_mut().read_to_vec().map_err(net)?,
-        ))
+        let status = response.status().as_u16();
+        let bytes = response.body_mut().read_to_vec().map_err(net)?;
+        log_call("GET", url, status, bytes.len(), started, &bytes);
+        Ok((status, bytes))
     }
 
     /// A captcha the bundled model can read, retried while it cannot.
@@ -341,27 +357,29 @@ impl GdtClient {
 
     /// GET with the headers every portal endpoint expects, plus `extra`.
     fn get(&self, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, String)> {
+        let started = Instant::now();
         let mut request = portal_headers(self.agent.get(url));
         for (name, value) in extra {
             request = request.header(*name, value.as_str());
         }
         let mut response = request.call().map_err(net)?;
-        Ok((
-            response.status().as_u16(),
-            response.body_mut().read_to_string().map_err(net)?,
-        ))
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().map_err(net)?;
+        log_call("GET", url, status, text.len(), started, text.as_bytes());
+        Ok((status, text))
     }
 
     fn post_json(&self, url: &str, body: &str) -> GdtResult<(u16, String)> {
+        let started = Instant::now();
         let request = portal_headers(self.agent.post(url))
             .header("content-type", "application/json;charset=UTF-8")
             .header("referer", "https://hoadondientu.gdt.gov.vn/")
             .header("origin", "https://hoadondientu.gdt.gov.vn");
         let mut response = request.send(body).map_err(net)?;
-        Ok((
-            response.status().as_u16(),
-            response.body_mut().read_to_string().map_err(net)?,
-        ))
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().map_err(net)?;
+        log_call("POST", url, status, text.len(), started, text.as_bytes());
+        Ok((status, text))
     }
 }
 
@@ -370,6 +388,67 @@ fn portal_headers<B>(request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B
         .header("accept", "application/json, text/plain, */*")
         .header("request-id", request_id())
         .header("end-point", "/")
+}
+
+/// Where this run's portal calls are written. Always on, in the app's data
+/// folder, so a user who never sees a terminal can still read what the portal
+/// answered; emptied at the first call of a run so it never grows across runs.
+/// `KTA_HTTP_LOG=<path>` writes elsewhere and `KTA_HTTP_LOG=0` turns it off.
+pub fn http_log_path() -> Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let setting = std::env::var("KTA_HTTP_LOG").unwrap_or_else(|_| "1".to_string());
+        if setting == "0" {
+            return None;
+        }
+        let path = if setting == "1" {
+            dirs::data_dir()?.join("kta").join("http.log")
+        } else {
+            PathBuf::from(setting)
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, "");
+        Some(path)
+    })
+    .as_ref()
+    .cloned()
+}
+
+/// One line per portal call — method, status, time, size, URL, and the answer
+/// when it is not a 2xx — so a 429 storm reads like a network tab after the
+/// fact. Request bodies are never written: the login one carries the password.
+fn log_call(method: &str, url: &str, status: u16, bytes: usize, started: Instant, body: &[u8]) {
+    let Some(path) = http_log_path() else {
+        return;
+    };
+    let mut line = format!(
+        "{} {method} {status} {:>5}ms {:>7}b {url}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+        started.elapsed().as_millis(),
+        bytes,
+    );
+    if !(200..300).contains(&status) {
+        // One line per call: a megabyte of XML would be cut here anyway.
+        let answer: String = String::from_utf8_lossy(&body[..body.len().min(1200)])
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        if !answer.is_empty() {
+            line.push_str("  <- ");
+            line.push_str(&answer);
+        }
+    }
+    line.push('\n');
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 fn net(error: ureq::Error) -> GdtError {

@@ -897,6 +897,15 @@ impl DataViewPanel {
                         })
                     }),
                 )
+                .item(
+                    PopupMenuItem::new("Mở nhật ký HTTP").on_click(move |_, _, _| {
+                        // The portal's own answers, for when a read fails on a 429
+                        // or the session dies: the file a network tab would show.
+                        if let Some(path) = crate::infrastructure::http_log_path() {
+                            crate::ui::reveal::reveal_path(&path);
+                        }
+                    }),
+                )
             })
             .into_any_element()
     }

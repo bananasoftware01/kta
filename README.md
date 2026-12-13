@@ -79,3 +79,14 @@
       no sheet is quietly half empty.
 - [ ] an *edited* file is hashed but not compared, and the folder cannot rebuild
       the index yet.
+
+### Debugging the portal
+
+Every hoadondientu call is appended to `<user data dir>/kta/http.log`
+(`~/Library/Application Support/kta/http.log` on macOS), one line per request —
+time, method, status, duration, size, full URL, and the portal's answer when it
+is not a 2xx, so a 429 storm reads like the network tab after the fact. Request
+bodies are never written (the login one carries the password). The file is
+emptied on every launch, so it is one run's calls; a list tab's `⋯` menu opens it
+with `Mở nhật ký HTTP`. `KTA_HTTP_LOG=0` turns it off
+and `KTA_HTTP_LOG=/some/path` writes it elsewhere.

@@ -9,7 +9,7 @@ mod xml;
 
 pub use excel::ExcelExporter;
 pub use files::FileStore;
-pub use gdt::{GdtClient, GdtError};
+pub use gdt::{GdtClient, GdtError, http_log_path};
 pub use mock::is_demo_account;
 pub use sqlite::SqliteRepository;
 pub use sync::GdtInvoiceSync;

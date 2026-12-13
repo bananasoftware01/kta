@@ -51,6 +51,16 @@ const SYNC_CHOICES: [(u32, &str); 4] = [
     (1440, "1 ngày"),
 ];
 
+/// What the "check login" button last found for the hoadondientu account.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum LoginCheck {
+    #[default]
+    Idle,
+    Checking,
+    Ok,
+    Failed(String),
+}
+
 /// The dialog body. A view, so tabs, switches, checkboxes and cadence buttons
 /// redraw themselves when the user changes them.
 pub struct CompanyForm {
@@ -72,6 +82,8 @@ pub struct CompanyForm {
     /// The tax code the accounts were last filled from, so editing it moves an
     /// untouched username along without overwriting one the user typed.
     last_tax_code: String,
+    /// The last result of the account check, shown beside its button.
+    login_check: LoginCheck,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -128,6 +140,7 @@ impl CompanyForm {
             document_username,
             document_password,
             last_tax_code,
+            login_check: LoginCheck::default(),
             _subscriptions: Vec::new(),
         };
 
@@ -300,6 +313,88 @@ impl CompanyForm {
             }))
     }
 
+    /// Tries the hoadondientu account as typed, off the UI thread: a wrong
+    /// password is better found here than at the first invoice read. The demo
+    /// account is served by the app, and an empty password is not sent at all,
+    /// because a failed login counts against the real tax account.
+    fn check_invoice_login(&mut self, cx: &mut Context<Self>) {
+        let username = value(&self.invoice_username, cx);
+        let password = value(&self.invoice_password, cx);
+        if username.is_empty() {
+            self.login_check = LoginCheck::Failed("Chưa có tài khoản".into());
+            cx.notify();
+            return;
+        }
+        if crate::infrastructure::is_demo_account(&username) {
+            self.login_check = LoginCheck::Ok;
+            cx.notify();
+            return;
+        }
+        if password.is_empty() {
+            self.login_check = LoginCheck::Failed("Chưa đặt mật khẩu".into());
+            cx.notify();
+            return;
+        }
+        self.login_check = LoginCheck::Checking;
+        cx.notify();
+        cx.spawn(async move |form, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    crate::infrastructure::GdtClient::default().login(&username, &password)
+                })
+                .await;
+            form.update(cx, |form, cx| {
+                form.login_check = match result {
+                    Ok(_) => LoginCheck::Ok,
+                    Err(error) => LoginCheck::Failed(error.0),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The check button and its verdict, in the account card's last row.
+    fn login_check_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (success, danger, muted) = {
+            let theme = cx.theme();
+            (theme.success, theme.danger, theme.muted_foreground)
+        };
+        let color = match &self.login_check {
+            LoginCheck::Idle | LoginCheck::Checking => muted,
+            LoginCheck::Ok => success,
+            LoginCheck::Failed(_) => danger,
+        };
+        let message = match &self.login_check {
+            LoginCheck::Idle => String::new(),
+            LoginCheck::Checking => "Đang đăng nhập…".to_string(),
+            LoginCheck::Ok => "Đăng nhập được".to_string(),
+            LoginCheck::Failed(message) => message.clone(),
+        };
+        let checking = self.login_check == LoginCheck::Checking;
+
+        h_flex()
+            .gap_2()
+            .items_center()
+            .justify_end()
+            .child(
+                Button::new("check-invoice-login")
+                    .small()
+                    .with_variant(ButtonVariant::Secondary)
+                    .label("Kiểm tra")
+                    .disabled(checking)
+                    .on_click(cx.listener(|form, _, _, cx| form.check_invoice_login(cx))),
+            )
+            .children((!message.is_empty()).then(|| {
+                div()
+                    .text_xs()
+                    .max_w(px(200.))
+                    .text_color(color)
+                    .child(message)
+            }))
+    }
+
     /// Asks the OS for a folder and points this company at it.
     fn pick_files_root(&mut self, cx: &mut Context<Self>) {
         if self.draft.id.trim().is_empty() {
@@ -376,6 +471,13 @@ impl CompanyForm {
                         "Mật khẩu",
                         "",
                         password_input(&self.invoice_password, 220.),
+                        muted,
+                    )
+                    .into_any_element(),
+                    row(
+                        "Kiểm tra đăng nhập",
+                        "Đăng nhập thử ngay, để biết tài khoản đúng trước khi tải.",
+                        self.login_check_control(cx),
                         muted,
                     )
                     .into_any_element(),
