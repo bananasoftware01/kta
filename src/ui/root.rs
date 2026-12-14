@@ -5193,6 +5193,60 @@ mod tests {
             .unwrap();
     }
 
+    /// The tree opens a row only when its selection changes, so the click that
+    /// brings the list back — the row already selected — must open it on its own.
+    #[gpui_kit::test]
+    fn clicking_the_selected_book_row_brings_the_list_back(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let tab = invoices_tab();
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                root.toggle_right_panel(window, cx);
+                root.show_detail(tab.clone(), invoice(), window, cx);
+            })
+            .unwrap();
+
+        {
+            let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+            // The tree row for "Hóa đơn Mua vào": company, the invoices folder,
+            // then the two books.
+            let center = visual
+                .update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let id = gpui_kit::ElementId::from(3usize);
+                    gpui_kit::base::test_support::find_all(window, &[], &id)
+                        .into_iter()
+                        .next()
+                        .map(|row| row.bounds().center())
+                })
+                .expect("the book row is drawn");
+            visual.simulate_click(center, gpui_kit::Modifiers::default());
+        }
+
+        window
+            .update(cx, |root, window, cx| {
+                assert!(
+                    matches!(&root.in_front, Some(InFront::List(open)) if open == &tab),
+                    "the list is in front again"
+                );
+                let list = root.open_panels[&tab].clone();
+                assert!(list.read(cx).focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
+    }
+
     #[gpui_kit::test]
     fn opening_a_row_shows_its_stored_detail(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join(format!("kta-detail-{}.db", std::process::id()));

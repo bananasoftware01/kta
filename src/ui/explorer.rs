@@ -200,6 +200,7 @@ impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = cx.entity();
         let companies = self.companies.clone();
+        let targets = self.targets.clone();
         v_flex()
             .size_full()
             .child(div().flex_1().min_h_0().pt_1().child(Tree::new(
@@ -251,11 +252,24 @@ impl Render for ExplorerPanel {
                             .into_any_element()
                     };
 
+                    // The tree opens a row only when its selection *changes*,
+                    // so a row already showing as selected needs a click of its
+                    // own: this is how "back to the list" works while a detail
+                    // has the keyboard.
+                    let target = targets.borrow().get(&entry.item().id).cloned();
+                    let list_clicked = panel.clone();
+
                     ListItem::new(ix)
                         .selected(selected)
                         .w_full()
                         .py_0p5()
                         .px_1()
+                        .when_some(target, |row, target| {
+                            row.on_click(move |_, _, cx| {
+                                list_clicked
+                                    .update(cx, |_, cx| cx.emit(OpenTabRequested(target.clone())))
+                            })
+                        })
                         .child(
                             h_flex()
                                 .w_full()
