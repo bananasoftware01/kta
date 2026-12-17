@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::group_box::GroupBox;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -218,7 +218,7 @@ impl CompanyForm {
     fn company_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         v_flex()
-            .gap_3()
+            .gap_5()
             .child(card(
                 "company-card",
                 "Thông tin chung",
@@ -455,7 +455,7 @@ impl CompanyForm {
         let sync = &self.draft.settings.invoices;
 
         v_flex()
-            .gap_3()
+            .gap_5()
             .child(card(
                 "invoice-account-card",
                 "Tài khoản hoadondientu",
@@ -548,7 +548,7 @@ impl CompanyForm {
         let types = &sync.types;
 
         v_flex()
-            .gap_3()
+            .gap_5()
             .child(card(
                 "document-account-card",
                 "Tài khoản dichvucong",
@@ -725,7 +725,8 @@ fn checkboxes(
         }))
 }
 
-/// A titled card holding settings rows.
+/// A titled section holding settings rows, flat like an editor's settings
+/// pane: a muted heading over the rows, no box around them.
 fn card(
     id: &'static str,
     title: &'static str,
@@ -733,8 +734,7 @@ fn card(
 ) -> impl IntoElement {
     GroupBox::new()
         .id(id)
-        .outline()
-        .title(title)
+        .title(div().text_xs().font_weight(FontWeight::MEDIUM).child(title))
         .child(v_flex().gap_4().children(children))
 }
 

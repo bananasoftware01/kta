@@ -18,23 +18,9 @@ pub mod theme;
 pub mod webview;
 
 use gpui_kit::component::Theme;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::domain::InvoiceStatus;
-
-/// The one status chip the app draws, so the invoice table and the detail
-/// header can never disagree about what a status looks like or which theme
-/// token colours it: a soft tint of the theme's own `success` / `warning` /
-/// `danger` with the token itself as the text colour, no border, so it sits
-/// quietly in a dense grid and follows a theme switch.
-pub fn status_tag(status: InvoiceStatus, theme: &Theme) -> Tag {
-    let color = status_color(status, theme);
-    Tag::custom(color.opacity(0.14), color, color.opacity(0.28))
-        .rounded_full()
-        .child(status.short())
-}
 
 /// An invoice that is still in force takes `success`, a replaced or adjusted
 /// one `warning`, a cancelled one `danger` — the theme's tokens, never a

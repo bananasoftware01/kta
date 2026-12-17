@@ -86,11 +86,9 @@ impl TableDelegate for DetailItemsDelegate {
                 .child(item.unit.clone())
                 .into_any_element(),
             "quantity" => div()
-                .text_xs()
                 .child(InvoiceDetail::quantity(item.quantity))
                 .into_any_element(),
             "price" => div()
-                .text_xs()
                 .child(InvoiceDetail::money(item.price))
                 .into_any_element(),
             "rate" => div()
@@ -100,7 +98,6 @@ impl TableDelegate for DetailItemsDelegate {
                 .into_any_element(),
             "amount" => h_flex()
                 .justify_end()
-                .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .child(InvoiceDetail::money(item.amount))
                 .into_any_element(),

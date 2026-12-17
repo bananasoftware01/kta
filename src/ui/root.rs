@@ -28,7 +28,7 @@ use gpui_kit::*;
 use crate::ui::company_dialog::open_company_window;
 use crate::ui::data_view::{
     DataViewPanel, DetailPassRequested, DetailRequested, ExportFilesRequested, ExportRequested,
-    FetchRangeRequested, FetchState, FileRootRequested, FilterChanged, ImportXmlRequested,
+    FetchRangeRequested, FetchState, FilterChanged, ImportXmlRequested,
     PanelActivated, PanelClosed, ViewData,
 };
 use crate::ui::detail_panel::{
@@ -149,6 +149,36 @@ enum PaletteCommand {
     OpenXml,
     ToggleLog,
     Export(WorkspaceTab),
+}
+
+/// One palette row: the label to search, the main text on the left and a muted
+/// hint on the right, the way the reference palette shows a result and its kind.
+fn palette_item(
+    label: String,
+    primary: String,
+    secondary: String,
+    keywords: Vec<String>,
+) -> CommandItem {
+    CommandItem::new()
+        .label(label)
+        .keywords(keywords)
+        .child(move |_, cx| {
+            let primary = primary.clone();
+            let secondary = secondary.clone();
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(div().truncate().child(primary))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(secondary),
+                )
+        })
 }
 
 /// How many tabs the "back to where I was" history keeps.
@@ -366,44 +396,6 @@ impl Root {
         root.sync_status_bar(cx);
 
         root
-    }
-
-    /// Points one company's invoice files at a folder the user picks. What is
-    /// already saved moves there, so the index (relative paths) keeps resolving
-    /// and no invoice is read again; a folder that already holds that company's
-    /// files is used as it is. The other companies keep their own roots, and the
-    /// sync's `FileStore` re-reads the choice on every write, so this takes
-    /// effect without a restart.
-    fn choose_file_root(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
-        let company_id = tab.company_id.clone();
-        cx.spawn(async move |root, cx| {
-            // The folder panel is a blocking OS dialog: never on the UI thread.
-            let Some(path) = cx
-                .background_spawn(async move {
-                    crate::ui::export_dialog::ask_folder("Chọn thư mục lưu tệp của công ty này")
-                })
-                .await
-            else {
-                return;
-            };
-            let moved = cx
-                .background_spawn(async move {
-                    crate::infrastructure::FileStore::set_root(&company_id, &path)
-                })
-                .await;
-            root.update(cx, |root, cx| {
-                match moved {
-                    Ok(()) => {
-                        // Show the new folder: "where do the files go?" answers itself.
-                        crate::ui::reveal::open_folder(&tab.company_id, "");
-                    }
-                    Err(error) => root.sync_error = Some(error.to_string()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Mirrors the docks' state into the bottom bar, so a switch reads as on
@@ -1201,42 +1193,94 @@ impl Root {
             kinds.push(CompanyItemKind::Documents);
             for kind in kinds {
                 let tab = WorkspaceTab::new(company.id.clone(), company.name.clone(), kind);
-                items.push(CommandItem::new().label(format!("{} · {kind}", company.name)));
+                let label = format!("{} · {kind}", company.name);
+                items.push(palette_item(
+                    label.clone(),
+                    label,
+                    String::new(),
+                    vec![company.name.clone(), kind.to_string()],
+                ));
                 commands.push(PaletteCommand::Open(tab));
             }
         }
-        items.push(CommandItem::new().label("Thêm công ty…"));
-        commands.push(PaletteCommand::AddCompany);
-        items.push(CommandItem::new().label("Mở tệp XML…"));
-        commands.push(PaletteCommand::OpenXml);
-        items.push(CommandItem::new().label("Hiện/ẩn nhật ký tải"));
-        commands.push(PaletteCommand::ToggleLog);
+        for (label, command) in [
+            ("Thêm công ty…", PaletteCommand::AddCompany),
+            ("Mở tệp XML…", PaletteCommand::OpenXml),
+            ("Hiện/ẩn nhật ký tải", PaletteCommand::ToggleLog),
+        ] {
+            items.push(palette_item(
+                label.to_string(),
+                label.to_string(),
+                "lệnh".to_string(),
+                Vec::new(),
+            ));
+            commands.push(command);
+        }
         if let Some(InFront::List(tab)) = &self.in_front {
-            items.push(CommandItem::new().label("Xuất Excel…"));
+            items.push(palette_item(
+                "Xuất Excel…".to_string(),
+                "Xuất Excel…".to_string(),
+                "lệnh".to_string(),
+                Vec::new(),
+            ));
             commands.push(PaletteCommand::Export(tab.clone()));
         }
 
         let commands = Rc::new(commands);
         let root = cx.weak_entity();
         let focus_state = state.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        // A plain dialog, not an alert: the palette is one floating panel with
+        // the search field, the rows and the key hints, no title or OK button.
+        window.open_dialog(cx, move |dialog, _, _| {
             let items = items.clone();
             let state = state.clone();
             let commands = commands.clone();
             let root = root.clone();
-            alert
-                .title("Bảng lệnh")
-                .width(px(520.))
-                .ok_text("Đóng")
-                .content(move |content, _, _| {
+            dialog
+                .width(px(560.))
+                .p_0()
+                .close_button(false)
+                .content(move |content, _, cx| {
                     let items = items.clone();
                     let commands = commands.clone();
                     let root = root.clone();
+                    let radius = cx.theme().radius_lg;
                     content.child(
                         Command::new(&state)
                             .items(items)
                             .placeholder("Tìm công ty, tab hoặc lệnh…")
                             .max_h(px(360.))
+                            .bordered(false)
+                            .rounded(radius)
+                            .bg(cx.theme().popover)
+                            .footer(|_, _, cx| {
+                                let theme = cx.theme();
+                                let key = |label: &'static str| {
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.muted)
+                                        .text_color(theme.foreground)
+                                        .child(label)
+                                };
+                                h_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .px_3()
+                                    .py_2()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(key("↑↓"))
+                                    .child("chọn")
+                                    .child(key("enter"))
+                                    .child("mở")
+                                    .child(key("esc"))
+                                    .child("đóng")
+                            })
                             .on_confirm(move |index, window, cx| {
                                 let Some(command) = commands.get(index.row).cloned() else {
                                     return;
@@ -1853,6 +1897,9 @@ impl Root {
         }
         let missing = plan.missing;
         let dialog_label = label.clone();
+        // Wrap the exported files in one parent folder named for this export,
+        // so picking the Desktop or Downloads does not scatter them there.
+        let folder = export_folder_name(query.range, kind);
         cx.spawn(async move |root, cx| {
             // The folder panel is a blocking OS dialog: never on the UI thread.
             let Some(dest) = cx
@@ -1865,9 +1912,13 @@ impl Root {
             else {
                 return;
             };
-            let dir = dest.clone();
+            let dir = dest.join(&folder);
+            let target = dir.clone();
             let written = cx
                 .background_spawn(async move {
+                    if std::fs::create_dir_all(&dir).is_err() {
+                        return 0;
+                    }
                     let mut written = 0;
                     for (source, name) in plan.copies {
                         if std::fs::copy(&source, dir.join(&name)).is_ok() {
@@ -1888,7 +1939,7 @@ impl Root {
                         "Không ghi được tệp {label} nào vào thư mục đã chọn."
                     ));
                 } else {
-                    crate::ui::reveal::open_dir(&dest);
+                    crate::ui::reveal::open_dir(&target);
                     if missing > 0 {
                         root.sync_error = Some(format!(
                             "Đã xuất {written} tệp {label}; {missing} hóa đơn không có tệp."
@@ -2321,9 +2372,6 @@ impl Root {
         let sub_export_files = cx.subscribe(panel, |root, _, event: &ExportFilesRequested, cx| {
             root.ask_export_files(event.target.clone(), event.kind, cx);
         });
-        let sub_root = cx.subscribe(panel, |root, _, event: &FileRootRequested, cx| {
-            root.choose_file_root(event.0.clone(), cx);
-        });
         let sub_import = cx.subscribe_in(
             panel,
             window,
@@ -2382,7 +2430,6 @@ impl Root {
         self._subscriptions.push(sub_detail);
         self._subscriptions.push(sub_export);
         self._subscriptions.push(sub_export_files);
-        self._subscriptions.push(sub_root);
         self._subscriptions.push(sub_import);
     }
 
@@ -2610,6 +2657,17 @@ fn files_to_export(
 }
 
 /// A file-name-safe form of a company name.
+/// The parent folder a batch file export writes into. Kept short (kind + two
+/// dates) so a deep destination path stays under Windows' path limit.
+fn export_folder_name(range: DateRange, kind: &str) -> String {
+    format!(
+        "{}-{}-{}",
+        kind.to_lowercase(),
+        range.from.format("%Y%m%d"),
+        range.to.format("%Y%m%d"),
+    )
+}
+
 fn slug(name: &str) -> String {
     let cleaned: String = name
         .trim()
@@ -2912,7 +2970,9 @@ mod tests {
     // `#[gpui_kit::test]` expansion would then resolve back to.
     use std::sync::Arc;
 
-    use super::{InFront, Job, Root, cycled_index, files_to_export, tab_index_for};
+    use super::{
+        InFront, Job, Root, cycled_index, export_folder_name, files_to_export, tab_index_for,
+    };
     use crate::domain::{KIND_HTML, KIND_PDF, KIND_XML};
 
     #[test]
@@ -2922,6 +2982,18 @@ mod tests {
         assert_eq!(tab_index_for(9, 3), Some(2), "⌘9 is the last tab");
         assert_eq!(tab_index_for(5, 3), Some(2), "out of range clamps");
         assert_eq!(tab_index_for(1, 0), None);
+    }
+
+    #[test]
+    fn a_batch_export_lands_in_its_own_parent_folder() {
+        let range = DateRange::new(
+            NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+        );
+        assert_eq!(
+            export_folder_name(range, KIND_XML),
+            "xml-20261101-20261130"
+        );
     }
 
     #[test]

@@ -43,9 +43,6 @@ pub struct FetchRangeRequested(pub WorkspaceTab);
 /// reading the list again.
 pub struct DetailPassRequested(pub WorkspaceTab);
 
-/// The user wants to point this company's invoice files at another folder.
-pub struct FileRootRequested(pub WorkspaceTab);
-
 /// The user wants to open an invoice XML from disk and, if it belongs here,
 /// import it into this book.
 pub struct ImportXmlRequested(pub WorkspaceTab);
@@ -817,17 +814,82 @@ impl DataViewPanel {
             .into_any_element()
     }
 
-    /// Whatever is not worth a button: the folder of original files and the
-    /// spreadsheet.
-    fn more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Every export format in one place: Excel, XML, PDF and HTML, each with
+    /// its own file-type icon so the list reads at a glance.
+    fn export_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = cx.entity();
-        let folder_panel = panel.clone();
-        let export_panel = panel.clone();
-        let root_panel = panel.clone();
-        let import_panel = panel.clone();
+        let excel_panel = panel.clone();
         let xml_panel = panel.clone();
         let pdf_panel = panel.clone();
         let html_panel = panel.clone();
+        Button::new("data-view-export")
+            .small()
+            .with_variant(ButtonVariant::Ghost)
+            .label("Xuất")
+            .dropdown_caret(true)
+            .tooltip("Xuất danh sách hóa đơn")
+            .accessibility_label("Xuất")
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                let excel_panel = excel_panel.clone();
+                let xml_panel = xml_panel.clone();
+                let pdf_panel = pdf_panel.clone();
+                let html_panel = html_panel.clone();
+                menu.item(
+                    PopupMenuItem::new("Xuất Excel…")
+                        .icon(IconName::ChartPie)
+                        .on_click(move |_, _, cx| {
+                            excel_panel.update(cx, |panel, cx| {
+                                cx.emit(ExportRequested(panel.target.clone()))
+                            })
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Xuất XML…")
+                        .icon(IconName::File)
+                        .on_click(move |_, _, cx| {
+                            xml_panel.update(cx, |panel, cx| {
+                                cx.emit(ExportFilesRequested {
+                                    target: panel.target.clone(),
+                                    kind: KIND_XML,
+                                })
+                            })
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Xuất PDF…")
+                        .icon(IconName::FileText)
+                        .on_click(move |_, _, cx| {
+                            pdf_panel.update(cx, |panel, cx| {
+                                cx.emit(ExportFilesRequested {
+                                    target: panel.target.clone(),
+                                    kind: KIND_PDF,
+                                })
+                            })
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Xuất HTML…")
+                        .icon(IconName::Globe)
+                        .on_click(move |_, _, cx| {
+                            html_panel.update(cx, |panel, cx| {
+                                cx.emit(ExportFilesRequested {
+                                    target: panel.target.clone(),
+                                    kind: KIND_HTML,
+                                })
+                            })
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Whatever is not worth a button: this period's folder and importing an
+    /// XML file. File location lives in company settings; the HTTP log is a
+    /// dev aid and stays out of the user-facing menu.
+    fn more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let panel = cx.entity();
+        let folder_panel = panel.clone();
+        let import_panel = panel.clone();
         let side = self.target.item_kind.side();
         Button::new("data-view-more")
             .small()
@@ -837,42 +899,8 @@ impl DataViewPanel {
             .accessibility_label("Thêm")
             .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                 let folder_panel = folder_panel.clone();
-                let export_panel = export_panel.clone();
-                let root_panel = root_panel.clone();
                 let import_panel = import_panel.clone();
-                let xml_panel = xml_panel.clone();
-                let pdf_panel = pdf_panel.clone();
-                let html_panel = html_panel.clone();
-                menu.item(PopupMenuItem::new("Xuất Excel…").on_click(move |_, _, cx| {
-                    export_panel.update(cx, |panel, cx| {
-                        cx.emit(ExportRequested(panel.target.clone()))
-                    })
-                }))
-                .item(PopupMenuItem::new("Xuất XML…").on_click(move |_, _, cx| {
-                    xml_panel.update(cx, |panel, cx| {
-                        cx.emit(ExportFilesRequested {
-                            target: panel.target.clone(),
-                            kind: KIND_XML,
-                        })
-                    })
-                }))
-                .item(PopupMenuItem::new("Xuất PDF…").on_click(move |_, _, cx| {
-                    pdf_panel.update(cx, |panel, cx| {
-                        cx.emit(ExportFilesRequested {
-                            target: panel.target.clone(),
-                            kind: KIND_PDF,
-                        })
-                    })
-                }))
-                .item(PopupMenuItem::new("Xuất HTML…").on_click(move |_, _, cx| {
-                    html_panel.update(cx, |panel, cx| {
-                        cx.emit(ExportFilesRequested {
-                            target: panel.target.clone(),
-                            kind: KIND_HTML,
-                        })
-                    })
-                }))
-                .item(
+                menu.item(
                     PopupMenuItem::new("Mở thư mục kỳ này").on_click(move |_, _, cx| {
                         folder_panel.update(cx, |panel, _| {
                             let Some(side) = side else { return };
@@ -890,22 +918,6 @@ impl DataViewPanel {
                         cx.emit(ImportXmlRequested(panel.target.clone()))
                     })
                 }))
-                .item(
-                    PopupMenuItem::new("Đổi thư mục tệp…").on_click(move |_, _, cx| {
-                        root_panel.update(cx, |panel, cx| {
-                            cx.emit(FileRootRequested(panel.target.clone()))
-                        })
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new("Mở nhật ký HTTP").on_click(move |_, _, _| {
-                        // The portal's own answers, for when a read fails on a 429
-                        // or the session dies: the file a network tab would show.
-                        if let Some(path) = crate::infrastructure::http_log_path() {
-                            crate::ui::reveal::reveal_path(&path);
-                        }
-                    }),
-                )
             })
             .into_any_element()
     }
@@ -1265,6 +1277,7 @@ impl Render for DataViewPanel {
                             .child(summary),
                     ),
             )
+            .when(is_invoices, |row| row.child(self.export_menu(cx)))
             .when(is_invoices, |row| row.child(self.more_menu(cx)))
             .when(is_invoices, |row| row.child(self.fetch_button(cx)));
 
@@ -1275,7 +1288,7 @@ impl Render for DataViewPanel {
                     self.empty_body(&theme, cx)
                 } else {
                     DataTable::new(state)
-                        .stripe(true)
+                        .stripe(false)
                         .bordered(false)
                         .into_any_element()
                 }
@@ -1352,7 +1365,6 @@ impl EventEmitter<PanelActivated> for DataViewPanel {}
 impl EventEmitter<FilterChanged> for DataViewPanel {}
 impl EventEmitter<FetchRangeRequested> for DataViewPanel {}
 impl EventEmitter<DetailPassRequested> for DataViewPanel {}
-impl EventEmitter<FileRootRequested> for DataViewPanel {}
 impl EventEmitter<ImportXmlRequested> for DataViewPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseTabRequested> for DataViewPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseOtherTabsRequested> for DataViewPanel {}

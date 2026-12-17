@@ -13,7 +13,6 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -490,18 +489,22 @@ impl InvoiceDetailPanel {
                             .child(meta),
                     ),
             )
-            .child(crate::ui::status_tag(invoice.status, &theme))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(crate::ui::status_color(invoice.status, &theme))
+                    .child(invoice.status.short()),
+            )
             // Where the record came from: the portal, or a file the user opened.
             // Both can hold the same invoice, so the detail says which one this is.
             .when_some(
                 self.detail.as_ref().map(|detail| detail.source),
                 |row, source| {
                     row.child(
-                        Tag::new()
-                            .with_variant(TagVariant::Secondary)
-                            .outline()
-                            .rounded_full()
-                            .small()
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
                             .child(source.label().to_lowercase()),
                     )
                 },
@@ -955,7 +958,7 @@ impl InvoiceDetailPanel {
                         div()
                             .w_full()
                             .h(px(table_height))
-                            .child(DataTable::new(&self.table).stripe(true).bordered(false)),
+                            .child(DataTable::new(&self.table).stripe(false).bordered(false)),
                     ),
             )
             .child(

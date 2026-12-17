@@ -134,6 +134,7 @@ impl InvoiceTableDelegate {
                     .paddings(column_gap()),
                 Column::new("status", "Trạng thái")
                     .width(120.)
+                    .text_right()
                     .sortable()
                     .paddings(column_gap()),
             ],
@@ -338,6 +339,7 @@ impl TableDelegate for InvoiceTableDelegate {
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary)
                             .child(row.number.clone()),
                     )
                     .into_any_element()
@@ -352,34 +354,26 @@ impl TableDelegate for InvoiceTableDelegate {
                 let tax_code = row.partner_tax_code.trim().to_string();
                 h_flex()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(row.partner_label().to_string()),
-                    )
+                    .child(div().child(row.partner_label().to_string()))
                     .when(!tax_code.is_empty(), |this| {
-                        this.child(div().text_xs().child(format!("({tax_code})")))
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("({tax_code})")),
+                        )
                     })
                     .into_any_element()
             }
-            // The status is the cell's own tint, not a chip sitting in it: the
-            // whole cell takes a low-opacity theme token, so a scan down the
-            // column reads the mix of new, replaced and cancelled invoices at
-            // a glance. The column has no padding, so the band runs edge to
-            // edge; the inner padding only keeps the label off the boundary.
+            // The status is plain coloured text, right-aligned with the
+            // amount: a scan down the column still reads the mix of new,
+            // replaced and cancelled invoices, without a heavy tinted band.
             "status" => {
                 let color = crate::ui::status_color(row.status, cx.theme());
                 div()
                     .w_full()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .px_1p5()
-                    .py_0p5()
-                    .bg(color.opacity(0.12))
+                    .text_right()
                     .text_color(color)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
                     .child(row.status.short())
                     .into_any_element()
             }

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui_kit::base::{TreeItem, TreeState, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent, TitleStyle};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::Tree;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
@@ -201,8 +201,13 @@ impl Render for ExplorerPanel {
         let panel = cx.entity();
         let companies = self.companies.clone();
         let targets = self.targets.clone();
+        let theme = cx.theme();
         v_flex()
             .size_full()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
             .child(div().flex_1().min_h_0().pt_1().child(Tree::new(
                 &self.tree_state,
                 move |ix, entry, selected, _window, cx| {
@@ -337,6 +342,14 @@ impl BasePanel for ExplorerPanel {
 }
 
 impl Panel for ExplorerPanel {
+    fn title_style(&self, cx: &App) -> Option<TitleStyle> {
+        let theme = cx.theme();
+        Some(TitleStyle {
+            background: theme.sidebar,
+            foreground: theme.sidebar_foreground,
+        })
+    }
+
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         h_flex()
