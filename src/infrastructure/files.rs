@@ -118,13 +118,18 @@ impl FileStore {
         std::fs::write(&temp, bytes).map_err(|error| {
             RepositoryError(format!("Không ghi được tệp {}: {error}", temp.display()))
         })?;
-        std::fs::rename(&temp, &absolute).map_err(|error| {
+        if let Err(error) = std::fs::rename(&temp, &absolute) {
+            // Windows refuses to rename over an existing file (re-importing an
+            // invoice); copy overwrites it instead.
+            let copied = std::fs::copy(&temp, &absolute).map(|_| ());
             let _ = std::fs::remove_file(&temp);
-            RepositoryError(format!(
-                "Không đổi tên được tệp {}: {error}",
-                absolute.display()
-            ))
-        })?;
+            copied.map_err(|_| {
+                RepositoryError(format!(
+                    "Không đổi tên được tệp {}: {error}",
+                    absolute.display()
+                ))
+            })?;
+        }
         Ok(StoredFile {
             path: relative,
             sha256: hex(&Sha256::digest(bytes)),
@@ -282,7 +287,7 @@ fn move_contents(from: &Path, to: &Path) -> RepositoryResult<()> {
             Ok(pair) => moved.push(pair),
             Err(error) => {
                 for (target, source) in moved.into_iter().rev() {
-                    let _ = std::fs::rename(target, source);
+                    let _ = move_path(&target, &source);
                 }
                 return Err(error);
             }
@@ -302,7 +307,7 @@ fn move_entry(
         .map_err(|error| RepositoryError(format!("Không đọc được {}: {error}", from.display())))?;
     let source = entry.path();
     let target = to.join(entry.file_name());
-    std::fs::rename(&source, &target).map_err(|error| {
+    move_path(&source, &target).map_err(|error| {
         RepositoryError(format!(
             "Không chuyển được {} sang {}: {error}",
             source.display(),
@@ -310,6 +315,25 @@ fn move_entry(
         ))
     })?;
     Ok((target, source))
+}
+
+/// Moves a file or folder, falling back to copy-then-delete when a rename
+/// cannot cross volumes (a company folder pointed at another Windows drive).
+fn move_path(source: &Path, target: &Path) -> std::io::Result<()> {
+    if std::fs::rename(source, target).is_ok() {
+        return Ok(());
+    }
+    if source.is_dir() {
+        std::fs::create_dir_all(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            move_path(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        std::fs::remove_dir(source)
+    } else {
+        std::fs::copy(source, target)?;
+        std::fs::remove_file(source)
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,10 @@ ureq = { version = "3", features = ["json"] }
 # The XML export answers with a zip for some invoices.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Native file/folder/save dialogs on Windows; macOS keeps the osascript panels.
+rfd = { version = "0.18", default-features = false }
+
 [dev-dependencies]
 # UI tests need GPUI's test harness on top of the normal features.
 gpui-kit = { version = "0.9.1", features = ["gpui-fast", "test-support"] }

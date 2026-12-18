@@ -243,7 +243,7 @@ impl TableDelegate for InvoiceTableDelegate {
                 .on_click(move |_, _, _| crate::ui::reveal::open(&open_company, &open_path)),
         )
         .item(
-            PopupMenuItem::new("Hiện trong Finder")
+            PopupMenuItem::new("Hiện trong thư mục")
                 .on_click(move |_, _, _| crate::ui::reveal::reveal(&reveal_company, &reveal_path)),
         )
     }

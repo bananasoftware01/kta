@@ -117,12 +117,10 @@ pub fn open_export_dialog(
 
 /// Asks the OS where to save, with the native save panel, and returns the path.
 ///
-/// Runs `osascript`, so it blocks until the user answers: call it from a
-/// background task, never the UI thread. `None` means cancelled (or no panel
-/// available), and nothing should be written.
-///
-/// shortcut: macOS only, like the rest of the file handling; a Linux build
-/// would need a portal/GTK dialog here.
+/// Blocks until the user answers: call it from a background task, never the UI
+/// thread. `None` means cancelled (or no panel available), and nothing should
+/// be written.
+#[cfg(target_os = "macos")]
 pub fn ask_save_path(default_name: &str) -> Option<PathBuf> {
     let name = default_name.replace(['"', '\\'], "");
     let script = format!(
@@ -132,8 +130,26 @@ pub fn ask_save_path(default_name: &str) -> Option<PathBuf> {
     run_osascript(&script)
 }
 
+#[cfg(target_os = "windows")]
+pub fn ask_save_path(default_name: &str) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Lưu tệp Excel")
+        .add_filter("Excel", &["xlsx"])
+        .set_file_name(default_name);
+    if let Some(dir) = dirs::download_dir() {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn ask_save_path(_default_name: &str) -> Option<PathBuf> {
+    None
+}
+
 /// Asks the OS for one file with the native panel, filtered to `kind` (`xml`).
 /// Blocks like the others, so it belongs on a background task.
+#[cfg(target_os = "macos")]
 pub fn ask_open_file(prompt: &str, kind: &str) -> Option<PathBuf> {
     let prompt = prompt.replace(['"', '\\'], "");
     let kind = kind.replace(['"', '\\'], "");
@@ -142,8 +158,22 @@ pub fn ask_open_file(prompt: &str, kind: &str) -> Option<PathBuf> {
     ))
 }
 
+#[cfg(target_os = "windows")]
+pub fn ask_open_file(prompt: &str, kind: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(prompt)
+        .add_filter(kind.to_uppercase(), &[kind])
+        .pick_file()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn ask_open_file(_prompt: &str, _kind: &str) -> Option<PathBuf> {
+    None
+}
+
 /// Asks the OS for a folder with the native panel. Blocks like `ask_save_path`,
 /// so it belongs on a background task too.
+#[cfg(target_os = "macos")]
 pub fn ask_folder(prompt: &str) -> Option<PathBuf> {
     let prompt = prompt.replace(['"', '\\'], "");
     run_osascript(&format!(
@@ -151,6 +181,17 @@ pub fn ask_folder(prompt: &str) -> Option<PathBuf> {
     ))
 }
 
+#[cfg(target_os = "windows")]
+pub fn ask_folder(prompt: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(prompt).pick_folder()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn ask_folder(_prompt: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn run_osascript(script: &str) -> Option<PathBuf> {
     let output = std::process::Command::new("osascript")
         .arg("-e")

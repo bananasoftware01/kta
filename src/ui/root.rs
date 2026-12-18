@@ -140,6 +140,16 @@ struct Detail {
 /// How many log lines the dock keeps; older ones fall off the end.
 const LOG_LINES: usize = 200;
 
+/// A shortcut as the user's platform writes it: `⌘K` on macOS, `Ctrl+K` on
+/// Windows/Linux.
+fn shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
 /// One line in the command palette, kept next to its label so a confirm can
 /// run it without searching the rendered list again.
 #[derive(Clone, Debug)]
@@ -2801,7 +2811,10 @@ impl Root {
                             .xsmall()
                             .with_variant(ButtonVariant::Ghost)
                             .icon(IconName::Search)
-                            .tooltip("Bảng lệnh: mở công ty, tab hoặc thao tác  ⌘K")
+                            .tooltip(format!(
+                                "Bảng lệnh: mở công ty, tab hoặc thao tác  {}",
+                                shortcut("K")
+                            ))
                             .accessibility_label("Bảng lệnh")
                             .on_click(cx.listener(|root, _, window, cx| {
                                 root.open_command_palette(window, cx)
@@ -2813,7 +2826,7 @@ impl Root {
                             .with_variant(ButtonVariant::Ghost)
                             .icon(IconName::FileText)
                             .label("Mở tệp")
-                            .tooltip("Mở tệp XML hóa đơn  ⌘O")
+                            .tooltip(format!("Mở tệp XML hóa đơn  {}", shortcut("O")))
                             .accessibility_label("Mở tệp XML hóa đơn")
                             .on_click(cx.listener(|root, _, window, cx| {
                                 root.open_xml_standalone(window, cx)
@@ -2848,7 +2861,13 @@ impl Render for Root {
             // use for a platform-number or platform-W chord.
             .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
                 let keystroke = &event.keystroke;
-                if keystroke.modifiers.platform
+                // Cmd on macOS, Ctrl on Windows/Linux.
+                let secondary = if cfg!(target_os = "macos") {
+                    keystroke.modifiers.platform
+                } else {
+                    keystroke.modifiers.control
+                };
+                if secondary
                     && let Some(digit) = keystroke.key.chars().next().and_then(|c| c.to_digit(10))
                     && keystroke.key.len() == 1
                     && (1..=9).contains(&digit)
@@ -2857,7 +2876,7 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                if keystroke.modifiers.platform && keystroke.key == "w" {
+                if secondary && keystroke.key == "w" {
                     root.close_front(window, cx);
                     cx.stop_propagation();
                     return;

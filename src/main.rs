@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
@@ -19,9 +21,9 @@ fn main() {
         // process would be stuck: quit when the last window goes.
         // The same action as the title bar's `Mở tệp`, and the only global one.
         cx.bind_keys([
-            KeyBinding::new("cmd-o", kta::ui::root::OpenXmlFile, None),
-            KeyBinding::new("cmd-k", kta::ui::root::OpenCommandPalette, None),
-            KeyBinding::new("cmd-f", kta::ui::root::FocusSearch, None),
+            KeyBinding::new("secondary-o", kta::ui::root::OpenXmlFile, None),
+            KeyBinding::new("secondary-k", kta::ui::root::OpenCommandPalette, None),
+            KeyBinding::new("secondary-f", kta::ui::root::FocusSearch, None),
         ]);
 
         cx.on_window_closed(|cx, _| {

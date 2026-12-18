@@ -1,10 +1,8 @@
 //! Handing an invoice file, or the folder that holds it, to the OS. The app
-//! never renders XML or PDF itself: Finder and the default app already do that,
-//! and the file is the record, so opening it is the whole feature.
-//!
-//! shortcut: macOS `open`; add `xdg-open` when a Linux build ships.
+//! never renders XML or PDF itself: Explorer/Finder and the default app already
+//! do that, and the file is the record, so opening it is the whole feature.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::domain::{
     Invoice, KIND_HTML, KIND_PDF, invoice_file_path, invoice_folder, sibling_path,
@@ -24,28 +22,25 @@ pub fn open(company_id: &str, relative: &str) {
     if !path.is_file() {
         return;
     }
-    let _ = std::process::Command::new("open").arg(path).spawn();
+    open_path(&path);
 }
 
-/// Shows it in Finder with the file selected.
+/// Shows it in the file manager with the file selected.
 pub fn reveal(company_id: &str, relative: &str) {
     let path = root(company_id).join(relative);
     if !path.is_file() {
         return;
     }
-    let _ = std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
+    reveal_path(&path);
 }
 
-/// Opens a folder in Finder — the month a tab shows, or the folder one file
-/// lives in. A missing folder is created first, so "where do the files go?"
+/// Opens a folder in the file manager — the month a tab shows, or the folder one
+/// file lives in. A missing folder is created first, so "where do the files go?"
 /// answers itself even before the first download.
 pub fn open_folder(company_id: &str, relative: &str) {
     let path = root(company_id).join(relative);
     let _ = std::fs::create_dir_all(&path);
-    let _ = std::process::Command::new("open").arg(path).spawn();
+    open_path(&path);
 }
 
 /// Opens the folder that holds one invoice's files.
@@ -77,7 +72,7 @@ pub fn has_sibling(invoice: &Invoice, kind: &str) -> bool {
 /// Opens a sibling file of another kind, when it exists.
 pub fn open_sibling(invoice: &Invoice, kind: &str) {
     if let Some(path) = sibling(invoice, kind) {
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        open_path(&path);
     }
 }
 
@@ -135,20 +130,67 @@ pub fn original_pdf(invoice: &Invoice) -> Option<(PathBuf, bool)> {
     Some((path, true))
 }
 
+/// Opens a file or folder with the platform's default handler.
+pub fn open_path(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        open_windows(path);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
 /// Opens a folder that is not under the store root — where an export landed.
-pub fn open_dir(path: &std::path::Path) {
-    let _ = std::process::Command::new("open").arg(path).spawn();
+pub fn open_dir(path: &Path) {
+    open_path(path);
 }
 
 /// Reveals a path that is not under the store root — an exported file, say.
-pub fn reveal_path(path: &std::path::Path) {
+pub fn reveal_path(path: &Path) {
     if !path.is_file() {
         return;
     }
-    let _ = std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(parent) = path.parent() {
+            open_path(parent);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_windows(path: &Path) {
+    if path.is_dir() {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn();
+    } else {
+        // ShellExecute through the built-in handler: no cmd.exe quoting to get
+        // wrong on a path with spaces or Vietnamese characters.
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler"])
+            .arg(path)
+            .spawn();
+    }
 }
 
 fn sibling(invoice: &Invoice, kind: &str) -> Option<PathBuf> {

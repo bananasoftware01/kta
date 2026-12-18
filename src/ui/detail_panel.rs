@@ -721,7 +721,7 @@ impl InvoiceDetailPanel {
                             if let Some(doc) = &panel.original
                                 && let WebSource::File(path) = &doc.source
                             {
-                                crate::ui::reveal::reveal_path(path);
+                                crate::ui::reveal::open_path(path);
                             }
                         })),
                 )
@@ -825,7 +825,7 @@ impl InvoiceDetailPanel {
             return;
         };
         if std::fs::write(&path, page).is_ok() {
-            let _ = std::process::Command::new("open").arg(path).spawn();
+            crate::ui::reveal::open_path(&path);
         }
     }
 
