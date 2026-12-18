@@ -20,10 +20,17 @@ fn main() {
         // there is no dock/menu handler that could reopen one, so a windowless
         // process would be stuck: quit when the last window goes.
         // The same action as the title bar's `Mở tệp`, and the only global one.
+        // `KeyBinding::new` parses statically and does not resolve `secondary-`;
+        // spell the platform's primary modifier here.
+        let (open, palette, search) = if cfg!(target_os = "macos") {
+            ("cmd-o", "cmd-k", "cmd-f")
+        } else {
+            ("ctrl-o", "ctrl-k", "ctrl-f")
+        };
         cx.bind_keys([
-            KeyBinding::new("secondary-o", kta::ui::root::OpenXmlFile, None),
-            KeyBinding::new("secondary-k", kta::ui::root::OpenCommandPalette, None),
-            KeyBinding::new("secondary-f", kta::ui::root::FocusSearch, None),
+            KeyBinding::new(open, kta::ui::root::OpenXmlFile, None),
+            KeyBinding::new(palette, kta::ui::root::OpenCommandPalette, None),
+            KeyBinding::new(search, kta::ui::root::FocusSearch, None),
         ]);
 
         cx.on_window_closed(|cx, _| {
