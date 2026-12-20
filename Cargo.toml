@@ -31,6 +31,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Native file/folder/save dialogs on Windows; macOS keeps the osascript panels.
 rfd = { version = "0.18", default-features = false }
 
+[target.'cfg(windows)'.build-dependencies]
+# Links assets/kta.ico into the exe as its Windows icon (see build.rs).
+embed-resource = "3"
+
 [dev-dependencies]
 # UI tests need GPUI's test harness on top of the normal features.
 gpui-kit = { version = "0.9.1", features = ["gpui-fast", "test-support"] }

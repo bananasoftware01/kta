@@ -60,7 +60,25 @@ impl EmbeddedWebView {
                 .with_transparent(false)
                 .with_devtools(cfg!(debug_assertions)),
         );
-        let view = builder.build_as_child(window).ok()?;
+        // wry's default browser args disable WebView2 features including
+        // `msPdfOOUI` — the built-in PDF viewer. Navigating such a view to a
+        // PDF (the original-document tab) then has no viewer to hand the file
+        // to. Keep the other two defaults, leave the PDF viewer enabled.
+        #[cfg(target_os = "windows")]
+        let builder = {
+            use wry::WebViewBuilderExtWindows as _;
+            builder.with_additional_browser_args(
+                "--disable-features=msWebOOUI,msSmartScreenProtection",
+            )
+        };
+        // `build_as_child` may panic on a handle it cannot use; a web view is
+        // an enhancement with a placeholder behind it, never a reason to
+        // take the whole app down.
+        let view = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            builder.build_as_child(window)
+        }))
+        .ok()?
+        .ok()?;
         // Until the panel's prepaint says where it really goes, it must not sit
         // on top of the window's other content.
         let _ = view.set_visible(false);

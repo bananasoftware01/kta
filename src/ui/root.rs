@@ -22,7 +22,7 @@ use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::dock::{
     DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelId, PanelStyle, panel_handle,
 };
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, WindowExt as _};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TITLE_BAR_HEIGHT, WindowExt as _};
 use gpui_kit::*;
 
 use crate::ui::company_dialog::open_company_window;
@@ -2702,21 +2702,32 @@ impl Root {
     /// The app's own title bar: the window's traffic lights stay native, and
     /// the space beside them is the app's — the wordmark and a breadcrumb that
     /// says where you are and, from an invoice, the way back to its list.
-    fn title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        // The parts of the bar that are not buttons double as the window's
+        // drag region, and only those parts. `window_control_area(Drag)` on
+        // Windows turns a hit into `HTCAPTION` before GPUI ever dispatches
+        // the click, so a container-wide drag area (what gpui-component's
+        // TitleBar does) silently eats every button inside it — the search
+        // and open-file buttons and the breadcrumb buttons were all dead.
         let text = |value: String| {
-            div()
-                .flex_shrink_0()
-                .max_w(px(280.))
-                .truncate()
-                .test_text(value.clone())
-                .child(value)
-                .into_any_element()
+            title_drag(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(280.))
+                    .truncate()
+                    .test_text(value.clone()),
+            )
+            .child(value)
+            .into_any_element()
         };
         let chevron = || {
-            Icon::new(IconName::ChevronRight)
-                .xsmall()
-                .text_color(theme.muted_foreground)
+            title_drag(div().flex_shrink_0())
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
                 .into_any_element()
         };
         let back = |target: WorkspaceTab, label: String| {
@@ -2772,30 +2783,38 @@ impl Root {
             None => {}
         }
 
-        TitleBar::new()
+        // Own bar instead of gpui-component's TitleBar: its drag area covers
+        // the whole bar, buttons included (see `title_drag` above). The window
+        // options still come from `TitleBar::window_options()` in main.
+        h_flex()
+            .h(TITLE_BAR_HEIGHT)
+            .flex_shrink_0()
+            .items_center()
+            // Traffic lights on macOS sit at the left of this bar.
+            .pl(px(if cfg!(target_os = "macos") { 80. } else { 12. }))
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.title_bar_border)
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .gap_1p5()
                     .items_center()
                     .text_sm()
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .test_text("kta")
-                            .child("kta"),
+                        title_drag(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .test_text("kta"),
+                        )
+                        .child("kta"),
                     )
                     .children(crumbs)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.muted_foreground),
-                    ),
+                    .child(title_drag(div().flex_1().min_w_0().h_full())),
             )
             // The right cluster is where an editor puts its actions (Zed: split,
             // search, panels, settings). The app has one app-wide action — open a
@@ -2833,14 +2852,88 @@ impl Root {
                             })),
                     ),
             )
+            .child(window_controls(window, theme))
             .into_any_element()
     }
 }
 
+/// Marks an element as part of the window's drag region (see `title_bar`).
+/// Generic because `test_text` wraps the div under test-support.
+fn title_drag<E: InteractiveElement>(el: E) -> E {
+    el.window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        })
+}
+
+/// Minimize / maximize / close at the right edge of the title bar.
+///
+/// On macOS the native traffic lights do this job. On Windows these are
+/// `window_control_area` hitboxes: `WM_NCHITTEST` answers `HTMINBUTTON` /
+/// `HTMAXBUTTON` / `HTCLOSE` for them and the OS acts, so they need no click
+/// handler — and no other element may claim their rectangle first.
+fn window_controls(window: &mut Window, theme: &gpui_kit::component::Theme) -> AnyElement {
+    if cfg!(target_os = "macos") {
+        return div().into_any_element();
+    }
+    let (fg, hover_bg, hover_fg, close_bg, close_fg) = (
+        theme.foreground,
+        theme.secondary_hover,
+        theme.secondary_foreground,
+        theme.danger,
+        theme.danger_foreground,
+    );
+    let control = |id: &'static str, area: WindowControlArea, icon: IconName, close: bool| {
+        div()
+            .id(id)
+            .w(TITLE_BAR_HEIGHT)
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(fg)
+            .hover(move |style| {
+                style
+                    .bg(if close { close_bg } else { hover_bg })
+                    .text_color(if close { close_fg } else { hover_fg })
+            })
+            .window_control_area(area)
+            .child(Icon::new(icon).small())
+            .into_any_element()
+    };
+    h_flex()
+        .h_full()
+        .flex_shrink_0()
+        .child(control(
+            "window-minimize",
+            WindowControlArea::Min,
+            IconName::WindowMinimize,
+            false,
+        ))
+        .child(control(
+            "window-maximize",
+            WindowControlArea::Max,
+            if window.is_maximized() {
+                IconName::WindowRestore
+            } else {
+                IconName::WindowMaximize
+            },
+            false,
+        ))
+        .child(control(
+            "window-close",
+            WindowControlArea::Close,
+            IconName::WindowClose,
+            true,
+        ))
+        .into_any_element()
+}
+
 impl Render for Root {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Built first: it registers listeners, which needs the context mutably.
-        let title_bar = self.title_bar(cx);
+        let title_bar = self.title_bar(window, cx);
         let theme = cx.theme();
 
         v_flex()

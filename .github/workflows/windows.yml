@@ -16,8 +16,16 @@ jobs:
         env:
           # Static CRT: the exe only needs Windows' own DLLs, no VC++ redistributable.
           RUSTFLAGS: -C target-feature=+crt-static -C strip=symbols
+      # Per-user installer (no admin needed); Inno Setup wraps the exe with
+      # its icon, Start-menu shortcut and an uninstaller.
+      - run: choco install innosetup --yes --no-progress
+      - run: |
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup 6\ISCC.exe" | Select-Object -First 1
+          & $iscc.FullName installer\kta.iss
       - uses: actions/upload-artifact@v4
         with:
           name: kta-windows-x64
-          path: target/release/kta.exe
+          path: |
+            target/release/kta.exe
+            installer/Output/kta-setup.exe
           if-no-files-found: error
