@@ -3,7 +3,7 @@ name: macOS build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    tags: ["*"]
 
 jobs:
   macos:
