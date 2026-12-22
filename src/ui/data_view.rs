@@ -180,6 +180,24 @@ pub fn sync_state_for(coverage: &RangeCoverage, details: DetailCoverage) -> Sync
     SyncState::Complete
 }
 
+/// Quick-pick values for a period kind: recent months/quarters/years, newest
+/// first, so the menu can jump straight to e.g. `Năm 2024` without stepping.
+fn quick_periods(kind: PeriodKind, today: chrono::NaiveDate) -> Vec<Period> {
+    let count = match kind {
+        PeriodKind::Month => 24,
+        PeriodKind::Quarter => 12,
+        PeriodKind::Year => 12,
+        PeriodKind::Custom => return Vec::new(),
+    };
+    let mut period = Period::of(kind, today);
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(period);
+        period = period.step(-1);
+    }
+    values
+}
+
 /// What a panel shows: one loaded table, or why loading failed.
 pub enum ViewData {
     Invoices(Entity<TableState<InvoiceTableDelegate>>),
@@ -839,20 +857,46 @@ impl DataViewPanel {
             Some(label) => button.label(label).dropdown_caret(true),
             None => button.icon(icon),
         };
+        let current = self.filter.period;
+        let today = Local::now().date_naive();
         button
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, window, cx| {
                 let mut menu = menu;
                 for choice in PeriodKind::ALL {
+                    if choice == PeriodKind::Custom {
+                        let panel = panel.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(choice.label())
+                                .checked(kind == choice)
+                                .on_click(move |_, window, cx| {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.set_period_kind(choice, window, cx)
+                                    })
+                                }),
+                        );
+                        continue;
+                    }
                     let panel = panel.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(choice.label())
-                            .checked(kind == choice)
-                            .on_click(move |_, window, cx| {
-                                panel.update(cx, |panel, cx| {
-                                    panel.set_period_kind(choice, window, cx)
-                                })
-                            }),
-                    );
+                    menu = menu.submenu(choice.label(), window, cx, move |submenu, _, _| {
+                        let mut submenu = submenu.scrollable(true);
+                        for period in quick_periods(choice, today) {
+                            let label = period.label();
+                            let picked = period;
+                            let panel = panel.clone();
+                            submenu = submenu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(current == period)
+                                    .on_click(move |_, window, cx| {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.filter.period = picked;
+                                            panel.sync_calendar(window, cx);
+                                            panel.filter_changed(cx);
+                                        })
+                                    }),
+                            );
+                        }
+                        submenu
+                    });
                 }
                 menu
             })
@@ -1193,11 +1237,11 @@ impl DataViewPanel {
         )
     }
 
-    /// The thin line under the bar. Always there on an invoice tab: it is the
-    /// answer to "do I have this period?". While work runs it spins and says
-    /// what it is doing; the bar and the cancel button live in the queue dock,
-    /// which opens itself when the user asks for a read.
-    fn status_line(&self, theme: &gpui_kit::component::Theme) -> AnyElement {
+    /// The period status, inline in the top bar before the summary/actions.
+    /// Always present on a list tab: it answers "do I have this period?" without
+    /// taking a line of its own. While work runs the icon spins; the bar and the
+    /// cancel button live in the queue dock.
+    fn status_inline(&self, theme: &gpui_kit::component::Theme) -> AnyElement {
         let (icon, color) = match &self.fetch {
             FetchState::Loading { .. } => (IconName::ArrowDown, theme.primary),
             FetchState::Failed(_) => (IconName::TriangleAlert, theme.danger),
@@ -1212,50 +1256,40 @@ impl DataViewPanel {
             },
         };
         let progress = self.running_progress();
-        // A read is minutes long, so the one thing that must never stop moving
-        // is the icon: the bar fills in steps (a page at a time), the spinner
-        // says "still working" between them.
         let working = matches!(self.fetch, FetchState::Loading { .. })
             || self.detailing
             || self.pdfing;
-        v_flex()
-            .w_full()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_1p5()
-                    .px_3()
-                    .py_1()
-                    .items_center()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if working {
-                        Icon::new(IconName::LoaderCircle)
-                            .xsmall()
-                            .text_color(color)
-                            .with_animation(
-                                "data-view-working",
-                                Animation::new(Duration::from_millis(900)).repeat(),
-                                |icon, delta| icon.rotate(percentage(delta)),
-                            )
-                            .into_any_element()
-                    } else {
-                        Icon::new(icon)
-                            .xsmall()
-                            .text_color(color)
-                            .into_any_element()
-                    })
-                    .child(div().truncate().child(self.note()))
-                    .children(progress.and_then(ProgressState::percent).map(|value| {
-                        div()
-                            .flex_shrink_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary)
-                            .child(format!("{value:.0}%"))
-                    })),
-            )
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1p5()
+            .items_center()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(if working {
+                Icon::new(IconName::LoaderCircle)
+                    .xsmall()
+                    .text_color(color)
+                    .with_animation(
+                        "data-view-working",
+                        Animation::new(Duration::from_millis(900)).repeat(),
+                        |icon, delta| icon.rotate(percentage(delta)),
+                    )
+                    .into_any_element()
+            } else {
+                Icon::new(icon)
+                    .xsmall()
+                    .text_color(color)
+                    .into_any_element()
+            })
+            .child(div().min_w_0().truncate().child(self.note()))
+            .children(progress.and_then(ProgressState::percent).map(|value| {
+                div()
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.primary)
+                    .child(format!("{value:.0}%"))
+            }))
             .into_any_element()
     }
 
@@ -1462,15 +1496,10 @@ impl Render for DataViewPanel {
             .border_color(theme.border)
             .bg(theme.background)
             .when(is_list, |row| {
-                row.child(self.period_control(cx)).child(
-                    div()
-                        .flex_1()
-                        .min_w(px(140.))
-                        .max_w(px(280.))
-                        .children(self.search.as_ref().map(|state| Input::new(state).small())),
-                )
+                row.child(self.period_control(cx))
+                    .child(self.status_inline(&theme))
             })
-            .child(div().flex_1())
+            .when(!is_list, |row| row.child(div().flex_1()))
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -1550,11 +1579,28 @@ impl Render for DataViewPanel {
                 .into_any_element(),
         };
 
+        let search_bar = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .when_some(self.search.as_ref(), |row, state| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .max_w(px(360.))
+                        .child(Input::new(state).small().bordered(false).appearance(false)),
+                )
+            });
+
         v_flex()
             .size_full()
             .bg(theme.background)
             .child(header)
-            .when(is_list, |panel| panel.child(self.status_line(&theme)))
+            .when(is_list, |panel| panel.child(search_bar))
             .child(div().flex_1().min_h_0().size_full().child(body))
             .children(self.pager(&theme, cx))
     }
@@ -1617,6 +1663,26 @@ mod tests {
         assert_eq!(filter.period.kind, PeriodKind::Month);
         assert_eq!(filter.period.range.from.day(), 1);
         assert!(filter.search.is_empty());
+    }
+
+    #[test]
+    fn quick_period_values_include_recent_years_and_months() {
+        use super::quick_periods;
+        use crate::domain::{Period, PeriodKind};
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let years = quick_periods(PeriodKind::Year, today);
+        assert_eq!(years.len(), 12);
+        assert_eq!(years[0], Period::of(PeriodKind::Year, today));
+        assert_eq!(years[1].label(), "Năm 2025");
+
+        let months = quick_periods(PeriodKind::Month, today);
+        assert_eq!(months[0].label(), "Tháng 12/2026");
+        assert_eq!(months[1].label(), "Tháng 11/2026");
+        let quarters = quick_periods(PeriodKind::Quarter, today);
+        assert_eq!(quarters[0].label(), "Quý 4/2026");
+        assert_eq!(quarters[1].label(), "Quý 3/2026");
     }
 
     #[test]

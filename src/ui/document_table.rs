@@ -209,17 +209,13 @@ impl TableDelegate for DocumentTableDelegate {
                 .child(row.id.clone())
                 .into_any_element(),
             "source" => {
-                let (bg, fg) = match row.source {
-                    DocumentSource::DichVuCong => (theme.primary.opacity(0.14), theme.primary),
-                    DocumentSource::ThueDienTu => (theme.muted, theme.muted_foreground),
+                let color = match row.source {
+                    DocumentSource::DichVuCong => theme.primary,
+                    DocumentSource::ThueDienTu => theme.muted_foreground,
                 };
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(bg)
-                    .text_color(fg)
-                    .text_xs()
+                    .text_color(color)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(row.source.badge())
                     .into_any_element()
             }
