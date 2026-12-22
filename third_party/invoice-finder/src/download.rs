@@ -1,5 +1,5 @@
 use crate::captcha::{CaptchaConfig, CaptchaUsageUser};
-use crate::context::DownloadContext;
+use crate::context::{DownloadContext, RuntimeConfig};
 use crate::error::{Error, Result};
 use crate::model::Invoice;
 use crate::pdf::ensure_pdf;
@@ -35,13 +35,6 @@ impl Downloader {
         Self::with_timeout_and_captcha(DEFAULT_TIMEOUT, CaptchaConfig::default())
     }
 
-    /// Create a downloader configured from environment variables:
-    /// `CAPTCHA_OCR_ENDPOINT`, `CAPTCHA_OCR_API_KEY`, `CAP_SOLVER_KEY`, `NOPECHA_KEY(S)`,
-    /// `CAPTCHA_PROXY_URL`.
-    pub fn from_env() -> Result<Self> {
-        Self::with_captcha(CaptchaConfig::from_env())
-    }
-
     pub fn with_timeout(timeout: Duration) -> Result<Self> {
         Self::with_timeout_and_captcha(timeout, CaptchaConfig::default())
     }
@@ -51,8 +44,18 @@ impl Downloader {
     }
 
     pub fn with_timeout_and_captcha(timeout: Duration, captcha: CaptchaConfig) -> Result<Self> {
+        Self::with_runtime_config(
+            timeout,
+            RuntimeConfig {
+                captcha,
+                ..RuntimeConfig::default()
+            },
+        )
+    }
+
+    pub fn with_runtime_config(timeout: Duration, config: RuntimeConfig) -> Result<Self> {
         Ok(Self {
-            ctx: DownloadContext::new(captcha, timeout)?,
+            ctx: DownloadContext::new(config, timeout)?,
             registry: Arc::new(ProviderRegistry::builtin()),
         })
     }
@@ -135,5 +138,5 @@ impl Downloader {
 
 /// Convenience helper: create a downloader from environment captcha config and download the original PDF.
 pub async fn download_original_pdf(invoice: &Invoice, jwt: Option<&str>) -> Result<DownloadedPdf> {
-    Downloader::from_env()?.download(invoice, jwt).await
+    Downloader::new()?.download(invoice, jwt).await
 }

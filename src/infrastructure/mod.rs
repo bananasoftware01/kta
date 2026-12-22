@@ -19,7 +19,7 @@ pub use gdt::{GdtClient, GdtError, http_log_path};
 pub use pdf::InvoicePdfSync;
 pub use mock::is_demo_account;
 pub use settings::{
-    captcha_config, check_nopecha_keys, check_proxy, load_settings, save_settings,
+    captcha_config, check_nopecha_keys, check_proxy, load_settings, runtime_config, save_settings,
 };
 pub use sqlite::SqliteRepository;
 pub use sync::GdtInvoiceSync;

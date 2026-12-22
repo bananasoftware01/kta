@@ -23,6 +23,7 @@ mod meinvoice;
 mod my_invoice;
 mod nacencomm;
 mod panasonic;
+mod petrolimex;
 mod portal_flow;
 mod prelude;
 mod pvoil;
@@ -30,8 +31,10 @@ mod sapo;
 mod smartsign;
 mod tax24;
 mod ts24;
+mod tuanchau;
 mod vietinvoice;
 mod vinhoadon;
+mod vininvoice;
 mod vinvoice;
 mod vn_invoice;
 mod vnpt;
@@ -251,9 +254,11 @@ pub(crate) fn builtin_providers() -> Vec<Box<dyn InvoiceProvider>> {
         Box::new(my_invoice::MyInvoiceProvider),
         Box::new(casta::CastaProvider),
         Box::new(ts24::Ts24Provider),
+        Box::new(tuanchau::TuanchauProvider),
         // Captcha-requiring flows
         Box::new(easy_invoice::EasyInvoiceProvider),
         Box::new(e_invoice::EInvoiceProvider),
+        Box::new(petrolimex::PetrolimexProvider),
         Box::new(vnpt::VnptProvider),
         Box::new(m_invoice::MInvoiceProvider),
         Box::new(pvoil::PvoilProvider),
@@ -261,6 +266,7 @@ pub(crate) fn builtin_providers() -> Vec<Box<dyn InvoiceProvider>> {
         Box::new(vinvoice::VinvoiceProvider),
         Box::new(vinhoadon::VinhoadonProvider),
         Box::new(megabiz::MegabizProvider),
+        Box::new(vininvoice::VininvoiceProvider),
         Box::new(smartsign::SmartsignProvider),
         Box::new(haravan::HaravanProvider),
         Box::new(hilo::HiloProvider),

@@ -204,6 +204,8 @@ pub struct Invoice {
     pub provider_lookup_url: String,
     #[serde(default, alias = "lookupCode", deserialize_with = "de_string")]
     pub lookup_code: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub mccqt: String,
     #[serde(default, alias = "queryType", deserialize_with = "de_string")]
     pub query_type: String,
     #[serde(default, deserialize_with = "de_string")]

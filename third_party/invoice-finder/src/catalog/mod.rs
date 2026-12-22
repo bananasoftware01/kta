@@ -178,7 +178,7 @@ pub(crate) fn common_public_portal_url(invoice: &Invoice, provider_name: &str) -
         || provider.contains("tuanchau")
         || provider.contains("vĩnh hy")
     {
-        return Some("https://e-invoicetuanchau.com/Tracuu.aspx".to_string());
+        return Some("https://ehoadondientu.com/Tracuu.aspx".to_string());
     }
     if provider.contains("winmart") || invoice.nbmst.starts_with("0104918404") {
         return Some("https://hoadon.winmart.vn/".to_string());

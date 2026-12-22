@@ -330,6 +330,7 @@ pub fn parse_invoice_xml(xml: &str) -> Result<Invoice> {
         provider_lookup_info: String::new(),
         provider_lookup_url: String::new(),
         lookup_code: String::new(),
+        mccqt: child_or_desc_text(root, "MCCQT"),
         query_type: String::new(),
         gchu: child_or_desc_text(ttoan.unwrap_or(root), "GChu"),
         gchdgoc: String::new(),

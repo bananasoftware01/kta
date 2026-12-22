@@ -18,7 +18,7 @@ pub struct AppSettings {
 }
 
 /// Captcha solver credentials for original-PDF downloads. Empty fields fall back
-/// to the matching environment variables that `invoice-finder` already reads.
+/// to the matching environment variables that kta reads itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CaptchaSettings {
@@ -497,7 +497,7 @@ pub trait InvoiceSync {
 /// provider, straight inside the app. A list or detail read never calls this:
 /// PDFs are only fetched when the user asks for one or for a whole period.
 pub trait PdfSync: Send + Sync {
-    /// Replaces the captcha solver credentials for subsequent downloads. A
+    /// Replaces the captcha and proxy credentials for subsequent downloads. A
     /// download already in flight keeps the configuration it started with.
     fn set_captcha(&self, _settings: &CaptchaSettings) {}
 

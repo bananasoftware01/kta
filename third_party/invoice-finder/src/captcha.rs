@@ -21,7 +21,6 @@ pub struct CaptchaUsageUser {
 /// - NopeCHA API keys for text captcha, reCAPTCHA v2/v3, Turnstile and slider captcha.
 /// - CapSolver API key for reCAPTCHA v2/v3 and Turnstile.
 ///
-/// Use [`CaptchaConfig::from_env`] to configure from environment variables.
 #[derive(Debug, Clone)]
 pub struct CaptchaConfig {
     pub ocr_endpoint: Option<String>,
@@ -32,6 +31,8 @@ pub struct CaptchaConfig {
     pub nopecha_base_url: String,
     pub nopecha_proxy: Option<String>,
     pub usage_user: Option<CaptchaUsageUser>,
+    pub nopecha_usage_base_url: Option<String>,
+    pub nopecha_usage_key: Option<String>,
 }
 
 impl Default for CaptchaConfig {
@@ -45,6 +46,8 @@ impl Default for CaptchaConfig {
             nopecha_base_url: DEFAULT_NOPECHA_BASE.to_string(),
             nopecha_proxy: None,
             usage_user: None,
+            nopecha_usage_base_url: None,
+            nopecha_usage_key: None,
         }
     }
 }
@@ -52,43 +55,6 @@ impl Default for CaptchaConfig {
 impl CaptchaConfig {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn from_env() -> Self {
-        fn env_any(names: &[&str]) -> Option<String> {
-            names
-                .iter()
-                .find_map(|name| std::env::var(name).ok())
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        }
-
-        let nopecha_raw = env_any(&["NOPECHA_KEYS", "NOPECHA_KEY"]).unwrap_or_default();
-        let nopecha_keys = nopecha_raw
-            .split(['\n', ',', ';'])
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect();
-
-        let mut config = Self {
-            ocr_endpoint: env_any(&["CAPTCHA_OCR_ENDPOINT", "OCR_ENDPOINT"]),
-            ocr_api_key: env_any(&["CAPTCHA_OCR_API_KEY", "OCR_API_KEY"]),
-            capsolver_key: env_any(&["CAP_SOLVER_KEY", "CAPSOLVER_KEY"]),
-            nopecha_keys,
-            capsolver_base_url: env_any(&["CAPSOLVER_API_BASE"])
-                .unwrap_or_else(|| DEFAULT_CAPSOLVER_BASE.to_string()),
-            nopecha_base_url: env_any(&["NOPECHA_API_BASE"])
-                .unwrap_or_else(|| DEFAULT_NOPECHA_BASE.to_string()),
-            nopecha_proxy: env_any(&["CAPTCHA_PROXY_URL", "PROXY_VNPT2", "PROXY_MEINVOICE"]),
-            usage_user: None,
-        };
-        if config.capsolver_base_url.is_empty() {
-            config.capsolver_base_url = DEFAULT_CAPSOLVER_BASE.to_string();
-        }
-        if config.nopecha_base_url.is_empty() {
-            config.nopecha_base_url = DEFAULT_NOPECHA_BASE.to_string();
-        }
-        config
     }
 
     pub fn with_ocr_endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -125,19 +91,6 @@ impl CaptchaConfig {
     }
 }
 
-fn nopecha_usage_config() -> Option<(String, String)> {
-    fn env_nonempty(names: &[&str]) -> Option<String> {
-        names
-            .iter()
-            .find_map(|name| std::env::var(name).ok())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    }
-    let url = env_nonempty(&["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_URL"])?;
-    let key = env_nonempty(&["SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY"])?;
-    Some((url, key))
-}
-
 async fn post_nopecha_usage(
     client: &Client,
     endpoint: &str,
@@ -167,10 +120,14 @@ fn log_nopecha_usage(client: &Client, config: &CaptchaConfig, usage_type: &str, 
     if user.user_id.trim().is_empty() {
         return;
     }
-    let Some((base_url, key)) = nopecha_usage_config() else {
+    let Some(base_url) = config.nopecha_usage_base_url.as_deref() else {
+        return;
+    };
+    let Some(key) = config.nopecha_usage_key.as_deref() else {
         return;
     };
     let endpoint = format!("{}/rest/v1/nopecha_usage", base_url.trim_end_matches('/'));
+    let key = key.to_string();
     let client = client.clone();
     let user = user.clone();
     let usage_type = usage_type.to_string();
@@ -482,40 +439,38 @@ pub(crate) async fn solve_turnstile(
         }
     }
     if !config.nopecha_keys.is_empty() {
-        let proxy = config
-            .nopecha_proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|proxy| !proxy.is_empty());
-        let proxy_payload = match proxy {
-            Some(raw) => Some(nopecha_proxy_payload(raw).ok_or_else(|| {
-                Error::Captcha(format!("Proxy NopeCHA không hợp lệ: {raw}"))
-            })?),
-            None => None,
-        };
-        for key in &config.nopecha_keys {
-            let base = config.nopecha_base_url.trim_end_matches('/');
-            // With no proxy configured, try NopeCHA's direct connection instead
-            // of refusing before the request.
-            let mut payload = json!({
-                "key": key,
-                "type": "turnstile",
-                "sitekey": website_key,
-                "url": website_url,
-            });
-            if let Some(proxy) = &proxy_payload {
-                payload["proxy"] = proxy.clone();
-            }
-            if let Some(action) = action {
-                payload["data"] = json!({ "action": action });
-            }
-            match nopecha_token(client, base, key, &payload).await {
-                Ok(token) => {
-                    log_nopecha_usage(client, config, "turnstile", 20);
-                    return Ok(token);
+        if let Some(proxy_raw) = config.nopecha_proxy.as_deref() {
+            match parse_nopecha_proxy(proxy_raw) {
+                Some(proxy) => {
+                    for key in &config.nopecha_keys {
+                        let base = config.nopecha_base_url.trim_end_matches('/');
+                        let mut payload = json!({
+                            "key": key,
+                            "type": "turnstile",
+                            "sitekey": website_key,
+                            "url": website_url,
+                            "proxy": proxy,
+                        });
+                        if let Some(action) = action {
+                            payload["data"] = json!({ "action": action });
+                        }
+                        match nopecha_token(client, base, key, &payload).await {
+                            Ok(token) => {
+                                log_nopecha_usage(client, config, "turnstile", 20);
+                                return Ok(token);
+                            }
+                            Err(err) => last_error = err.to_string(),
+                        }
+                    }
                 }
-                Err(err) => last_error = err.to_string(),
+                None => {
+                    last_error = "Invalid Nopecha Turnstile proxy configuration".to_string();
+                }
             }
+        } else {
+            last_error =
+                "Nopecha Turnstile requires a proxy (set CAPTCHA_PROXY_URL or provide CAP_SOLVER_KEY)"
+                    .to_string();
         }
     }
     Err(Error::Captcha(if last_error.is_empty() {
@@ -525,55 +480,39 @@ pub(crate) async fn solve_turnstile(
     }))
 }
 
-/// NopeCHA's Turnstile endpoint wants a structured proxy object, not a URL
-/// string. Like the old hddt parser, a SOCKS proxy carrying credentials is sent
-/// as HTTP CONNECT because the VN proxy accepts both and NopeCHA ignores SOCKS
-/// auth.
-fn nopecha_proxy_payload(raw: &str) -> Option<Value> {
-    let cleaned = raw.trim();
-    if cleaned.is_empty() {
-        return None;
-    }
-    let source = if cleaned.contains("://") {
-        cleaned.to_string()
-    } else {
-        format!("http://{cleaned}")
-    };
-    let parsed = url::Url::parse(&source).ok()?;
+fn parse_nopecha_proxy(raw: &str) -> Option<Value> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
     let mut scheme = parsed.scheme().to_lowercase();
-    let username = decode_url_component(parsed.username());
-    let password = decode_url_component(parsed.password().unwrap_or(""));
+    let username = percent_decode(parsed.username());
+    let password = percent_decode(parsed.password().unwrap_or(""));
+    // NopeCHA ignores auth for SOCKS proxies; the VN proxy accepts HTTP CONNECT too.
     if matches!(scheme.as_str(), "socks" | "socks5" | "socks5h")
         && (!username.is_empty() || !password.is_empty())
     {
         scheme = "http".to_string();
     }
     let host = parsed.host_str()?.to_string();
-    let port = parsed.port().or_else(|| match scheme.as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        "socks" | "socks5" | "socks5h" => Some(1080),
-        _ => None,
-    })?;
-    let mut payload = json!({ "scheme": scheme, "host": host, "port": port });
+    let port = parsed
+        .port()
+        .unwrap_or_else(|| if scheme == "https" { 443 } else { 80 });
+    let mut proxy = json!({"scheme": scheme, "host": host, "port": port});
     if !username.is_empty() {
-        payload["username"] = json!(username);
+        proxy["username"] = json!(username);
     }
     if !password.is_empty() {
-        payload["password"] = json!(password);
+        proxy["password"] = json!(password);
     }
-    Some(payload)
+    Some(proxy)
 }
 
-fn decode_url_component(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
-            if let Some(value) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                out.push(value);
+            if let (Some(high), Some(low)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+                out.push((high << 4) | low);
                 i += 3;
                 continue;
             }
@@ -582,6 +521,15 @@ fn decode_url_component(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Solve a slider captcha using Nopecha's GeeTest API. Returns the X offset in pixels.
@@ -1030,8 +978,6 @@ mod tests {
             let _ = tx.send(req);
         });
 
-        std::env::set_var("NEXT_PUBLIC_SUPABASE_URL", format!("http://{addr}"));
-        std::env::set_var("SUPABASE_SECRET_KEY", "secret-key");
         let client = Client::new();
         let config = CaptchaConfig {
             nopecha_keys: vec!["k1".to_string()],
@@ -1040,6 +986,8 @@ mod tests {
                 user_id: "user-42".to_string(),
                 user_email: Some("u@example.com".to_string()),
             }),
+            nopecha_usage_base_url: Some(format!("http://{addr}")),
+            nopecha_usage_key: Some("secret-key".to_string()),
             ..CaptchaConfig::default()
         };
         let solved = solve_text(&client, &config, b"fake-image-bytes")
@@ -1051,8 +999,6 @@ mod tests {
             .await
             .expect("join")
             .expect("usage log request");
-        std::env::remove_var("NEXT_PUBLIC_SUPABASE_URL");
-        std::env::remove_var("SUPABASE_SECRET_KEY");
         assert!(
             req.starts_with("POST /rest/v1/nopecha_usage HTTP/1.1"),
             "{req}"
@@ -1090,6 +1036,20 @@ mod tests {
         assert_eq!(solved, "WXYZ");
     }
 
+    #[test]
+    fn parses_nopecha_proxy_as_object() {
+        let auth = parse_nopecha_proxy("socks5://user:pass@1.2.3.4:1080").expect("proxy");
+        assert_eq!(auth["scheme"], "http");
+        assert_eq!(auth["host"], "1.2.3.4");
+        assert_eq!(auth["port"], 1080);
+        assert_eq!(auth["username"], "user");
+        assert_eq!(auth["password"], "pass");
+
+        let no_auth = parse_nopecha_proxy("socks5://1.2.3.4:1080").expect("proxy");
+        assert_eq!(no_auth["scheme"], "socks5");
+        assert!(no_auth.get("username").is_none());
+    }
+
     #[tokio::test]
     async fn solves_recaptcha_v3_via_capsolver() {
         let base = spawn_mock_server(2, |method, path| match (method, path) {
@@ -1121,22 +1081,4 @@ mod tests {
         .expect("solve v3");
         assert_eq!(token, "TOKEN123");
     }
-    #[test]
-    fn turnstile_proxy_is_sent_as_a_structured_object() {
-        let payload = super::nopecha_proxy_payload("socks5://user:pass@118.70.128.60:41954")
-            .expect("proxy object");
-        assert_eq!(payload["scheme"], "http");
-        assert_eq!(payload["host"], "118.70.128.60");
-        assert_eq!(payload["port"], 41954);
-        assert_eq!(payload["username"], "user");
-        assert_eq!(payload["password"], "pass");
-
-        let payload = super::nopecha_proxy_payload("socks5://118.70.128.60:1080").expect("object");
-        assert_eq!(payload["scheme"], "socks5");
-        assert_eq!(payload["port"], 1080);
-        assert!(payload.get("username").is_none());
-
-        assert!(super::nopecha_proxy_payload(" ").is_none());
-    }
-
 }

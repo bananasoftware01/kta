@@ -13,16 +13,51 @@ const GDT_API: &str = "https://hoadondientu.gdt.gov.vn/api";
 const UA_CHROME: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
+/// Proxy URLs supplied by the API process (never read from env in this crate).
+#[derive(Debug, Clone, Default)]
+pub struct ProxyConfig {
+    pub vnpt: Option<String>,
+    pub meinvoice: Option<String>,
+    pub captcha: Option<String>,
+}
+
+impl ProxyConfig {
+    pub fn vnpt_url(&self) -> Option<&str> {
+        self.vnpt.as_deref().or(self.captcha.as_deref())
+    }
+
+    pub fn meinvoice_url(&self) -> Option<&str> {
+        self.meinvoice.as_deref().or(self.vnpt.as_deref())
+    }
+
+    pub fn captcha_url(&self) -> Option<&str> {
+        self.captcha
+            .as_deref()
+            .or(self.vnpt.as_deref())
+            .or(self.meinvoice.as_deref())
+    }
+}
+
+/// Runtime configuration supplied by the API process.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeConfig {
+    pub captcha: CaptchaConfig,
+    pub proxies: ProxyConfig,
+    pub pdf_worker_url: Option<String>,
+}
+
 /// Runtime dependencies shared by all provider implementations.
 #[derive(Debug, Clone)]
 pub struct DownloadContext {
     pub client: Client,
     pub captcha: CaptchaConfig,
+    pub proxies: ProxyConfig,
+    pub(crate) pdf_worker_url: Option<String>,
     pub(crate) timeout: Duration,
 }
 
 impl DownloadContext {
-    pub fn new(captcha: CaptchaConfig, timeout: Duration) -> Result<Self> {
+    pub fn new(config: RuntimeConfig, timeout: Duration) -> Result<Self> {
         let client = Client::builder()
             .timeout(timeout)
             .cookie_store(true)
@@ -30,21 +65,21 @@ impl DownloadContext {
             .build()?;
         Ok(Self {
             client,
-            captcha,
+            captcha: config.captcha,
+            proxies: config.proxies,
+            pdf_worker_url: config.pdf_worker_url,
             timeout,
         })
     }
 
-    /// Build a client using the first configured proxy env var (SOCKS proxies are
-    /// resolved remotely via socks5h, matching hddt's socks-proxy-agent behavior).
-    pub(crate) fn client_with_proxy(&self, env_names: &[&str]) -> Result<Client> {
+    /// Build a client using an explicit proxy URL (SOCKS proxies are resolved
+    /// remotely via socks5h, matching hddt's socks-proxy-agent behavior).
+    pub(crate) fn client_with_proxy(&self, raw_proxy: Option<&str>) -> Result<Client> {
         let mut builder = Client::builder()
             .timeout(self.timeout)
             .cookie_store(true)
             .user_agent(UA_CHROME);
-        if let Some(raw) = env_names
-            .iter()
-            .find_map(|name| std::env::var(name).ok())
+        if let Some(raw) = raw_proxy
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
         {
@@ -55,11 +90,40 @@ impl DownloadContext {
             } else {
                 raw
             };
-            builder = builder.proxy(Proxy::all(&proxy).map_err(|e| {
+            // The configured VN proxy rejects SOCKS auth but accepts HTTP CONNECT.
+            let proxy = if (proxy.starts_with("socks5h://") || proxy.starts_with("socks5://"))
+                && proxy.contains('@')
+            {
+                let rest = proxy
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&proxy);
+                format!("http://{rest}")
+            } else {
+                proxy
+            };
+            let mut parsed = url::Url::parse(&proxy).map_err(|e| {
                 Error::Provider(format!("invalid proxy configuration: {e}"))
-            })?);
+            })?;
+            let username = parsed.username().to_string();
+            let password = parsed.password().map(str::to_string);
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            let mut proxy = Proxy::all(parsed.as_str()).map_err(|e| {
+                Error::Provider(format!("invalid proxy configuration: {e}"))
+            })?;
+            if !username.is_empty() || password.is_some() {
+                proxy = proxy.basic_auth(&username, password.as_deref().unwrap_or(""));
+            }
+            builder = builder.proxy(proxy);
         }
         Ok(builder.build()?)
+    }
+
+    pub(crate) fn with_proxied_client(&self, raw_proxy: Option<&str>) -> Result<Self> {
+        let mut cloned = self.clone();
+        cloned.client = self.client_with_proxy(raw_proxy)?;
+        Ok(cloned)
     }
 
     pub(crate) async fn response_bytes(
@@ -109,10 +173,10 @@ impl DownloadContext {
     }
 
     pub(crate) async fn render_html_to_pdf(&self, html: &str) -> Result<Vec<u8>> {
-        let url = std::env::var("PDF_WORKER_URL")
-            .or_else(|_| std::env::var("GOTENBERG_URL"))
-            .ok()
-            .map(|v| v.trim().to_string())
+        let url = self
+            .pdf_worker_url
+            .as_deref()
+            .map(str::trim)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 Error::Provider(
@@ -123,7 +187,7 @@ impl DownloadContext {
             .file_name("index.html")
             .mime_str("text/html; charset=utf-8")?;
         let form = reqwest::multipart::Form::new().part("files", part);
-        let mut req = self.client.post(&url).multipart(form);
+        let mut req = self.client.post(url).multipart(form);
         if url.contains("/api/pdf") {
             req = req.header(ORIGIN, "https://taihoadon.online");
         }

@@ -1201,6 +1201,10 @@ pub const VNPT_LINKS: &[(&str, &str)] = &[
     ("0313941485", "https://0313941485-tt78.vnpt-invoice.com.vn"),
     ("5900182337-001", "https://hoadon.petrolimex.com.vn"),
     (
+        "0304741634-015",
+        "https://lottezettaplex-tt78.vnpt-invoice.com.vn",
+    ),
+    (
         "0304741634",
         "https://lottemart-nsg-tt78.vnpt-invoice.com.vn",
     ),

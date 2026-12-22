@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use invoice_finder::CaptchaConfig;
+use invoice_finder::captcha::{DEFAULT_CAPSOLVER_BASE, DEFAULT_NOPECHA_BASE};
+use invoice_finder::{CaptchaConfig, ProxyConfig, RuntimeConfig};
 use serde_json::Value;
 
 use crate::application::{AppSettings, CaptchaSettings};
@@ -25,31 +26,77 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     save_to(&path, settings)
 }
 
-/// The effective invoice-finder captcha config: environment variables first,
-/// then any non-empty value the user saved in the settings window.
-pub fn captcha_config(settings: &CaptchaSettings) -> CaptchaConfig {
-    let mut config = CaptchaConfig::from_env();
+fn runtime_config_with(
+    settings: &CaptchaSettings,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> RuntimeConfig {
+    let env_any = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| env(name))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
     let field = |value: &str| {
         let trimmed = value.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
+    let nopecha_raw = env_any(&["NOPECHA_KEYS", "NOPECHA_KEY"]).unwrap_or_default();
+    let nopecha_keys = split_nopecha_keys(&nopecha_raw);
+    let mut proxies = ProxyConfig {
+        vnpt: env_any(&["PROXY_VNPT2"]),
+        meinvoice: env_any(&["PROXY_MEINVOICE"]),
+        captcha: env_any(&["CAPTCHA_PROXY_URL"]),
+    };
+    let mut captcha = CaptchaConfig {
+        ocr_endpoint: env_any(&["CAPTCHA_OCR_ENDPOINT", "OCR_ENDPOINT"]),
+        ocr_api_key: env_any(&["CAPTCHA_OCR_API_KEY", "OCR_API_KEY"]),
+        capsolver_key: env_any(&["CAP_SOLVER_KEY", "CAPSOLVER_KEY"]),
+        nopecha_keys,
+        capsolver_base_url: env_any(&["CAPSOLVER_API_BASE"])
+            .unwrap_or_else(|| DEFAULT_CAPSOLVER_BASE.to_string()),
+        nopecha_base_url: env_any(&["NOPECHA_API_BASE"])
+            .unwrap_or_else(|| DEFAULT_NOPECHA_BASE.to_string()),
+        nopecha_proxy: proxies.captcha_url().map(str::to_string),
+        usage_user: None,
+        nopecha_usage_base_url: env_any(&["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_URL"]),
+        nopecha_usage_key: env_any(&["SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY"]),
+    };
+
     if let Some(value) = field(&settings.ocr_endpoint) {
-        config.ocr_endpoint = Some(value);
+        captcha.ocr_endpoint = Some(value);
     }
     if let Some(value) = field(&settings.ocr_api_key) {
-        config.ocr_api_key = Some(value);
+        captcha.ocr_api_key = Some(value);
     }
     if let Some(value) = field(&settings.capsolver_key) {
-        config.capsolver_key = Some(value);
+        captcha.capsolver_key = Some(value);
     }
     let keys = split_nopecha_keys(&settings.nopecha_keys);
     if !keys.is_empty() {
-        config.nopecha_keys = keys;
+        captcha.nopecha_keys = keys;
     }
     if let Some(value) = field(&settings.proxy_url) {
-        config.nopecha_proxy = Some(value);
+        proxies.captcha = Some(value);
     }
-    config
+    captcha.nopecha_proxy = proxies.captcha_url().map(str::to_string);
+
+    RuntimeConfig {
+        captcha,
+        proxies,
+        pdf_worker_url: env_any(&["PDF_WORKER_URL", "GOTENBERG_URL"]),
+    }
+}
+
+/// The effective invoice-finder runtime config: kta's environment variables
+/// first, then any non-empty value the user saved in the settings window.
+pub fn runtime_config(settings: &CaptchaSettings) -> RuntimeConfig {
+    runtime_config_with(settings, &|name| std::env::var(name).ok())
+}
+
+/// The captcha part of [`runtime_config`], for callers that only need captcha.
+pub fn captcha_config(settings: &CaptchaSettings) -> CaptchaConfig {
+    runtime_config(settings).captcha
 }
 
 fn split_nopecha_keys(raw: &str) -> Vec<String> {
@@ -239,6 +286,50 @@ mod tests {
         assert_eq!(config.capsolver_key.as_deref(), Some("cap-key"));
         assert_eq!(config.nopecha_keys, vec!["one", "two", "three"]);
         assert_eq!(config.nopecha_proxy.as_deref(), Some("http://proxy.example:8080"));
+    }
+
+    #[test]
+    fn runtime_config_parses_environment_and_keeps_saved_overrides() {
+        use super::runtime_config_with;
+        use std::collections::HashMap;
+
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("NOPECHA_KEYS", "env-one, env-two"),
+            ("CAPTCHA_OCR_ENDPOINT", "https://env.example/solve"),
+            ("CAP_SOLVER_KEY", "env-cap"),
+            ("CAPSOLVER_API_BASE", "https://capsolver.example"),
+            ("NOPECHA_API_BASE", "https://nopecha.example"),
+            ("PROXY_VNPT2", "socks5://vnpt:1080"),
+            ("PROXY_MEINVOICE", "socks5://meinvoice:1080"),
+            ("CAPTCHA_PROXY_URL", "http://captcha:8080"),
+            ("NEXT_PUBLIC_SUPABASE_URL", "https://supabase.example"),
+            ("SUPABASE_SECRET_KEY", "secret"),
+            ("GOTENBERG_URL", "https://gotenberg.example"),
+        ]);
+        let lookup = |name: &str| env.get(name).map(|value| (*value).to_string());
+        let settings = CaptchaSettings {
+            capsolver_key: "saved-cap".into(),
+            nopecha_keys: "saved-one; saved-two".into(),
+            proxy_url: "http://saved-proxy:8080".into(),
+            ..CaptchaSettings::default()
+        };
+        let runtime = runtime_config_with(&settings, &lookup);
+        assert_eq!(runtime.captcha.ocr_endpoint.as_deref(), Some("https://env.example/solve"));
+        assert_eq!(runtime.captcha.capsolver_key.as_deref(), Some("saved-cap"));
+        assert_eq!(runtime.captcha.nopecha_keys, vec!["saved-one", "saved-two"]);
+        assert_eq!(runtime.captcha.capsolver_base_url, "https://capsolver.example");
+        assert_eq!(runtime.captcha.nopecha_base_url, "https://nopecha.example");
+        assert_eq!(runtime.captcha.nopecha_usage_base_url.as_deref(), Some("https://supabase.example"));
+        assert_eq!(runtime.captcha.nopecha_usage_key.as_deref(), Some("secret"));
+        assert_eq!(runtime.proxies.vnpt.as_deref(), Some("socks5://vnpt:1080"));
+        assert_eq!(runtime.proxies.meinvoice.as_deref(), Some("socks5://meinvoice:1080"));
+        assert_eq!(runtime.proxies.captcha.as_deref(), Some("http://saved-proxy:8080"));
+        assert_eq!(runtime.captcha.nopecha_proxy.as_deref(), Some("http://saved-proxy:8080"));
+        assert_eq!(runtime.pdf_worker_url.as_deref(), Some("https://gotenberg.example"));
+
+        let runtime = runtime_config_with(&CaptchaSettings::default(), &lookup);
+        assert_eq!(runtime.captcha.nopecha_proxy.as_deref(), Some("http://captcha:8080"));
+        assert_eq!(runtime.captcha.nopecha_keys, vec!["env-one", "env-two"]);
     }
 
     #[test]

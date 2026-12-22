@@ -164,8 +164,8 @@ async fn download_meinvoice_once(
 }
 
 async fn download_meinvoice(ctx: &DownloadContext, invoice: &Invoice) -> Result<Vec<u8>> {
-    let proxied_client = ctx.client_with_proxy(&["PROXY_MEINVOICE", "PROXY_VNPT2"])?;
-    let direct_client = ctx.client_with_proxy(&[])?;
+    let proxied_client = ctx.client_with_proxy(ctx.proxies.meinvoice_url())?;
+    let direct_client = ctx.client_with_proxy(None)?;
     let mut last_error: Option<Error> = None;
     for attempt in 1..=3 {
         let result = download_meinvoice_once(invoice, &proxied_client).await;

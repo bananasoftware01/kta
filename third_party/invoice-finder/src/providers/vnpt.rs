@@ -1,10 +1,21 @@
 use super::prelude::*;
 
 async fn download_vnpt(ctx: &DownloadContext, invoice: &Invoice) -> Result<Vec<u8>> {
+    let proxied = if ctx.proxies.vnpt_url().is_some() {
+        ctx.with_proxied_client(ctx.proxies.vnpt_url())?
+    } else {
+        ctx.clone()
+    };
+    let ctx = &proxied;
     let mut candidate_fkeys: Vec<String> = Vec::new();
     let mhdon = invoice.mhdon.trim();
     if !mhdon.is_empty() && mhdon != "null" && mhdon != "undefined" {
         candidate_fkeys.push(mhdon.to_string());
+    }
+    if let Some(code) = lookup_code(invoice) {
+        if !candidate_fkeys.contains(&code) {
+            candidate_fkeys.push(code);
+        }
     }
     if let Some(extra) = find_extra(invoice, "extra") {
         if !candidate_fkeys.contains(&extra) {
@@ -513,8 +524,17 @@ impl InvoiceProvider for VnptProvider {
         "VNPT"
     }
     fn detect(&self, invoice: &Invoice) -> bool {
-        invoice.msttcgp.trim().starts_with("0100684378")
+        if invoice.msttcgp.trim().starts_with("0100684378")
             || invoice.tvandnkntt.trim().starts_with("0100684378")
+            || invoice.provider.to_lowercase().contains("vnpt")
+            || invoice.provider_lookup_url.contains("vnpt-invoice")
+        {
+            return true;
+        }
+        if invoice.msttcgp.trim().is_empty() && invoice.tvandnkntt.trim().is_empty() {
+            return vnpt_seller_mapping(invoice.nbmst.trim());
+        }
+        false
     }
     fn can_download(&self, invoice: &Invoice) -> bool {
         !invoice.nbmst.trim().is_empty()
@@ -526,7 +546,7 @@ impl InvoiceProvider for VnptProvider {
         let code = if !mhdon.is_empty() && mhdon != "null" && mhdon != "undefined" {
             Some(mhdon.to_string())
         } else {
-            find_extra(invoice, "extra")
+            find_extra(invoice, "extra").or_else(|| lookup_code(invoice))
         };
         ProviderLookupInfo {
             url: Some(url),
@@ -543,6 +563,17 @@ impl InvoiceProvider for VnptProvider {
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(download_vnpt(ctx, invoice))
     }
+}
+
+fn vnpt_seller_mapping(nbmst: &str) -> bool {
+    use crate::vnpt_data::{
+        find_matching_mst, VNPT_LINKS, VNPT_MST_MAP, VNPT_PREFIX_MAP, VNPT_TIER1_MAP,
+    };
+    !nbmst.is_empty()
+        && (find_matching_mst(VNPT_MST_MAP, nbmst).is_some()
+            || find_matching_mst(VNPT_LINKS, nbmst).is_some()
+            || find_matching_mst(VNPT_PREFIX_MAP, nbmst).is_some()
+            || find_matching_mst(VNPT_TIER1_MAP, nbmst).is_some())
 }
 
 fn vnpt_lookup_base(invoice: &Invoice) -> Option<String> {

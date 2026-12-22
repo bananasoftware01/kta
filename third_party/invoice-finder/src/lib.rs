@@ -22,7 +22,7 @@ pub mod xml;
 
 pub use captcha::{CaptchaConfig, CaptchaUsageUser};
 pub use catalog::{get_provider_detail, ProviderInfo, PROVIDER_LIST};
-pub use context::DownloadContext;
+pub use context::{DownloadContext, ProxyConfig, RuntimeConfig};
 pub use download::{download_original_pdf, extract_pdf_from_zip, DownloadedPdf, Downloader};
 pub use error::{Error, Result};
 pub use lookup::{

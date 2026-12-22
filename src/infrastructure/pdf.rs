@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::Local;
-use invoice_finder::{CaptchaConfig, Downloader, Invoice as FinderInvoice};
+use invoice_finder::{Downloader, Invoice as FinderInvoice, RuntimeConfig};
 
 use crate::application::{
     AppSettings, CaptchaSettings, FetchProgress, PdfSync, RepositoryError, RepositoryResult,
@@ -32,11 +32,12 @@ const PDF_TIMEOUT: Duration = Duration::from_secs(90);
 pub struct InvoicePdfSync {
     repository: SqliteRepository,
     files: FileStore,
-    /// Current captcha credentials. The settings window replaces this live, so
-    /// the next download uses the new keys without a restart.
-    captcha: Arc<RwLock<CaptchaConfig>>,
+    /// Current runtime configuration (captcha, proxies, renderer URL). The
+    /// settings window replaces this live, so the next download uses the new
+    /// keys without a restart.
+    runtime: Arc<RwLock<RuntimeConfig>>,
     /// A fixed downloader for tests or a custom provider registry; production
-    /// builds one from the current captcha config for each pass.
+    /// builds one from the current runtime config for each pass.
     fixed_downloader: Option<Downloader>,
     timeout: Duration,
 }
@@ -48,7 +49,9 @@ impl InvoicePdfSync {
         Ok(Self {
             repository,
             files,
-            captcha: Arc::new(RwLock::new(CaptchaConfig::from_env())),
+            runtime: Arc::new(RwLock::new(super::settings::runtime_config(
+                &CaptchaSettings::default(),
+            ))),
             fixed_downloader: None,
             timeout: PDF_TIMEOUT,
         })
@@ -64,7 +67,7 @@ impl InvoicePdfSync {
         Ok(Self {
             repository,
             files,
-            captcha: Arc::new(RwLock::new(super::settings::captcha_config(
+            runtime: Arc::new(RwLock::new(super::settings::runtime_config(
                 &settings.captcha,
             ))),
             fixed_downloader: None,
@@ -81,7 +84,7 @@ impl InvoicePdfSync {
         Self {
             repository,
             files,
-            captcha: Arc::new(RwLock::new(CaptchaConfig::default())),
+            runtime: Arc::new(RwLock::new(RuntimeConfig::default())),
             fixed_downloader: Some(downloader),
             timeout: PDF_TIMEOUT,
         }
@@ -97,12 +100,12 @@ impl InvoicePdfSync {
         if let Some(downloader) = &self.fixed_downloader {
             return Ok(downloader.clone());
         }
-        let captcha = self
-            .captcha
+        let runtime = self
+            .runtime
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        Downloader::with_captcha(captcha)
+        Downloader::with_runtime_config(self.timeout, runtime)
             .map_err(|error| RepositoryError(format!("Không tạo được bộ tải PDF gốc: {error}")))
     }
 
@@ -260,9 +263,9 @@ pub(crate) fn pdf_on_disk(files: &FileStore, company: &Company, invoice: &Invoic
 impl PdfSync for InvoicePdfSync {
     fn set_captcha(&self, settings: &CaptchaSettings) {
         *self
-            .captcha
+            .runtime
             .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = super::settings::captcha_config(settings);
+            .unwrap_or_else(|poison| poison.into_inner()) = super::settings::runtime_config(settings);
     }
 
     fn fetch_pdf(&self, company: &Company, invoice: &Invoice) -> RepositoryResult<()> {
