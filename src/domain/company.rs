@@ -26,6 +26,17 @@ pub struct CompanySettings {
     pub invoices: InvoiceSync,
     /// dichvucong: the submitted declarations ("Chứng từ") to import.
     pub documents: DocumentSync,
+    /// Gmail mailbox scanned when the user asks for PDFs from email.
+    #[serde(default)]
+    pub gmail: GmailSettings,
+}
+
+/// Gmail login for the mailbox that receives invoice emails. Gmail requires an
+/// app password (not the normal account password) when 2-step verification is on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GmailSettings {
+    pub account: Account,
 }
 
 /// Login for a remote service. An empty username means no account is set.

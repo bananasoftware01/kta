@@ -28,7 +28,8 @@ use crate::domain::{
 };
 
 use crate::ui::document_table::DocumentTableDelegate;
-use crate::ui::invoice_table::{InvoiceTableDelegate, SortCallback};
+use crate::ui::detail_panel::PdfRequested;
+use crate::ui::invoice_table::{InvoiceTableDelegate, PdfCallback, SortCallback};
 
 pub struct PanelClosed(pub WorkspaceTab);
 pub struct PanelActivated(pub WorkspaceTab);
@@ -42,6 +43,12 @@ pub struct FetchRangeRequested(pub WorkspaceTab);
 /// The user asked for the shown range's missing details (line items), without
 /// reading the list again.
 pub struct DetailPassRequested(pub WorkspaceTab);
+
+/// The user asked for the shown range's missing original PDFs (one bulk pass).
+pub struct PdfPassRequested(pub WorkspaceTab);
+
+/// The user asked to scan Gmail for the shown range's missing original PDFs.
+pub struct GmailPassRequested(pub WorkspaceTab);
 
 /// The user wants to open an invoice XML from disk and, if it belongs here,
 /// import it into this book.
@@ -229,6 +236,11 @@ pub struct DataViewPanel {
     details: (usize, usize),
     /// A detail pass is running for this tab's book.
     detailing: bool,
+    /// Original PDFs downloaded so far and how many the running pass intends
+    /// to fetch. Zero while no PDF pass is running.
+    pdf: (usize, usize),
+    /// An original-PDF pass is running for this tab's book.
+    pdfing: bool,
     /// How many of the shown range's invoices have their detail on disk, from
     /// the last page the store answered. The rows alone cannot say it: they are
     /// capped and filtered, this is the whole range.
@@ -240,6 +252,8 @@ pub struct DataViewPanel {
     custom_range: Option<Entity<DatePickerState>>,
     /// A header click: tells the panel to re-read the rows in the new order.
     on_sort: SortCallback,
+    /// A row menu click: asks for this invoice's original PDF.
+    on_pdf: PdfCallback,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -298,6 +312,15 @@ impl DataViewPanel {
             })
         };
 
+        let on_pdf: PdfCallback = {
+            let panel = cx.weak_entity();
+            Rc::new(move |invoice, cx| {
+                panel
+                    .update(cx, |_, cx| cx.emit(PdfRequested(invoice)))
+                    .ok();
+            })
+        };
+
         let mut panel = Self {
             target,
             focus_handle: cx.focus_handle(),
@@ -308,19 +331,24 @@ impl DataViewPanel {
             fetch: FetchState::Idle,
             details: (0, 0),
             detailing: false,
+            pdf: (0, 0),
+            pdfing: false,
             detail_coverage: DetailCoverage::default(),
             queued: 0,
             search: search.clone(),
             custom_range: custom_range.clone(),
             on_sort: on_sort.clone(),
+            on_pdf: on_pdf.clone(),
             _subscriptions: Vec::new(),
         };
 
-        // The table was built before the panel existed, so the callback that
-        // turns a header click into a query is attached here.
+        // The table was built before the panel existed, so the callbacks that
+        // turn a header click into a query and a row menu click into a PDF
+        // request are attached here.
         if let Some(table) = &table {
             table.update(cx, |state, _| {
                 state.delegate_mut().set_on_sort(Some(on_sort.clone()));
+                state.delegate_mut().set_on_pdf(Some(on_pdf.clone()));
             });
         }
 
@@ -409,6 +437,22 @@ impl DataViewPanel {
         }
     }
 
+    /// The original-PDF pass reported how far it has got, and whether it is
+    /// still running.
+    pub fn set_pdf(
+        &mut self,
+        done: usize,
+        total: usize,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pdf != (done, total) || self.pdfing != running {
+            self.pdf = (done, total);
+            self.pdfing = running;
+            cx.notify();
+        }
+    }
+
     /// A page counter moved: the row count, and the portal's expected total.
     pub fn set_fetch_invoices(&mut self, invoices: usize, expected: usize, cx: &mut Context<Self>) {
         if let FetchState::Loading {
@@ -454,10 +498,13 @@ impl DataViewPanel {
                 if let ViewData::Invoices(state) = &self.data {
                     let side = self.side();
                     let on_sort = self.on_sort.clone();
+                    let on_pdf = self.on_pdf.clone();
                     let sort = self.filter.sort;
                     state.update(cx, |state, cx| {
-                        *state.delegate_mut() =
+                        let mut delegate =
                             InvoiceTableDelegate::with_sort(page, side, sort, Some(on_sort));
+                        delegate.set_on_pdf(Some(on_pdf));
+                        *state.delegate_mut() = delegate;
                         state.refresh(cx);
                     });
                 }
@@ -618,6 +665,10 @@ impl DataViewPanel {
             }
             FetchState::Failed(error) => format!("Tải lỗi: {error}"),
             // The list is on disk; the second, slower phase is what is running.
+            FetchState::Idle if self.pdfing => match self.pdf {
+                (done, total) if total > 0 => format!("Đang tải PDF gốc {done}/{total}…"),
+                _ => "Đang tải PDF gốc…".to_string(),
+            },
             FetchState::Idle if self.detailing => {
                 let noun = if self.is_documents() {
                     "tệp"
@@ -675,6 +726,10 @@ impl DataViewPanel {
                 // month's total, so the ratio can pass 100%: a bar that reads
                 // 250% is worse than one that sits full.
                 ProgressState::Determinate(((*invoices as f32 / *expected as f32) * 100.).min(100.))
+            }),
+            _ if self.pdfing => Some(match self.pdf {
+                (_, 0) => ProgressState::Indeterminate,
+                (done, total) => ProgressState::Determinate((done as f32 / total as f32) * 100.),
             }),
             _ if self.detailing => Some(match self.details {
                 (_, 0) => ProgressState::Indeterminate,
@@ -1002,7 +1057,10 @@ impl DataViewPanel {
         let panel = cx.entity();
         let folder_panel = panel.clone();
         let import_panel = panel.clone();
+        let pdf_panel = panel.clone();
         let side = self.target.item_kind.side();
+        let pdfing = self.pdfing;
+        let invoices = self.is_invoices();
         Button::new("data-view-more")
             .small()
             .with_variant(ButtonVariant::Ghost)
@@ -1012,6 +1070,36 @@ impl DataViewPanel {
             .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                 let folder_panel = folder_panel.clone();
                 let import_panel = import_panel.clone();
+                let pdf_panel = pdf_panel.clone();
+                let menu = if invoices {
+                    let gmail_panel = pdf_panel.clone();
+                    menu.item(
+                        PopupMenuItem::new(if pdfing {
+                            "Đang tải PDF gốc…"
+                        } else {
+                            "Tải PDF gốc cho kỳ này"
+                        })
+                        .icon(IconName::ArrowDown)
+                        .disabled(pdfing)
+                        .on_click(move |_, _, cx| {
+                            pdf_panel.update(cx, |panel, cx| {
+                                cx.emit(PdfPassRequested(panel.target.clone()))
+                            })
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Tải PDF từ Gmail cho kỳ này")
+                            .icon(IconName::Globe)
+                            .disabled(pdfing)
+                            .on_click(move |_, _, cx| {
+                                gmail_panel.update(cx, |panel, cx| {
+                                    cx.emit(GmailPassRequested(panel.target.clone()))
+                                })
+                            }),
+                    )
+                } else {
+                    menu
+                };
                 menu.item(
                     PopupMenuItem::new("Mở thư mục kỳ này").on_click(move |_, _, cx| {
                         folder_panel.update(cx, |panel, _| {
@@ -1113,6 +1201,7 @@ impl DataViewPanel {
         let (icon, color) = match &self.fetch {
             FetchState::Loading { .. } => (IconName::ArrowDown, theme.primary),
             FetchState::Failed(_) => (IconName::TriangleAlert, theme.danger),
+            FetchState::Idle if self.pdfing => (IconName::ArrowDown, theme.primary),
             FetchState::Idle if self.detailing => (IconName::FileText, theme.primary),
             FetchState::Idle => match self.sync_state() {
                 SyncState::Missing => (IconName::ArrowDown, theme.muted_foreground),
@@ -1126,7 +1215,9 @@ impl DataViewPanel {
         // A read is minutes long, so the one thing that must never stop moving
         // is the icon: the bar fills in steps (a page at a time), the spinner
         // says "still working" between them.
-        let working = matches!(self.fetch, FetchState::Loading { .. }) || self.detailing;
+        let working = matches!(self.fetch, FetchState::Loading { .. })
+            || self.detailing
+            || self.pdfing;
         v_flex()
             .w_full()
             .border_b_1()
@@ -1505,6 +1596,9 @@ impl EventEmitter<PanelActivated> for DataViewPanel {}
 impl EventEmitter<FilterChanged> for DataViewPanel {}
 impl EventEmitter<FetchRangeRequested> for DataViewPanel {}
 impl EventEmitter<DetailPassRequested> for DataViewPanel {}
+impl EventEmitter<PdfPassRequested> for DataViewPanel {}
+impl EventEmitter<GmailPassRequested> for DataViewPanel {}
+impl EventEmitter<PdfRequested> for DataViewPanel {}
 impl EventEmitter<ImportXmlRequested> for DataViewPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseTabRequested> for DataViewPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseOtherTabsRequested> for DataViewPanel {}

@@ -35,6 +35,26 @@
       a refusal shows in a strip and the invoice stays readable. Importing writes
       the file, the row and the detail, and moves the book tab to that invoice's
       month.
+- [x] another source for original PDFs — **Gmail**: each company can save a Gmail
+      address and app password on the `Gmail` tab of its settings. The invoice
+      list's `⋯ → Tải PDF từ Gmail cho kỳ này` scans that mailbox for the shown
+      period (padded by 14 days for delivery lag), and `Bản gốc → Tìm trong
+      Gmail` scans for one invoice. XML attachments identify the invoice exactly;
+      PDF-only mail is matched by invoice number plus seller tax code/symbol (or a
+      unique number) before the PDF is saved and indexed like any other original.
+      The scan only fills invoices missing a PDF and runs in the background with
+      progress, timeout and cancel in the queue dock.
+- [x] app-wide settings (`⌘,` / `Ctrl+,`, the gear in the title bar, or
+      `Cài đặt…` in the command palette): theme picker (applies immediately) and
+      the NopeCHA keys used for original-PDF downloads, plus the proxy needed by
+      NopeCHA Turnstile providers such as XInvoice; both rows have a `Kiểm tra`
+      button (NopeCHA checks the keys/credit, Proxy opens NopeCHA through the
+      proxy). An `Nâng cao` toggle hides the rarer image-OCR endpoint/key and
+      optional CapSolver fields. Saved in
+      `<user data dir>/kta/settings.json`; empty fields fall back to the
+      corresponding environment variables, and saving applies to the next PDF
+      download without restarting. Future sections can be added as defaulted
+      fields so older files still load.
 - [x] the red banners have a close button.
 - [x] `Bản thuế` sits **in the invoice tab** (`Chi tiết | Bản thuế`), and it works
       the same for an invoice opened from a file. It is the **official GDT
@@ -45,9 +65,12 @@
 - [x] the seller's PDF opens **in the app, in the same tab**: `Chi tiết | Bản thuế |
       Bản gốc` are three views of one invoice, and `Bản gốc` draws the PDF with the
       system web view (`wry` → WKWebView, WebView2 on Windows) — no Preview, no
-      browser, no second tab. `In…` prints it through the system print panel. Until
-      real originals are fetched, it shows a **stand-in PDF** with a `PDF mẫu` note. The same component is where the official HTML rendition goes
-      once we ship the GDT template.
+      browser, no second tab. `In…` prints it through the system print panel.
+      Original PDFs are downloaded straight in the app (the vendored
+      `invoice-finder` crate; no `invoice-api` call) only when asked: the detail
+      tab's `Tải PDF gốc` button or the row menu's `Tải PDF gốc` handles one
+      invoice, and `⋯ → Tải PDF gốc cho kỳ này` syncs the missing PDFs of the
+      shown period in bulk. A list/detail read never fetches PDFs by itself.
 - [x] an invoice's tab is named `HĐ 210 · C26TAA` (number **and** ký hiệu), the
       same label as the breadcrumb's last crumb.
 - [x] the detail tab's header names the invoice instead of repeating its number:

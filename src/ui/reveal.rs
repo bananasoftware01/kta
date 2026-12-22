@@ -125,24 +125,6 @@ pub fn pdf_path(invoice: &Invoice) -> Option<PathBuf> {
     sibling(invoice, KIND_PDF)
 }
 
-/// A stand-in for the seller's PDF, so the viewer can be built and judged before
-/// real originals are fetched.
-///
-/// shortcut: a mock, until a real PDF is available; drop this and the fallback in
-/// `original_pdf` when it is.
-const MOCK_PDF: &[u8] = include_bytes!("mock/invoice.pdf");
-
-/// The document `Bản gốc` shows: the seller's own PDF when it is there, the
-/// stand-in otherwise. `None` only when the mock cannot be written.
-pub fn original_pdf(invoice: &Invoice) -> Option<(PathBuf, bool)> {
-    if let Some(path) = pdf_path(invoice) {
-        return Some((path, false));
-    }
-    let path = std::env::temp_dir().join("kta-mock-invoice.pdf");
-    std::fs::write(&path, MOCK_PDF).ok()?;
-    Some((path, true))
-}
-
 /// Opens a file or folder with the platform's default handler.
 pub fn open_path(path: &Path) {
     #[cfg(target_os = "macos")]

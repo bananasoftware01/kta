@@ -87,14 +87,22 @@ fn rendition_of(detail_json: String, issued_on: chrono::NaiveDate) -> WebDoc {
     WebDoc::page(crate::ui::official::page(&detail_json, Some(issued_on)))
 }
 
-/// The seller's document, ready to show: the PDF when it is there, the stand-in
-/// with a note when it is not.
-fn original_of(invoice: &Invoice) -> Option<WebDoc> {
-    let (path, mock) = crate::ui::reveal::original_pdf(invoice)?;
-    Some(WebDoc::file(
-        path,
-        mock.then(|| "PDF mẫu — chưa có bản gốc thật của hóa đơn này".to_string()),
-    ))
+/// What `Bản gốc` shows: the real PDF when it is on disk, otherwise the one
+/// action that brings it there.
+enum OriginalState {
+    Missing,
+    Loading,
+    Ready(WebDoc),
+    Failed(String),
+}
+
+/// The seller's document when it was already saved or dropped beside the
+/// invoice; otherwise the empty state that offers to fetch it.
+fn original_of(invoice: &Invoice) -> OriginalState {
+    match crate::ui::reveal::pdf_path(invoice) {
+        Some(path) => OriginalState::Ready(WebDoc::file(path, None)),
+        None => OriginalState::Missing,
+    }
 }
 
 /// The file a preview is showing was imported: the invoice is in the store now,
@@ -116,6 +124,12 @@ pub struct PendingImport {
 
 /// The reload button on a detail tab: read this invoice's detail again.
 pub struct DetailReloadRequested(pub Invoice);
+
+/// The user asked to fetch and show this invoice's original PDF.
+pub struct PdfRequested(pub Invoice);
+
+/// The user asked to find this invoice's original PDF in the company's Gmail.
+pub struct GmailPdfRequested(pub Invoice);
 
 /// This invoice's tab came to the front, with the list it was opened from, so
 /// the title bar can point back there.
@@ -149,8 +163,9 @@ pub struct InvoiceDetailPanel {
     /// is what the generator reads, whether the invoice is in the store or came
     /// from a file.
     rendition: Option<WebDoc>,
-    /// The seller's document: the PDF when it is there, the stand-in until then.
-    original: Option<WebDoc>,
+    /// The seller's document: the PDF when it is there, the empty/loading/error
+    /// state that offers to fetch it otherwise.
+    original: OriginalState,
     /// Whether this tab is the one on screen; the web view hides when it is not.
     active: bool,
     table: Entity<TableState<DetailItemsDelegate>>,
@@ -287,6 +302,56 @@ impl InvoiceDetailPanel {
         cx.notify();
     }
 
+    /// Switches this tab to the seller's PDF, the way the row menu's "Xem PDF
+    /// gốc" or the list's request asks.
+    pub fn show_original(&mut self, cx: &mut Context<Self>) {
+        self.show_view(PanelView::Original, cx);
+    }
+
+    /// A PDF download is in flight for this invoice: keep the user on the
+    /// document view and show that it is working.
+    pub fn set_original_loading(&mut self, cx: &mut Context<Self>) {
+        self.original = OriginalState::Loading;
+        cx.notify();
+    }
+
+    /// The PDF landed: drop any old native view and point the document view at
+    /// the new file, so the web engine loads the real bytes.
+    pub fn set_original_ready(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let OriginalState::Ready(doc) = &self.original {
+            *doc.web.borrow_mut() = None;
+        }
+        self.original = OriginalState::Ready(WebDoc::file(path, None));
+        cx.notify();
+    }
+
+    pub fn set_original_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.original = OriginalState::Failed(message);
+        cx.notify();
+    }
+
+    /// The user asked for the original PDF: the root owns the download, the tab
+    /// only says which invoice it is for.
+    fn request_original(&self, cx: &mut Context<Self>) {
+        cx.emit(PdfRequested(self.invoice.clone()));
+    }
+
+    /// The user asked to look for the original PDF in Gmail instead of the
+    /// provider portal.
+    fn request_gmail_original(&self, cx: &mut Context<Self>) {
+        cx.emit(GmailPdfRequested(self.invoice.clone()));
+    }
+
+    /// A bulk pass may have downloaded this invoice's PDF while the tab was
+    /// open: pick it up from disk without disturbing a ready or in-flight view.
+    pub fn refresh_original_pdf(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.original, OriginalState::Missing | OriginalState::Failed(_))
+            && let Some(path) = crate::ui::reveal::pdf_path(&self.invoice)
+        {
+            self.set_original_ready(path, cx);
+        }
+    }
+
     pub fn invoice(&self) -> &Invoice {
         &self.invoice
     }
@@ -303,10 +368,10 @@ impl InvoiceDetailPanel {
         self.view == PanelView::Original
     }
 
-    /// Whether a seller's document (the stand-in counts) is available.
+    /// Whether the seller's real PDF is ready to show.
     #[cfg(test)]
     pub(crate) fn has_original(&self) -> bool {
-        self.original.is_some()
+        matches!(self.original, OriginalState::Ready(_))
     }
 
     /// Whether this invoice can be rendered the official way at all.
@@ -593,6 +658,8 @@ impl InvoiceDetailPanel {
         let theme = cx.theme().clone();
         let rendition = self.view == PanelView::Rendition;
         let original = self.view == PanelView::Original;
+        let has_pdf = matches!(self.original, OriginalState::Ready(_));
+        let can_original = has_pdf || self.pending.is_none();
         let available = self.rendition.is_some();
         h_flex()
             .w_full()
@@ -649,11 +716,13 @@ impl InvoiceDetailPanel {
                         ButtonVariant::Ghost
                     })
                     .label("Bản gốc")
-                    .disabled(self.original.is_none())
-                    .tooltip(if crate::ui::reveal::has_pdf(&self.invoice) {
+                    .disabled(!can_original)
+                    .tooltip(if has_pdf {
                         "Bản gốc (PDF) của hóa đơn"
+                    } else if self.pending.is_some() {
+                        "Nhập hóa đơn vào công ty trước khi tải PDF gốc"
                     } else {
-                        "Chưa có bản gốc thật — đang hiện PDF mẫu"
+                        "Chưa có PDF gốc — bấm để xem và tải"
                     })
                     .on_click(cx.listener(|panel, _, _, cx| {
                         panel.show_view(PanelView::Original, cx);
@@ -709,7 +778,7 @@ impl InvoiceDetailPanel {
                         .on_click(cx.listener(|panel, _, _, _| panel.print_rendition())),
                 )
             })
-            .when(original, |row| {
+            .when(original && has_pdf, |row| {
                 row.child(
                     Button::new("detail-original-out")
                         .xsmall()
@@ -718,7 +787,7 @@ impl InvoiceDetailPanel {
                         .label("Mở ngoài")
                         .tooltip("Mở tệp PDF bằng ứng dụng mặc định")
                         .on_click(cx.listener(|panel, _, _, _| {
-                            if let Some(doc) = &panel.original
+                            if let OriginalState::Ready(doc) = &panel.original
                                 && let WebSource::File(path) = &doc.source
                             {
                                 crate::ui::reveal::open_path(path);
@@ -738,12 +807,14 @@ impl InvoiceDetailPanel {
             .into_any_element()
     }
 
-    /// A line under the header when the document on screen needs explaining — the
-    /// stand-in PDF, today.
+    /// A line under the header when the document on screen needs explaining.
     fn view_note(&self, theme: &gpui_kit::component::Theme) -> Option<AnyElement> {
         let doc = match self.view {
             PanelView::Rendition => self.rendition.as_ref(),
-            PanelView::Original => self.original.as_ref(),
+            PanelView::Original => match &self.original {
+                OriginalState::Ready(doc) => Some(doc),
+                _ => None,
+            },
             PanelView::Detail => None,
         }?;
         if !doc.has_note() {
@@ -777,9 +848,13 @@ impl InvoiceDetailPanel {
     /// other one: a child view floats above the GPUI scene, so only the document
     /// on screen may be visible.
     fn set_web_visible(&self, view: PanelView) {
+        let original_doc = match &self.original {
+            OriginalState::Ready(doc) => Some(doc),
+            _ => None,
+        };
         for (doc_view, doc) in [
             (PanelView::Rendition, self.rendition.as_ref()),
-            (PanelView::Original, self.original.as_ref()),
+            (PanelView::Original, original_doc),
         ] {
             if let Some(doc) = doc
                 && let Some(web) = doc.web.borrow().as_ref()
@@ -807,7 +882,7 @@ impl InvoiceDetailPanel {
 
     /// Prints the seller's document — the PDF prints through the same panel.
     fn print_original(&mut self) {
-        if let Some(doc) = &self.original
+        if let OriginalState::Ready(doc) = &self.original
             && let Some(web) = doc.web.borrow().as_ref()
         {
             web.print();
@@ -894,6 +969,108 @@ impl InvoiceDetailPanel {
                 }),
             ))
             .into_any_element()
+    }
+
+    /// What `Bản gốc` draws before there is a PDF to show: the explicit
+    /// download button, a spinner while it is fetched, or why it failed.
+    fn original_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        match &self.original {
+            OriginalState::Ready(doc) => self.web_body(doc, PanelView::Original, cx),
+            OriginalState::Loading => h_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Spinner::new().small().color(theme.primary))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Đang tải PDF gốc…"),
+                )
+                .into_any_element(),
+            OriginalState::Failed(message) => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(520.))
+                        .child(Alert::error("pdf-failed", message.clone())),
+                )
+                .child(
+                    Button::new("detail-pdf-retry")
+                        .small()
+                        .with_variant(ButtonVariant::Primary)
+                        .icon(IconName::ArrowDown)
+                        .label("Thử lại")
+                        .on_click(cx.listener(|panel, _, _, cx| panel.request_original(cx))),
+                )
+                .into_any_element(),
+            OriginalState::Missing => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_6()
+                .child(
+                    Icon::new(IconName::FileText)
+                        .size(px(32.))
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("Chưa có PDF gốc"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_center()
+                        .max_w(px(440.))
+                        .text_color(theme.muted_foreground)
+                        .child(if self.pending.is_some() {
+                            "Nhập hóa đơn vào công ty trước, rồi tải bản gốc từ nhà cung cấp."
+                        } else {
+                            "Tải bản gốc (PDF) của hóa đơn từ nhà cung cấp. Việc này có thể mất vài giây."
+                        }),
+                )
+                .when(self.pending.is_none(), |state| {
+                    state.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("detail-pdf-download")
+                                    .small()
+                                    .with_variant(ButtonVariant::Primary)
+                                    .icon(IconName::ArrowDown)
+                                    .label("Tải PDF gốc")
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.request_original(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("detail-pdf-gmail")
+                                    .small()
+                                    .with_variant(ButtonVariant::Secondary)
+                                    .icon(IconName::Globe)
+                                    .label("Tìm trong Gmail")
+                                    .tooltip("Quét hộp thư Gmail của công ty để lấy PDF gốc")
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.request_gmail_original(cx)
+                                    })),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        }
     }
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -993,17 +1170,13 @@ impl Render for InvoiceDetailPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let header = self.header(cx);
-        let body = self.body(cx);
         let body = match self.view {
             PanelView::Rendition => match &self.rendition {
                 Some(doc) => self.web_body(doc, PanelView::Rendition, cx),
-                None => body,
+                None => self.body(cx),
             },
-            PanelView::Original => match &self.original {
-                Some(doc) => self.web_body(doc, PanelView::Original, cx),
-                None => body,
-            },
-            PanelView::Detail => body,
+            PanelView::Original => self.original_body(cx),
+            PanelView::Detail => self.body(cx),
         };
         v_flex()
             .size_full()
@@ -1056,7 +1229,7 @@ impl BasePanel for InvoiceDetailPanel {
         if let Some(doc) = &self.rendition {
             *doc.web.borrow_mut() = None;
         }
-        if let Some(doc) = &self.original {
+        if let OriginalState::Ready(doc) = &self.original {
             *doc.web.borrow_mut() = None;
         }
         cx.emit(DetailClosed(self.invoice.id.clone()));
@@ -1102,6 +1275,8 @@ impl Panel for InvoiceDetailPanel {
 impl EventEmitter<PanelEvent> for InvoiceDetailPanel {}
 impl EventEmitter<DetailClosed> for InvoiceDetailPanel {}
 impl EventEmitter<DetailReloadRequested> for InvoiceDetailPanel {}
+impl EventEmitter<PdfRequested> for InvoiceDetailPanel {}
+impl EventEmitter<GmailPdfRequested> for InvoiceDetailPanel {}
 impl EventEmitter<XmlImported> for InvoiceDetailPanel {}
 impl EventEmitter<DetailActivated> for InvoiceDetailPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseTabRequested> for InvoiceDetailPanel {}
@@ -1205,13 +1380,20 @@ mod tests {
                 // placeholder instead of panicking.
                 window.draw(cx).clear(cx);
 
-                // The seller's document is a third view of the same tab: the
-                // stand-in PDF when there is no real one.
-                assert!(panel.read(cx).has_original());
+                // The seller's document is a third view of the same tab: with no
+                // PDF on disk it shows the download state instead of a fake file.
+                assert!(!panel.read(cx).has_original());
                 panel.update(cx, |panel, cx| {
                     panel.show_view(super::PanelView::Original, cx)
                 });
                 assert!(panel.read(cx).is_original());
+                window.draw(cx).clear(cx);
+
+                // Once the PDF lands, the same view shows the real file.
+                panel.update(cx, |panel, cx| {
+                    panel.set_original_ready(std::path::PathBuf::from("/tmp/mock.pdf"), cx)
+                });
+                assert!(panel.read(cx).has_original());
                 window.draw(cx).clear(cx);
 
                 panel.update(cx, |panel, cx| {
@@ -1298,5 +1480,37 @@ mod tests {
         // The event is delivered on the next tick.
         cx.run_until_parked();
         assert_eq!(asked.get(), 1, "the tab asked for its invoice again");
+    }
+
+    /// Asking for the original PDF is an explicit event to the root; the tab
+    /// itself never touches the network.
+    #[gpui_kit::test]
+    fn a_pdf_request_asks_the_root_for_the_original(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let window = cx.add_window(|window, cx| {
+            Host(cx.new(|cx| {
+                let target = crate::application::WorkspaceTab::new(
+                    "c1",
+                    "Acme",
+                    crate::domain::CompanyItemKind::Invoices(crate::domain::InvoiceSide::Purchase),
+                );
+                InvoiceDetailPanel::new(invoice(), target, None, window, cx)
+            }))
+        });
+        window
+            .update(cx, |host, _, cx| {
+                let panel = host.0.clone();
+                assert!(!panel.read(cx).has_original());
+                let seen = asked.clone();
+                cx.subscribe(&panel, move |_, _, _: &super::PdfRequested, _| {
+                    seen.set(seen.get() + 1)
+                })
+                .detach();
+                panel.update(cx, |panel, cx| panel.request_original(cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(asked.get(), 1, "the tab asked for its original PDF");
     }
 }

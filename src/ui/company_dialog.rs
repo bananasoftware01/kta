@@ -33,7 +33,9 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::application::{CaptchaChallenge, DocumentSync as DocumentSyncPort};
-use crate::domain::{Account, Company, CompanySettings, DocumentSync, InvoiceSync};
+use crate::domain::{
+    Account, Company, CompanySettings, DocumentSync, GmailSettings, InvoiceSync,
+};
 
 type SaveHandler = Rc<dyn Fn(&Company, &mut App)>;
 
@@ -79,6 +81,8 @@ pub struct CompanyForm {
     invoice_password: Entity<InputState>,
     document_username: Entity<InputState>,
     document_password: Entity<InputState>,
+    gmail_username: Entity<InputState>,
+    gmail_password: Entity<InputState>,
     /// The tax code the accounts were last filled from, so editing it moves an
     /// untouched username along without overwriting one the user typed.
     last_tax_code: String,
@@ -140,10 +144,24 @@ impl CompanyForm {
             "Chưa đặt mật khẩu",
             true,
         );
+        let gmail_username = text_input(
+            window,
+            cx,
+            draft.settings.gmail.account.username.clone(),
+            "ten@gmail.com",
+            false,
+        );
+        let gmail_password = text_input(
+            window,
+            cx,
+            draft.settings.gmail.account.password.clone(),
+            "Mật khẩu ứng dụng Gmail",
+            true,
+        );
         let files_root = shown_root(&draft);
         let last_tax_code = tax_code_value;
         let mut form = Self {
-            tab: tab.min(2),
+            tab: tab.min(3),
             draft,
             files_root,
             files_error: None,
@@ -153,6 +171,8 @@ impl CompanyForm {
             invoice_password,
             document_username,
             document_password,
+            gmail_username,
+            gmail_password,
             last_tax_code,
             login_check: LoginCheck::default(),
             document_login_check: LoginCheck::default(),
@@ -212,6 +232,9 @@ impl CompanyForm {
                 account: account(&self.document_username, &self.document_password),
                 ..self.draft.settings.documents.clone()
             },
+            gmail: GmailSettings {
+                account: account(&self.gmail_username, &self.gmail_password),
+            },
         };
         company
     }
@@ -220,7 +243,7 @@ impl CompanyForm {
         TabBar::new("company-settings-tabs")
             .segmented()
             .children(
-                ["Công ty", "Hóa đơn điện tử", "Dịch vụ công"]
+                ["Công ty", "Hóa đơn điện tử", "Dịch vụ công", "Gmail"]
                     .into_iter()
                     .map(|label| Tab::new().label(label)),
             )
@@ -845,6 +868,44 @@ impl CompanyForm {
             ))
     }
 
+    fn gmail_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+
+        v_flex()
+            .gap_5()
+            .child(card(
+                "gmail-account-card",
+                "Hộp thư Gmail",
+                [
+                    row(
+                        "Email",
+                        "Địa chỉ Gmail nhận hóa đơn điện tử.",
+                        input(&self.gmail_username, 240.),
+                        muted,
+                    )
+                    .into_any_element(),
+                    row(
+                        "Mật khẩu ứng dụng",
+                        "Tạo trong Tài khoản Google → Bảo mật → Mật khẩu ứng dụng (cần bật xác minh 2 bước).",
+                        password_input(&self.gmail_password, 240.),
+                        muted,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+            .child(card(
+                "gmail-scan-card",
+                "Tải PDF từ Gmail",
+                [block(
+                    "Cách hoạt động",
+                    "Khi bấm “Tải PDF từ Gmail cho kỳ này” (hoặc “Tìm trong Gmail” trên một hóa đơn),                      ứng dụng quét thư có tệp đính kèm trong khoảng thời gian đó và lưu PDF vào đúng                      hóa đơn đang thiếu bản gốc. Thư có XML được nhận diện chính xác; thư chỉ có PDF                      được đối chiếu theo số hóa đơn, ký hiệu và MST người bán.",
+                    div(),
+                    muted,
+                )
+                .into_any_element()],
+            ))
+    }
+
     /// The auto-sync switch plus its cadence buttons. `set` writes the cadence
     /// into the right service's settings.
     fn schedule(
@@ -1027,6 +1088,7 @@ impl Render for CompanyForm {
         let page = match self.tab {
             1 => self.invoice_page(cx).into_any_element(),
             2 => self.document_page(cx).into_any_element(),
+            3 => self.gmail_page(cx).into_any_element(),
             _ => self.company_page(cx).into_any_element(),
         };
 
@@ -1109,6 +1171,8 @@ impl Render for CompanyWindow {
                 1 => &form.invoice_password,
                 2 if value(&form.document_username, cx).is_empty() => &form.document_username,
                 2 => &form.document_password,
+                3 if value(&form.gmail_username, cx).is_empty() => &form.gmail_username,
+                3 => &form.gmail_password,
                 _ => &form.name,
             };
             input.focus_handle(cx).focus(window, cx);
@@ -1355,11 +1419,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        // An out-of-range tab falls back to the company page.
+        // An out-of-range tab falls back to the last tab (Gmail).
         let window = open_form_at(cx, Company::new("c1", "Acme"), 9);
         window
             .update(cx, |host, _, cx| {
-                assert_eq!(host.0.read(cx).tab, 2, "clamped to the last tab");
+                assert_eq!(host.0.read(cx).tab, 3, "clamped to the last tab");
             })
             .unwrap();
     }
@@ -1383,6 +1447,8 @@ mod tests {
                         (&form.invoice_password, "hddt-pass"),
                         (&form.document_username, "dvc-user"),
                         (&form.document_password, "dvc-pass"),
+                        (&form.gmail_username, " ketoan@gmail.com "),
+                        (&form.gmail_password, "gmail-app-pass"),
                     ] {
                         input.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
@@ -1411,6 +1477,13 @@ mod tests {
                         }
                     );
                     assert_eq!(company.settings.documents.auto_sync_minutes, 1440);
+                    assert_eq!(
+                        company.settings.gmail.account,
+                        Account {
+                            username: "ketoan@gmail.com".into(),
+                            password: "gmail-app-pass".into(),
+                        }
+                    );
                 });
             })
             .unwrap();

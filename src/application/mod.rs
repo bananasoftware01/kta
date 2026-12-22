@@ -8,6 +8,31 @@ use crate::domain::{
     InvoiceSide, InvoiceStatus, RangeCoverage,
 };
 
+/// App-wide preferences kept in `<user data dir>/kta/settings.json`. Future
+/// sections (shortcuts, provider overrides, ...) can be added with a defaulted
+/// field so older files keep loading.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub captcha: CaptchaSettings,
+}
+
+/// Captcha solver credentials for original-PDF downloads. Empty fields fall back
+/// to the matching environment variables that `invoice-finder` already reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CaptchaSettings {
+    /// HTTP OCR solver endpoint (`POST multipart image` -> JSON `{ "text": ... }`).
+    pub ocr_endpoint: String,
+    pub ocr_api_key: String,
+    /// CapSolver API key (reCAPTCHA v2/v3, Turnstile).
+    pub capsolver_key: String,
+    /// One or more NopeCHA keys, separated by commas/newlines.
+    pub nopecha_keys: String,
+    /// Optional proxy for captcha-protected provider requests.
+    pub proxy_url: String,
+}
+
 /// Why a port call failed. Adapters map their own errors into this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepositoryError(pub String);
@@ -179,6 +204,27 @@ pub trait InvoiceRepository {
     /// Every row one filter matches, for an export. Unlike `query`, nothing is
     /// capped, so the file holds everything the tab's filter covers.
     fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>>;
+
+    /// Invoices of one book and range still without an original PDF on disk.
+    fn pdf_missing(
+        &self,
+        _company_id: &str,
+        _side: InvoiceSide,
+        _range: DateRange,
+    ) -> RepositoryResult<usize> {
+        Ok(0)
+    }
+
+    /// Invoices of one book and range still without an original PDF indexed,
+    /// newest first. The PDF pass asks for the next batch.
+    fn pending_pdfs(
+        &self,
+        _company_id: &str,
+        _side: InvoiceSide,
+        _range: DateRange,
+    ) -> RepositoryResult<Vec<Invoice>> {
+        Ok(Vec::new())
+    }
 }
 
 /// One sheet of an Excel export. The names are the old app's `excelOptions`,
@@ -447,6 +493,47 @@ pub trait InvoiceSync {
     fn due(&self, company: &Company, now: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>>;
 }
 
+/// Port for downloading original invoice PDFs from the seller's e-invoice
+/// provider, straight inside the app. A list or detail read never calls this:
+/// PDFs are only fetched when the user asks for one or for a whole period.
+pub trait PdfSync: Send + Sync {
+    /// Replaces the captcha solver credentials for subsequent downloads. A
+    /// download already in flight keeps the configuration it started with.
+    fn set_captcha(&self, _settings: &CaptchaSettings) {}
+
+    /// Downloads and stores one invoice's original PDF. The PDF is written beside
+    /// the invoice's XML/HTML files and indexed, so it can be opened from the
+    /// detail tab and the row menu afterwards.
+    fn fetch_pdf(&self, company: &Company, invoice: &Invoice) -> RepositoryResult<()>;
+
+    /// Downloads the original PDFs of one book's invoices in `range` that have
+    /// none yet, or of the single invoice `only` names. `progress` moves once
+    /// per invoice stored; `stop` is checked between invoices.
+    fn fetch_pdfs(
+        &self,
+        company: &Company,
+        side: InvoiceSide,
+        range: DateRange,
+        only: Option<&str>,
+        progress: &FetchProgress,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> RepositoryResult<usize>;
+
+    /// Scans the company's Gmail mailbox for invoice PDF attachments and saves
+    /// them beside the matching invoices. `only` limits it to one invoice.
+    fn fetch_gmail_pdfs(
+        &self,
+        _company: &Company,
+        _side: InvoiceSide,
+        _range: DateRange,
+        _only: Option<&str>,
+        _progress: &FetchProgress,
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> RepositoryResult<usize> {
+        Err(RepositoryError("Chưa hỗ trợ quét Gmail".into()))
+    }
+}
+
 /// One captcha the user has to read: the image the portal served and the line
 /// that explains what it is for. The image is PNG bytes; the UI writes it to a
 /// temp file and shows it beside an input.
@@ -672,6 +759,16 @@ impl Workspace {
         range: DateRange,
     ) -> RepositoryResult<usize> {
         self.invoice_repo.detail_missing(company_id, side, range)
+    }
+
+    /// Invoices of one book and range still without their original PDF.
+    pub fn pdf_missing(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<usize> {
+        self.invoice_repo.pdf_missing(company_id, side, range)
     }
 
     /// The stored details of `invoices`, parsed and keyed by invoice id.

@@ -80,22 +80,14 @@ impl TableDelegate for DetailItemsDelegate {
                     )
                 })
                 .into_any_element(),
-            "unit" => div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(item.unit.clone())
-                .into_any_element(),
+            "unit" => div().child(item.unit.clone()).into_any_element(),
             "quantity" => div()
                 .child(InvoiceDetail::quantity(item.quantity))
                 .into_any_element(),
             "price" => div()
                 .child(InvoiceDetail::money(item.price))
                 .into_any_element(),
-            "rate" => div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(item.tax_label())
-                .into_any_element(),
+            "rate" => div().child(item.tax_label()).into_any_element(),
             "amount" => h_flex()
                 .justify_end()
                 .font_weight(FontWeight::MEDIUM)

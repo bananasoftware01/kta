@@ -13,6 +13,10 @@ use gpui_kit::*;
 /// The callback the table calls when a header click changes the sort order.
 pub type SortCallback = Rc<dyn Fn(InvoiceSort, &mut App)>;
 
+/// The callback the table calls when the row menu asks to view/download the
+/// invoice's original PDF.
+pub type PdfCallback = Rc<dyn Fn(Invoice, &mut App)>;
+
 pub struct InvoiceTableDelegate {
     data: Rc<[Invoice]>,
     /// Every invoice the filter matched, which can exceed the rows loaded.
@@ -26,6 +30,8 @@ pub struct InvoiceTableDelegate {
     /// The panel that owns the query: a header click re-reads the rows in the
     /// new order instead of sorting the page that happens to be loaded.
     on_sort: Option<SortCallback>,
+    /// The panel's handler for the row menu's original-PDF action.
+    on_pdf: Option<PdfCallback>,
 }
 
 /// The column key the store can sort by, if it sorts at all.
@@ -143,6 +149,7 @@ impl InvoiceTableDelegate {
             ],
             sort,
             on_sort,
+            on_pdf: None,
         };
         delegate.show_sort();
         delegate
@@ -168,6 +175,11 @@ impl InvoiceTableDelegate {
     /// Lets the panel hear a header click.
     pub fn set_on_sort(&mut self, on_sort: Option<SortCallback>) {
         self.on_sort = on_sort;
+    }
+
+    /// Lets the panel hear the row menu's PDF action.
+    pub fn set_on_pdf(&mut self, on_pdf: Option<PdfCallback>) {
+        self.on_pdf = on_pdf;
     }
 
     /// Orders the rows by `sort` from the next read on.
@@ -234,6 +246,23 @@ impl TableDelegate for InvoiceTableDelegate {
             PopupMenuItem::new("Mở thư mục")
                 .on_click(move |_, _, _| crate::ui::reveal::open_invoice_folder(&folder_invoice)),
         );
+        // The original PDF is fetched on request only; an existing one opens
+        // straight in the detail tab's `Bản gốc` view. The row menu is where a
+        // user asks for one invoice without first opening its detail.
+        let menu = match self.on_pdf.clone() {
+            Some(on_pdf) => {
+                let label = if crate::ui::reveal::has_pdf(&invoice) {
+                    "Xem PDF gốc"
+                } else {
+                    "Tải PDF gốc"
+                };
+                let pdf_invoice = invoice.clone();
+                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    on_pdf(pdf_invoice.clone(), cx)
+                }))
+            }
+            None => menu,
+        };
         let Some(path) = invoice.file_path.clone() else {
             return menu.item(PopupMenuItem::new("Chưa tải XML").disabled(true));
         };

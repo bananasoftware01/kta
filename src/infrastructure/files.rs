@@ -163,13 +163,13 @@ impl FileStore {
         self.write_relative(company_id, &relative, bytes)
     }
 
-    /// Index rows whose file is gone (deleted or moved by the user), so startup
-    /// can mark them and read them again.
-    pub fn missing(&self, files: &[InvoiceFile]) -> Vec<String> {
+    /// Index rows whose file is gone (deleted or moved by the user), as
+    /// `(invoice_id, kind)` so only that kind is dropped and read again.
+    pub fn missing(&self, files: &[InvoiceFile]) -> Vec<(String, String)> {
         files
             .iter()
             .filter(|file| !self.path_of(&file.company_id, &file.path).is_file())
-            .map(|file| file.invoice_id.clone())
+            .map(|file| (file.invoice_id.clone(), file.kind.clone()))
             .collect()
     }
 }
@@ -484,7 +484,10 @@ mod tests {
         assert!(store.missing(&files).is_empty());
 
         std::fs::remove_file(store.path_of("c1", &stored.path)).unwrap();
-        assert_eq!(store.missing(&files), vec!["i1".to_string()]);
+        assert_eq!(
+            store.missing(&files),
+            vec![("i1".to_string(), "json".to_string())]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

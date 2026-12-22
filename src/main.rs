@@ -6,7 +6,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use kta::application::{InvoiceSync, Workspace};
 use kta::infrastructure::{
-    DvcDocumentSync, ExcelExporter, FileStore, GdtInvoiceSync, SqliteRepository, XmlImporter,
+    DvcDocumentSync, ExcelExporter, FileStore, GdtInvoiceSync, InvoicePdfSync, SqliteRepository,
+    XmlImporter,
 };
 use kta::ui::root::Root;
 use kta::ui::theme;
@@ -16,22 +17,23 @@ fn main() {
         init(cx);
         theme::restore(cx);
 
-        // More than one window now (the main one plus company settings), and
-        // there is no dock/menu handler that could reopen one, so a windowless
-        // process would be stuck: quit when the last window goes.
+        // More than one window now (the main one plus company/app settings),
+        // and there is no dock/menu handler that could reopen one, so a
+        // windowless process would be stuck: quit when the last window goes.
         // The same action as the title bar's `Mở tệp`, plus quit: there is no
         // native menu bar to provide ⌘Q, so the app has to own it.
         // `KeyBinding::new` parses statically and does not resolve `secondary-`;
         // spell the platform's primary modifier here.
-        let (open, palette, search, quit) = if cfg!(target_os = "macos") {
-            ("cmd-o", "cmd-k", "cmd-f", "cmd-q")
+        let (open, palette, search, settings, quit) = if cfg!(target_os = "macos") {
+            ("cmd-o", "cmd-k", "cmd-f", "cmd-,", "cmd-q")
         } else {
-            ("ctrl-o", "ctrl-k", "ctrl-f", "ctrl-q")
+            ("ctrl-o", "ctrl-k", "ctrl-f", "ctrl-,", "ctrl-q")
         };
         cx.bind_keys([
             KeyBinding::new(open, kta::ui::root::OpenXmlFile, None),
             KeyBinding::new(palette, kta::ui::root::OpenCommandPalette, None),
             KeyBinding::new(search, kta::ui::root::FocusSearch, None),
+            KeyBinding::new(settings, kta::ui::root::OpenSettings, None),
             KeyBinding::new(quit, kta::ui::root::Quit, None),
         ]);
         cx.on_action(|_: &kta::ui::root::Quit, cx| cx.quit());
@@ -72,6 +74,11 @@ fn main() {
             let invoice_sync: Arc<dyn InvoiceSync + Send + Sync> =
                 Arc::new(GdtInvoiceSync::new(repository.clone(), files.clone()));
             let document_sync = Arc::new(DvcDocumentSync::new(repository.clone(), files.clone()));
+            let app_settings = kta::infrastructure::load_settings();
+            let pdf_sync = Arc::new(
+                InvoicePdfSync::from_settings(repository.clone(), files.clone(), &app_settings)
+                    .expect("không tạo được bộ tải PDF gốc"),
+            );
             let xml_import = Arc::new(XmlImporter::new(repository.clone(), files));
             let workspace = Workspace::new(
                 Box::new(repository.clone()),
@@ -83,6 +90,7 @@ fn main() {
                     .with_excel_export(Arc::new(ExcelExporter))
                     .with_xml_import(xml_import)
                     .with_document_sync(document_sync, root_cx)
+                    .with_pdf_sync(pdf_sync)
             })
         })
         .expect("Failed to open window");

@@ -84,6 +84,12 @@ pub fn xml(invoice_id: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// A stand-in for one invoice's original PDF, so the demo account can show the
+/// whole download/view path without reaching a real provider.
+pub fn pdf(_invoice_id: &str) -> Vec<u8> {
+    include_bytes!("../ui/mock/invoice.pdf").to_vec()
+}
+
 /// Deterministic mock submissions for the "Chứng từ" tab: one declaration per
 /// day, and a second one every fifth day, split at 01/07/2025 the way the
 /// portal does (older rows come from Thuế điện tử, newer ones from Cổng DVC).

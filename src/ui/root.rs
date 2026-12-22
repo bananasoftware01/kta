@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use crate::application::{
     CaptchaChallenge, DocumentSync as DocumentSyncPort, ExcelExport, ExportSheet, FetchProgress,
-    InvoiceSync, RangeFetch, RepositoryError, RepositoryResult, Workspace, WorkspaceTab, XmlImport,
+    InvoiceSync, PdfSync, RangeFetch, RepositoryError, RepositoryResult, Workspace, WorkspaceTab,
+    XmlImport,
 };
 use crate::domain::{
     Company, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail, InvoiceSide, KIND_HTML,
@@ -30,11 +31,12 @@ use crate::ui::company_dialog::open_company_window;
 use crate::ui::data_view::{
     DataViewPanel, DetailPassRequested, DetailRequested, DocumentDetailRequested,
     ExportFilesRequested, ExportRequested, FetchRangeRequested, FetchState, FilterChanged,
-    ImportXmlRequested, PanelActivated, PanelClosed, ViewData,
+    GmailPassRequested, ImportXmlRequested, PanelActivated, PanelClosed, PdfPassRequested,
+    ViewData,
 };
 use crate::ui::detail_panel::{
-    DetailActivated, DetailClosed, DetailReloadRequested, DetailState, InvoiceDetailPanel,
-    PendingImport, XmlImported,
+    DetailActivated, DetailClosed, DetailReloadRequested, DetailState, GmailPdfRequested,
+    InvoiceDetailPanel, PdfRequested, PendingImport, XmlImported,
 };
 use crate::ui::document_detail_panel::{
     DocumentDetailActivated, DocumentDetailClosed, DocumentDetailPanel,
@@ -52,7 +54,7 @@ use crate::ui::sync_log::{
 // The app's first key binding: opening a file is a window action, the way an
 // editor's ⌘O is, and it is reachable with no company open.
 use gpui_kit as gpui;
-gpui::actions!(kta, [OpenXmlFile, FocusSearch, OpenCommandPalette, Quit]);
+gpui::actions!(kta, [OpenXmlFile, FocusSearch, OpenCommandPalette, OpenSettings, Quit]);
 
 pub struct Root {
     dock_area: Entity<DockArea>,
@@ -62,6 +64,9 @@ pub struct Root {
     /// Submitted-declarations ("Chứng từ") port, supplied by the composition
     /// root; without it a "Chứng từ" read says so instead of doing nothing.
     document_sync: Option<Arc<dyn DocumentSyncPort + Send + Sync>>,
+    /// Original-PDF download port, supplied by the composition root; without it
+    /// asking for a PDF says so instead of doing nothing.
+    pdf_sync: Option<Arc<dyn PdfSync + Send + Sync>>,
     /// Spreadsheet writer, supplied by the composition root.
     excel: Option<Arc<dyn ExcelExport>>,
     /// Reads an invoice XML the user opens by hand, supplied by the composition
@@ -120,11 +125,19 @@ pub struct Root {
     /// Books with a detail pass in progress. Separate from `reading` because a
     /// new list read is allowed to interrupt a detail pass.
     detailing: Rc<RefCell<HashSet<Job>>>,
+    /// Books with an original-PDF pass in progress. Separate from the detail
+    /// pass: PDFs are fetched only on request and independently of details.
+    pdfing: Rc<RefCell<HashSet<Job>>>,
     /// What is in flight per book, mirrored into a tab that is opened *after* the
     /// read started (the startup auto-update does exactly that).
     progress: HashMap<Job, Progress>,
     /// Detail passes in flight, per book: starting a new one stops the old one.
     detail_passes: HashMap<Job, Arc<AtomicBool>>,
+    /// Original-PDF passes in flight, per book: starting a new one stops the old.
+    pdf_passes: HashMap<Job, Arc<AtomicBool>>,
+    /// Detail tabs that asked for a PDF before their invoice detail was read:
+    /// once the detail pass lands, the PDF request resumes by itself.
+    pending_pdfs: HashSet<String>,
     /// This window, so a callback in another window (the settings one) can
     /// remove panels here, where a `Window` is needed.
     window_handle: AnyWindowHandle,
@@ -175,6 +188,7 @@ enum PaletteCommand {
     AddCompany,
     OpenXml,
     ToggleLog,
+    OpenSettings,
     Export(WorkspaceTab),
 }
 
@@ -242,6 +256,26 @@ fn details_note(done: usize, total: usize) -> String {
     }
 }
 
+/// An original-PDF pass's line: how many PDFs it fetched, or that there was
+/// nothing missing.
+fn pdf_note_for(kind: PdfPassKind, done: usize, total: usize) -> String {
+    match kind {
+        PdfPassKind::Provider => match total {
+            0 => "không có PDF gốc nào cần tải".to_string(),
+            total => format!("{done}/{total} PDF gốc"),
+        },
+        PdfPassKind::Gmail => {
+            if done > 0 {
+                format!("đã lưu {done} PDF từ Gmail")
+            } else if total == 0 {
+                "không có PDF gốc nào cần tải".to_string()
+            } else {
+                "chưa tìm thấy PDF nào trong Gmail".to_string()
+            }
+        }
+    }
+}
+
 /// What runs when a detail pass ends cleanly: the export that waited for it.
 type AfterDetails = Box<dyn FnOnce(&mut Root, &mut Context<Root>)>;
 
@@ -276,6 +310,24 @@ struct Progress {
     fetch: Option<FetchState>,
     /// Details read so far and how many the pass intends to read.
     details: (usize, usize),
+    /// Original PDFs stored so far and how many the pass intends to fetch.
+    pdf: (usize, usize),
+}
+
+/// Which source a PDF pass uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdfPassKind {
+    Provider,
+    Gmail,
+}
+
+impl PdfPassKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Provider => "PDF gốc",
+            Self::Gmail => "PDF Gmail",
+        }
+    }
 }
 
 /// Clears a "work in progress" mark when the task that set it ends, whether it
@@ -334,6 +386,7 @@ impl Root {
             workspace,
             invoice_sync,
             document_sync: None,
+            pdf_sync: None,
             excel: None,
             xml_import: None,
             export_sheets: ExportSheet::ALL.to_vec(),
@@ -357,8 +410,11 @@ impl Root {
             next_log_id: 1,
             reading: Rc::new(RefCell::new(HashSet::new())),
             detailing: Rc::new(RefCell::new(HashSet::new())),
+            pdfing: Rc::new(RefCell::new(HashSet::new())),
             progress: HashMap::new(),
             detail_passes: HashMap::new(),
+            pdf_passes: HashMap::new(),
+            pending_pdfs: HashSet::new(),
             window_handle: window.window_handle(),
             _subscriptions: Vec::new(),
         };
@@ -1009,7 +1065,8 @@ impl Root {
                 };
                 root.refresh_invoice_panel(&job.company_id, cx);
                 let clean = failure.is_none();
-                root.reload_detail_tabs(failure, cx);
+                root.reload_detail_tabs(failure.clone(), cx);
+                root.finish_pending_pdfs(failure, cx);
                 if clean && let Some(then) = then {
                     then(root, cx);
                 }
@@ -1018,6 +1075,504 @@ impl Root {
             .ok();
         })
         .detach();
+    }
+
+    /// Downloads the missing original PDFs of one book's range, one invoice at a
+    /// time, in the background. PDF providers can be slow or ask for a captcha,
+    /// so this only runs when the user asks for the bulk action.
+    fn start_pdf_pass(
+        &mut self,
+        company: Company,
+        side: InvoiceSide,
+        range: DateRange,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_pdf_like_pass(PdfPassKind::Provider, company, side, range, None, cx);
+    }
+
+    /// Bulk Gmail scan for the tab on screen.
+    fn request_gmail_pass(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        let Some(side) = tab.item_kind.side() else {
+            return;
+        };
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        let range = self
+            .open_panels
+            .get(&tab)
+            .map(|panel| panel.read(cx).filter().period.range)
+            .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
+        self.start_pdf_like_pass(PdfPassKind::Gmail, company, side, range, None, cx);
+    }
+
+    fn start_pdf_like_pass(
+        &mut self,
+        kind: PdfPassKind,
+        company: Company,
+        side: InvoiceSide,
+        range: DateRange,
+        only: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sync) = self.pdf_sync.clone() else {
+            let mut entry = self.log_entry(
+                &company,
+                side,
+                range,
+                LogState::Failed,
+                "Chưa cấu hình tải PDF gốc".to_string(),
+                cx,
+            );
+            entry.what = format!("{} {}", kind.label(), entry.what);
+            self.push_log(entry, cx);
+            cx.notify();
+            return;
+        };
+        if only.is_none()
+            && self
+                .workspace
+                .pdf_missing(&company.id, side, range)
+                .is_ok_and(|missing| missing == 0)
+        {
+            let mut entry = self.log_entry(
+                &company,
+                side,
+                range,
+                LogState::Done,
+                pdf_note_for(kind, 0, 0),
+                cx,
+            );
+            entry.what = format!("{} {}", kind.label(), entry.what);
+            self.push_log(entry, cx);
+            cx.notify();
+            return;
+        }
+        let job = Job::new(company.id.clone(), side);
+        self.pdfing.borrow_mut().insert(job.clone());
+        let guard = PresenceGuard {
+            set: self.pdfing.clone(),
+            job: job.clone(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = self.pdf_passes.insert(job.clone(), stop.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        let single_label = only.as_deref().and_then(|id| {
+            self.detail_tabs
+                .get(id)
+                .map(|panel| crate::ui::detail_panel::tab_label(panel.read(cx).invoice()))
+        });
+        let mut entry = self.log_entry(&company, side, range, LogState::Running, String::new(), cx);
+        entry.what = match single_label {
+            Some(label) => format!("{} {label}", kind.label()),
+            None => format!("{} {}", kind.label(), entry.what),
+        };
+        let log_id = self.push_log(entry, cx);
+        let progress = Arc::new(FetchProgress::default());
+        let finished = Arc::new(AtomicBool::new(false));
+
+        {
+            let progress = progress.clone();
+            let finished = finished.clone();
+            let stop = stop.clone();
+            let job = job.clone();
+            cx.spawn(async move |root, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if finished.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (done, total) = progress.details();
+                    let fraction = (total > 0).then(|| done as f32 / total as f32);
+                    root.update(cx, |root, cx| {
+                        root.set_pdf(&job, done, total, true, cx);
+                        root.update_log(
+                            log_id,
+                            LogState::Running,
+                            pdf_note_for(kind, done, total),
+                            fraction,
+                            cx,
+                        );
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
+
+        cx.spawn(async move |root, cx| {
+            let _guard = guard;
+            let stop_bg = stop.clone();
+            let only_bg = only.clone();
+            let request = {
+                let sync = sync.clone();
+                let company = company.clone();
+                let progress = progress.clone();
+                async move {
+                    match kind {
+                        PdfPassKind::Provider => sync.fetch_pdfs(
+                            &company,
+                            side,
+                            range,
+                            only_bg.as_deref(),
+                            &progress,
+                            &stop_bg,
+                        ),
+                        PdfPassKind::Gmail => sync.fetch_gmail_pdfs(
+                            &company,
+                            side,
+                            range,
+                            only_bg.as_deref(),
+                            &progress,
+                            &stop_bg,
+                        ),
+                    }
+                }
+            };
+            let result = cx.background_spawn(request).await;
+            finished.store(true, Ordering::Relaxed);
+            let stopped = stop.load(Ordering::Relaxed);
+            root.update(cx, |root, cx| {
+                if root
+                    .pdf_passes
+                    .get(&job)
+                    .is_some_and(|current| Arc::ptr_eq(current, &stop))
+                {
+                    root.pdf_passes.remove(&job);
+                }
+                let (done, total) = progress.details();
+                root.set_pdf(&job, done, total, false, cx);
+                match (&result, stopped) {
+                    (_, true) => root.update_log(
+                        log_id,
+                        LogState::Cancelled,
+                        pdf_note_for(kind, done, total),
+                        None,
+                        cx,
+                    ),
+                    (Ok(_), false) => root.update_log(
+                        log_id,
+                        LogState::Done,
+                        pdf_note_for(kind, done, total),
+                        None,
+                        cx,
+                    ),
+                    (Err(error), false) => {
+                        root.update_log(log_id, LogState::Failed, error.to_string(), None, cx)
+                    }
+                }
+                root.refresh_invoice_panel(&job.company_id, cx);
+                root.refresh_pdf_tabs(&job.company_id, cx);
+                if let Some(id) = only.as_deref()
+                    && let Some(panel) = root.detail_tabs.get(id).cloned()
+                {
+                    if stopped {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_original_error("Đã hủy tìm PDF trong Gmail".into(), cx)
+                        });
+                    } else {
+                        match &result {
+                            Ok(_) => {
+                                let invoice = panel.read(cx).invoice().clone();
+                                match crate::ui::reveal::pdf_path(&invoice) {
+                                    Some(path) => panel.update(cx, |panel, cx| {
+                                        panel.set_original_ready(path, cx)
+                                    }),
+                                    None => panel.update(cx, |panel, cx| {
+                                        panel.set_original_error(
+                                            "Không tìm thấy PDF gốc trong Gmail cho hóa đơn này"
+                                                .into(),
+                                            cx,
+                                        )
+                                    }),
+                                }
+                            }
+                            Err(error) => {
+                                let message = error.to_string();
+                                panel.update(cx, |panel, cx| {
+                                    panel.set_original_error(message, cx)
+                                });
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Bulk original PDFs for the tab on screen (its whole period, like the
+    /// detail pass), never a side effect of a list search.
+    fn request_pdf_pass(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        let Some(side) = tab.item_kind.side() else {
+            return;
+        };
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        let range = self
+            .open_panels
+            .get(&tab)
+            .map(|panel| panel.read(cx).filter().period.range)
+            .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
+        self.start_pdf_pass(company, side, range, cx);
+    }
+
+    /// One invoice's PDF looked up in Gmail: open its detail tab on `Bản gốc`,
+    /// then scan the mailbox for that invoice only.
+    fn open_gmail_for_invoice(
+        &mut self,
+        invoice: Invoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(company) = self.workspace.company(&invoice.company_id).cloned() else {
+            return;
+        };
+        let target = WorkspaceTab::new(
+            company.id.clone(),
+            company.name.clone(),
+            CompanyItemKind::Invoices(invoice.side),
+        );
+        let has_pdf = crate::ui::reveal::has_pdf(&invoice);
+        self.show_detail(target, invoice.clone(), window, cx);
+        let Some(panel) = self.detail_tabs.get(&invoice.id).cloned() else {
+            return;
+        };
+        if has_pdf {
+            panel.update(cx, |panel, cx| panel.show_original(cx));
+            return;
+        }
+        self.open_log(window, cx);
+        panel.update(cx, |panel, cx| {
+            panel.set_original_loading(cx);
+            panel.show_original(cx);
+        });
+        self.start_pdf_like_pass(
+            PdfPassKind::Gmail,
+            company,
+            invoice.side,
+            DateRange::new(invoice.issued_on, invoice.issued_on),
+            Some(invoice.id.clone()),
+            cx,
+        );
+    }
+
+    /// One invoice's original PDF: open its detail tab on `Bản gốc`, then fetch
+    /// it if it is not on disk yet. A row-menu request and the detail tab's own
+    /// button meet here, so both do exactly the same thing.
+    fn open_pdf_for_invoice(
+        &mut self,
+        invoice: Invoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(company) = self.workspace.company(&invoice.company_id).cloned() else {
+            if let Some(panel) = self.detail_tabs.get(&invoice.id).cloned() {
+                panel.update(cx, |panel, cx| {
+                    panel.set_original_error(
+                        "Không tìm thấy công ty của hóa đơn này".to_string(),
+                        cx,
+                    )
+                });
+            }
+            return;
+        };
+        let has_pdf = crate::ui::reveal::has_pdf(&invoice);
+        let has_detail = self
+            .workspace
+            .invoice_detail(&invoice.id)
+            .ok()
+            .flatten()
+            .is_some();
+        // Remember the request before opening the tab: `show_detail` may start
+        // the one-invoice detail pass right away, and its completion must find
+        // this request waiting.
+        if !has_pdf && !has_detail {
+            self.pending_pdfs.insert(invoice.id.clone());
+        }
+        let target = WorkspaceTab::new(
+            company.id.clone(),
+            company.name.clone(),
+            CompanyItemKind::Invoices(invoice.side),
+        );
+        self.show_detail(target, invoice.clone(), window, cx);
+        let Some(panel) = self.detail_tabs.get(&invoice.id).cloned() else {
+            self.pending_pdfs.remove(&invoice.id);
+            return;
+        };
+        if has_pdf {
+            panel.update(cx, |panel, cx| panel.show_original(cx));
+            return;
+        }
+        self.open_log(window, cx);
+        panel.update(cx, |panel, cx| {
+            panel.set_original_loading(cx);
+            panel.show_original(cx);
+        });
+        if !has_detail {
+            // The provider needs the detail/XML lookup data. Wait for the
+            // detail pass `show_detail` started (or start one for this invoice)
+            // and resume from `finish_pending_pdfs`.
+            let job = Job::new(company.id.clone(), invoice.side);
+            if !self.detailing.borrow().contains(&job) {
+                let day = DateRange::new(invoice.issued_on, invoice.issued_on);
+                self.start_detail_pass(
+                    company,
+                    invoice.side,
+                    day,
+                    Some(invoice.id.clone()),
+                    None,
+                    cx,
+                );
+            }
+            return;
+        }
+        self.download_pdf(invoice, panel, cx);
+    }
+
+    /// Fetches one invoice's original PDF on a background thread, updating its
+    /// detail tab and one queue line with the outcome.
+    fn download_pdf(
+        &mut self,
+        invoice: Invoice,
+        panel: Entity<InvoiceDetailPanel>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sync) = self.pdf_sync.clone() else {
+            let message = "Chưa cấu hình tải PDF gốc".to_string();
+            panel.update(cx, |panel, cx| panel.set_original_error(message.clone(), cx));
+            self.sync_error = Some(message);
+            cx.notify();
+            return;
+        };
+        let Some(company) = self.workspace.company(&invoice.company_id).cloned() else {
+            let message = "Không tìm thấy công ty của hóa đơn này".to_string();
+            panel.update(cx, |panel, cx| panel.set_original_error(message, cx));
+            cx.notify();
+            return;
+        };
+        let day = DateRange::new(invoice.issued_on, invoice.issued_on);
+        let mut entry = self.log_entry(
+            &company,
+            invoice.side,
+            day,
+            LogState::Running,
+            "đang tải PDF gốc".to_string(),
+            cx,
+        );
+        entry.what = format!("PDF gốc {}", crate::ui::detail_panel::tab_label(&invoice));
+        let log_id = self.push_log(entry, cx);
+
+        cx.spawn(async move |root, cx| {
+            let request = {
+                let sync = sync.clone();
+                let company = company.clone();
+                let invoice = invoice.clone();
+                async move { sync.fetch_pdf(&company, &invoice) }
+            };
+            let result = cx.background_spawn(request).await;
+            root.update(cx, |root, cx| {
+                let panel = root.detail_tabs.get(&invoice.id).cloned();
+                match &result {
+                    Ok(()) => match crate::ui::reveal::pdf_path(&invoice) {
+                        Some(path) => {
+                            if let Some(panel) = panel {
+                                panel.update(cx, |panel, cx| panel.set_original_ready(path, cx));
+                            }
+                            root.update_log(
+                                log_id,
+                                LogState::Done,
+                                "đã tải PDF gốc".to_string(),
+                                None,
+                                cx,
+                            );
+                        }
+                        None => {
+                            let message = "Không tìm thấy tệp PDF vừa tải".to_string();
+                            if let Some(panel) = panel {
+                                panel.update(cx, |panel, cx| {
+                                    panel.set_original_error(message.clone(), cx)
+                                });
+                            }
+                            root.update_log(log_id, LogState::Failed, message, None, cx);
+                        }
+                    },
+                    Err(error) => {
+                        let message = error.to_string();
+                        if let Some(panel) = panel {
+                            panel.update(cx, |panel, cx| {
+                                panel.set_original_error(message.clone(), cx)
+                            });
+                        }
+                        root.update_log(log_id, LogState::Failed, message, None, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Picks up PDFs a bulk pass just downloaded for detail tabs that are open.
+    fn refresh_pdf_tabs(&mut self, company_id: &str, cx: &mut Context<Self>) {
+        let panels: Vec<_> = self.detail_tabs.values().cloned().collect();
+        for panel in panels {
+            if panel.read(cx).invoice().company_id != company_id {
+                continue;
+            }
+            panel.update(cx, |panel, cx| panel.refresh_original_pdf(cx));
+        }
+    }
+
+    /// Resumes PDF requests that were waiting for their invoice's detail pass.
+    /// A clean pass with the detail stored starts the download; a failed or
+    /// cancelled one (or a detail the pass did not bring) ends the wait with the
+    /// reason on the tab.
+    fn finish_pending_pdfs(&mut self, failure: Option<String>, cx: &mut Context<Self>) {
+        let waiting: Vec<String> = self.pending_pdfs.iter().cloned().collect();
+        for id in waiting {
+            let Some(panel) = self.detail_tabs.get(&id).cloned() else {
+                self.pending_pdfs.remove(&id);
+                continue;
+            };
+            let invoice = panel.read(cx).invoice().clone();
+            let stored = self
+                .workspace
+                .invoice_detail(&id)
+                .ok()
+                .flatten()
+                .is_some();
+            if stored {
+                self.pending_pdfs.remove(&id);
+                self.download_pdf(invoice, panel, cx);
+                continue;
+            }
+            match failure.clone() {
+                Some(failure) => {
+                    self.pending_pdfs.remove(&id);
+                    let message = format!("Không tải được chi tiết để lấy PDF gốc: {failure}");
+                    panel.update(cx, |panel, cx| {
+                        panel.set_original_error(message, cx)
+                    });
+                }
+                None => {
+                    self.pending_pdfs.remove(&id);
+                    panel.update(cx, |panel, cx| {
+                        panel.set_original_error(
+                            "Chưa tải được chi tiết hóa đơn để lấy PDF gốc — hãy thử lại".into(),
+                            cx,
+                        )
+                    });
+                }
+            }
+        }
     }
 
     fn set_details(
@@ -1031,6 +1586,21 @@ impl Root {
         self.progress.entry(job.clone()).or_default().details = (done, total);
         if let Some(panel) = self.panel_for_job(job) {
             panel.update(cx, |panel, cx| panel.set_details(done, total, running, cx));
+        }
+        self.repaint_tab_titles(cx);
+    }
+
+    fn set_pdf(
+        &mut self,
+        job: &Job,
+        done: usize,
+        total: usize,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.progress.entry(job.clone()).or_default().pdf = (done, total);
+        if let Some(panel) = self.panel_for_job(job) {
+            panel.update(cx, |panel, cx| panel.set_pdf(done, total, running, cx));
         }
         self.repaint_tab_titles(cx);
     }
@@ -1053,6 +1623,11 @@ impl Root {
         let running = self.detailing.borrow().contains(job);
         if total > 0 && running {
             panel.update(cx, |panel, cx| panel.set_details(done, total, true, cx));
+        }
+        let (done, total) = progress.pdf;
+        let running = self.pdfing.borrow().contains(job);
+        if running {
+            panel.update(cx, |panel, cx| panel.set_pdf(done, total, true, cx));
         }
     }
 
@@ -1152,6 +1727,9 @@ impl Root {
             stop.store(true, Ordering::Relaxed);
         }
         if let Some(stop) = self.detail_passes.get(job) {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(stop) = self.pdf_passes.get(job) {
             stop.store(true, Ordering::Relaxed);
         }
         if let Some(log_id) = self.detail_logs.get(job).copied() {
@@ -1951,12 +2529,23 @@ impl Root {
             ("Thêm công ty…", PaletteCommand::AddCompany),
             ("Mở tệp XML…", PaletteCommand::OpenXml),
             ("Hiện/ẩn nhật ký tải", PaletteCommand::ToggleLog),
+            ("Cài đặt…", PaletteCommand::OpenSettings),
         ] {
+            let keywords = if matches!(command, PaletteCommand::OpenSettings) {
+                vec![
+                    "settings".to_string(),
+                    "captcha".to_string(),
+                    "giao diện".to_string(),
+                    "theme".to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
             items.push(palette_item(
                 label.to_string(),
                 label.to_string(),
                 "lệnh".to_string(),
-                Vec::new(),
+                keywords,
             ));
             commands.push(command);
         }
@@ -2056,6 +2645,7 @@ impl Root {
             PaletteCommand::AddCompany => self.add_company(window, cx),
             PaletteCommand::OpenXml => self.open_xml_standalone(window, cx),
             PaletteCommand::ToggleLog => self.toggle_log(window, cx),
+            PaletteCommand::OpenSettings => self.open_app_settings(window, cx),
             PaletteCommand::Export(tab) => self.ask_export(tab, window, cx),
         }
     }
@@ -2332,6 +2922,30 @@ impl Root {
         }
     }
 
+    /// ⌘, opens the app-wide settings (theme, captcha solver keys). Saving
+    /// updates the in-process PDF downloader immediately, so no restart is needed.
+    fn open_app_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let root = cx.weak_entity();
+        let opened = crate::ui::settings_window::open_settings_window(
+            crate::infrastructure::load_settings(),
+            cx,
+            move |settings, cx| {
+                crate::infrastructure::save_settings(settings)?;
+                root.update(cx, |root, _| {
+                    if let Some(sync) = &root.pdf_sync {
+                        sync.set_captcha(&settings.captcha);
+                    }
+                })
+                .ok();
+                Ok(())
+            },
+        );
+        if let Err(error) = opened {
+            self.sync_error = Some(format!("Không mở được cửa sổ cài đặt: {error}"));
+            cx.notify();
+        }
+    }
+
     /// The settings tab that configures the account a tab's sync signs in with.
     fn account_tab(kind: CompanyItemKind) -> usize {
         match kind {
@@ -2350,6 +2964,11 @@ impl Root {
         let username = account.username.trim();
         username.is_empty()
             || (!crate::infrastructure::is_demo_account(username) && account.password.is_empty())
+    }
+
+    fn gmail_configured(company: &Company) -> bool {
+        let account = &company.settings.gmail.account;
+        !account.username.trim().is_empty() && !account.password.trim().is_empty()
     }
 
     /// Returns true when the account is configured; otherwise opens the
@@ -2433,6 +3052,13 @@ impl Root {
     ) -> Self {
         self.document_sync = Some(sync);
         self.refresh_due_documents(cx);
+        self
+    }
+
+    /// Gives the root the in-process original-PDF downloader built by the
+    /// composition root.
+    pub fn with_pdf_sync(mut self, sync: Arc<dyn PdfSync + Send + Sync>) -> Self {
+        self.pdf_sync = Some(sync);
         self
     }
 
@@ -3041,6 +3667,27 @@ impl Root {
                 root.reload_detail(event.0.clone(), window, cx);
             },
         );
+        let sub_pdf = cx.subscribe_in(
+            &panel,
+            window,
+            |root, _, event: &PdfRequested, window, cx| {
+                root.open_pdf_for_invoice(event.0.clone(), window, cx);
+            },
+        );
+        let sub_gmail_pdf = cx.subscribe_in(
+            &panel,
+            window,
+            |root, _, event: &GmailPdfRequested, window, cx| {
+                let Some(company) = root.workspace.company(&event.0.company_id).cloned() else {
+                    return;
+                };
+                if !Root::gmail_configured(&company) {
+                    root.open_company_settings_at(company, false, 3, cx);
+                    return;
+                }
+                root.open_gmail_for_invoice(event.0.clone(), window, cx);
+            },
+        );
         let sub = cx.subscribe_in(
             &panel,
             window,
@@ -3054,6 +3701,7 @@ impl Root {
                     .is_some_and(|panel| panel.entity_id() == emitter.entity_id())
                 {
                     root.detail_tabs.remove(&event.0);
+                    root.pending_pdfs.remove(&event.0);
                 }
                 // The right dock is a placement, not a second kind of tab: when
                 // its detail goes, the placeholder comes back so the dock is not
@@ -3130,6 +3778,8 @@ impl Root {
         self._subscriptions.push(sub_close_others);
         self._subscriptions.push(sub_activated);
         self._subscriptions.push(sub_reload);
+        self._subscriptions.push(sub_pdf);
+        self._subscriptions.push(sub_gmail_pdf);
         self._subscriptions.push(sub_imported);
 
         self.detail_tabs.insert(invoice.id.clone(), panel.clone());
@@ -3337,6 +3987,39 @@ impl Root {
             },
         );
         self._subscriptions.push(sub_pass);
+        let sub_pdf_pass = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &PdfPassRequested, window, cx| {
+                root.open_log(window, cx);
+                root.request_pdf_pass(event.0.clone(), cx);
+            },
+        );
+        self._subscriptions.push(sub_pdf_pass);
+        let sub_gmail_pass = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &GmailPassRequested, window, cx| {
+                let Some(company) = root.workspace.company(&event.0.company_id).cloned() else {
+                    return;
+                };
+                if !Root::gmail_configured(&company) {
+                    root.open_company_settings_at(company, false, 3, cx);
+                    return;
+                }
+                root.open_log(window, cx);
+                root.request_gmail_pass(event.0.clone(), cx);
+            },
+        );
+        self._subscriptions.push(sub_gmail_pass);
+        let sub_pdf = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &PdfRequested, window, cx| {
+                root.open_pdf_for_invoice(event.0.clone(), window, cx);
+            },
+        );
+        self._subscriptions.push(sub_pdf);
         let sub_fetch = cx.subscribe_in(
             panel,
             window,
@@ -3817,6 +4500,17 @@ impl Root {
                             })),
                     )
                     .child(
+                        Button::new("title-settings")
+                            .xsmall()
+                            .with_variant(ButtonVariant::Ghost)
+                            .icon(IconName::Settings)
+                            .tooltip(format!("Cài đặt  {}", shortcut(",")))
+                            .accessibility_label("Cài đặt")
+                            .on_click(cx.listener(|root, _, window, cx| {
+                                root.open_app_settings(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("title-open-xml")
                             .xsmall()
                             .with_variant(ButtonVariant::Ghost)
@@ -3925,6 +4619,9 @@ impl Render for Root {
             )
             .on_action(cx.listener(|root, _: &OpenCommandPalette, window, cx| {
                 root.open_command_palette(window, cx)
+            }))
+            .on_action(cx.listener(|root, _: &OpenSettings, window, cx| {
+                root.open_app_settings(window, cx)
             }))
             // Browser-style tab keys: ⌘1…⌘9, ⌘W, and Ctrl-Tab / Ctrl-Shift-Tab
             // to walk the bar. Handled on the root because a text input has no
@@ -6698,6 +7395,297 @@ mod tests {
                     .expect("the detail tab opened");
                 assert_eq!(panel.read(cx).state(), &DetailState::Ready);
                 assert_eq!(panel.read(cx).invoice().id, "i1");
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A single-invoice PDF request reaches the port and reports its outcome on
+    /// the detail tab and the queue line.
+    #[gpui_kit::test]
+    fn asking_for_one_pdf_reaches_the_pdf_port_and_reports_failure(cx: &mut TestAppContext) {
+        use crate::application::PdfSync;
+
+        struct FailingPdf {
+            calls: std::sync::Mutex<usize>,
+        }
+        impl PdfSync for FailingPdf {
+            fn fetch_pdf(&self, _: &Company, _: &Invoice) -> RepositoryResult<()> {
+                *self.calls.lock().expect("lock") += 1;
+                Err(RepositoryError("nhà cung cấp không trả lời".into()))
+            }
+            fn fetch_pdfs(
+                &self,
+                _: &Company,
+                _: InvoiceSide,
+                _: crate::domain::DateRange,
+                _: Option<&str>,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<usize> {
+                Ok(0)
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("kta-pdf-root-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        CompanyRepository::save(&repository, Company::new("c1", "Acme")).expect("saved");
+        let stored = invoice();
+        repository
+            .upsert_invoices("c1", std::slice::from_ref(&stored))
+            .expect("invoice");
+        repository
+            .save_detail(
+                "i1",
+                r#"{"shdon": 1000, "khhdon": "K25THA", "nbten": "Bên bán",
+                    "hdhhdvu": [{"stt": 1, "ten": "Phí", "thtien": 100000}],
+                    "tgtttbso": 100000}"#,
+                chrono::Local::now().naive_local(),
+            )
+            .expect("detail");
+
+        let pdf_sync = Arc::new(FailingPdf {
+            calls: std::sync::Mutex::new(0),
+        });
+        cx.skip_drawing();
+        let window = cx.add_window({
+            let pdf_sync = pdf_sync.clone();
+            let saved = repository.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    sync(false),
+                    window,
+                    cx,
+                )
+                .with_pdf_sync(pdf_sync)
+            }
+        });
+
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(invoices_tab(), window, cx);
+                root.open_pdf_for_invoice(stored.clone(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, cx| {
+                assert_eq!(*pdf_sync.calls.lock().expect("lock"), 1);
+                assert!(
+                    root.log.iter().any(|entry| {
+                        entry.state == LogState::Failed
+                            && entry.what.starts_with("PDF gốc")
+                            && entry.note.contains("nhà cung cấp không trả lời")
+                    }),
+                    "the queue line carries the failure"
+                );
+                let panel = root
+                    .detail_tabs
+                    .get(&stored.id)
+                    .cloned()
+                    .expect("the detail tab opened");
+                assert!(panel.read(cx).is_original());
+                assert!(!panel.read(cx).has_original());
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The list's bulk-PDF action reaches the port and leaves a queue line with
+    /// the count it fetched.
+    #[gpui_kit::test]
+    fn asking_for_bulk_pdfs_reaches_the_pdf_port(cx: &mut TestAppContext) {
+        use crate::application::PdfSync;
+
+        struct BulkPdf {
+            calls: std::sync::Mutex<usize>,
+        }
+        impl PdfSync for BulkPdf {
+            fn fetch_pdf(&self, _: &Company, _: &Invoice) -> RepositoryResult<()> {
+                Ok(())
+            }
+            fn fetch_pdfs(
+                &self,
+                _: &Company,
+                _: InvoiceSide,
+                _: crate::domain::DateRange,
+                _: Option<&str>,
+                progress: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<usize> {
+                *self.calls.lock().expect("lock") += 1;
+                progress.set_details_total(1);
+                progress.add_detail();
+                Ok(1)
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("kta-pdf-bulk-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        CompanyRepository::save(&repository, Company::new("c1", "Acme")).expect("saved");
+        let stored = invoice();
+        repository
+            .upsert_invoices("c1", std::slice::from_ref(&stored))
+            .expect("invoice");
+
+        let pdf_sync = Arc::new(BulkPdf {
+            calls: std::sync::Mutex::new(0),
+        });
+        cx.skip_drawing();
+        let window = cx.add_window({
+            let pdf_sync = pdf_sync.clone();
+            let saved = repository.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    sync(false),
+                    window,
+                    cx,
+                )
+                .with_pdf_sync(pdf_sync)
+            }
+        });
+        let tab = invoices_tab();
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |_, cx| {
+                    cx.emit(crate::ui::data_view::PdfPassRequested(tab.clone()))
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, _| {
+                assert_eq!(*pdf_sync.calls.lock().expect("lock"), 1);
+                assert!(
+                    root.log.iter().any(|entry| {
+                        entry.state == LogState::Done
+                            && entry.what.starts_with("PDF gốc")
+                            && entry.note == "1/1 PDF gốc"
+                    }),
+                    "the bulk pass reports how many PDFs it fetched"
+                );
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The Gmail bulk action reaches the Gmail scan and reports what it saved.
+    #[gpui_kit::test]
+    fn asking_for_gmail_pdfs_reaches_the_gmail_scan(cx: &mut TestAppContext) {
+        use crate::application::PdfSync;
+
+        struct GmailPdf {
+            calls: std::sync::Mutex<usize>,
+        }
+        impl PdfSync for GmailPdf {
+            fn fetch_pdf(&self, _: &Company, _: &Invoice) -> RepositoryResult<()> {
+                Ok(())
+            }
+            fn fetch_pdfs(
+                &self,
+                _: &Company,
+                _: InvoiceSide,
+                _: crate::domain::DateRange,
+                _: Option<&str>,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<usize> {
+                Ok(0)
+            }
+            fn fetch_gmail_pdfs(
+                &self,
+                _: &Company,
+                _: InvoiceSide,
+                _: crate::domain::DateRange,
+                _: Option<&str>,
+                progress: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<usize> {
+                *self.calls.lock().expect("lock") += 1;
+                progress.set_details_total(1);
+                progress.add_detail();
+                Ok(1)
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("kta-gmail-root-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        let mut company = Company::new("c1", "Acme");
+        company.settings.gmail.account.username = "ketoan@gmail.com".into();
+        company.settings.gmail.account.password = "app-pass".into();
+        CompanyRepository::save(&repository, company).expect("saved");
+        let stored = invoice();
+        repository
+            .upsert_invoices("c1", std::slice::from_ref(&stored))
+            .expect("invoice");
+
+        let pdf_sync = Arc::new(GmailPdf {
+            calls: std::sync::Mutex::new(0),
+        });
+        cx.skip_drawing();
+        let window = cx.add_window({
+            let pdf_sync = pdf_sync.clone();
+            let saved = repository.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    sync(false),
+                    window,
+                    cx,
+                )
+                .with_pdf_sync(pdf_sync)
+            }
+        });
+        let tab = invoices_tab();
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |_, cx| {
+                    cx.emit(crate::ui::data_view::GmailPassRequested(tab.clone()))
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, _| {
+                assert_eq!(*pdf_sync.calls.lock().expect("lock"), 1);
+                assert!(
+                    root.log.iter().any(|entry| {
+                        entry.state == LogState::Done
+                            && entry.what.starts_with("PDF Gmail")
+                            && entry.note == "đã lưu 1 PDF từ Gmail"
+                    }),
+                    "the Gmail pass reports what it saved"
+                );
             })
             .unwrap();
         let _ = std::fs::remove_file(&path);

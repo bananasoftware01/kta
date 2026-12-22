@@ -25,7 +25,7 @@ use super::files::FileStore;
 
 /// Schema version. `PRAGMA user_version` tracks it, and `migrate` upgrades
 /// what an older install left behind.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS companies (
@@ -90,14 +90,15 @@ CREATE TABLE IF NOT EXISTS invoice_details (
     at         TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS invoice_files (
-    invoice_id TEXT PRIMARY KEY,
+    invoice_id TEXT NOT NULL,
     company_id TEXT NOT NULL,
     side       TEXT NOT NULL,
     kind       TEXT NOT NULL,
     path       TEXT NOT NULL,
     sha256     TEXT NOT NULL,
     bytes      INTEGER NOT NULL,
-    at         TEXT NOT NULL
+    at         TEXT NOT NULL,
+    PRIMARY KEY (invoice_id, kind)
 );
 CREATE INDEX IF NOT EXISTS invoice_files_by_company ON invoice_files (company_id, side);
 CREATE TABLE IF NOT EXISTS invoice_coverage (
@@ -304,7 +305,10 @@ impl SqliteRepository {
                         EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id)
                  FROM invoices i
                  WHERE i.company_id = ?1 AND i.side = ?2 AND i.issued_on BETWEEN ?3 AND ?4
-                   AND NOT EXISTS (SELECT 1 FROM invoice_files f WHERE f.invoice_id = i.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM invoice_files f
+                       WHERE f.invoice_id = i.id AND f.kind IN ('xml', 'json')
+                   )
                  ORDER BY i.issued_on DESC, i.rowid DESC",
             )
             .map_err(sql_error)?;
@@ -337,6 +341,72 @@ impl SqliteRepository {
         Ok(pending)
     }
 
+    /// Invoices of `range` with no original PDF indexed yet, newest first. The
+    /// PDF pass filters out any file the user already dropped in beside the XML.
+    pub fn pending_pdfs(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<Vec<Invoice>> {
+        self.select(
+            "i.company_id = ? AND i.side = ? AND i.issued_on BETWEEN ? AND ? \
+             AND NOT EXISTS (
+                 SELECT 1 FROM invoice_files f
+                 WHERE f.invoice_id = i.id AND f.kind = 'pdf'
+             )",
+            vec![
+                Value::Text(company_id.to_string()),
+                Value::Text(side.as_str().to_string()),
+                Value::Text(RangeCoverage::day_key(range.from)),
+                Value::Text(RangeCoverage::day_key(range.to)),
+            ],
+            company_id,
+            InvoiceSort::default(),
+            None,
+        )
+    }
+
+    /// Where one file of `kind` for an invoice sits, relative to the store root.
+    pub fn file_path_of(&self, invoice_id: &str, kind: &str) -> RepositoryResult<Option<String>> {
+        self.connection()?
+            .query_row(
+                "SELECT path FROM invoice_files WHERE invoice_id = ?1 AND kind = ?2",
+                params![invoice_id, kind],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)
+    }
+
+    /// How many invoices of one book and range still have no original PDF indexed.
+    pub fn pdf_missing(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<usize> {
+        let count: i64 = self
+            .connection()?
+            .query_row(
+                "SELECT COUNT(*) FROM invoices i
+                 WHERE i.company_id = ?1 AND i.side = ?2 AND i.issued_on BETWEEN ?3 AND ?4
+                   AND NOT EXISTS (
+                       SELECT 1 FROM invoice_files f
+                       WHERE f.invoice_id = i.id AND f.kind = 'pdf'
+                   )",
+                params![
+                    company_id,
+                    side.as_str(),
+                    RangeCoverage::day_key(range.from),
+                    RangeCoverage::day_key(range.to),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Stores one invoice's detail as the portal sent it.
     pub fn save_detail(
         &self,
@@ -360,8 +430,9 @@ impl SqliteRepository {
             .execute(
                 "INSERT INTO invoice_files (invoice_id, company_id, side, kind, path, sha256, bytes, at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(invoice_id) DO UPDATE SET
-                    kind = excluded.kind, path = excluded.path, sha256 = excluded.sha256,
+                 ON CONFLICT(invoice_id, kind) DO UPDATE SET
+                    company_id = excluded.company_id, side = excluded.side,
+                    path = excluded.path, sha256 = excluded.sha256,
                     bytes = excluded.bytes, at = excluded.at",
                 params![
                     file.invoice_id,
@@ -430,11 +501,11 @@ impl SqliteRepository {
         let gone = store.missing(&self.files(None)?);
         let connection = self.connection()?;
         let mut removed = 0;
-        for invoice_id in gone {
+        for (invoice_id, kind) in gone {
             removed += connection
                 .execute(
-                    "DELETE FROM invoice_files WHERE invoice_id = ?1",
-                    params![invoice_id],
+                    "DELETE FROM invoice_files WHERE invoice_id = ?1 AND kind = ?2",
+                    params![invoice_id, kind],
                 )
                 .map_err(sql_error)?;
         }
@@ -607,6 +678,26 @@ impl SqliteRepository {
                 )
                 .map_err(sql_error)?;
         }
+        if version < 9 && self.has_table(connection, "invoice_files")? {
+            // Version 9 lets one invoice keep both its XML/JSON record and its
+            // original PDF: the old table keyed a row by invoice id alone.
+            connection
+                .execute_batch(
+                    "DROP INDEX IF EXISTS invoice_files_by_company;
+                     ALTER TABLE invoice_files RENAME TO invoice_files_v8;",
+                )
+                .map_err(sql_error)?;
+            connection.execute_batch(SCHEMA).map_err(sql_error)?;
+            connection
+                .execute_batch(
+                    "INSERT OR REPLACE INTO invoice_files
+                        (invoice_id, company_id, side, kind, path, sha256, bytes, at)
+                     SELECT invoice_id, company_id, side, kind, path, sha256, bytes, at
+                     FROM invoice_files_v8;
+                     DROP TABLE invoice_files_v8;",
+                )
+                .map_err(sql_error)?;
+        }
         connection.execute_batch(SCHEMA).map_err(sql_error)?;
         if version < SCHEMA_VERSION {
             connection
@@ -657,7 +748,8 @@ impl SqliteRepository {
                         EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id),
                         f.path
                  FROM invoices i
-                 LEFT JOIN invoice_files f ON f.invoice_id = i.id
+                 LEFT JOIN invoice_files f
+                   ON f.invoice_id = i.id AND f.kind IN ('xml', 'json')
                  WHERE {filter}
                  ORDER BY {} {direction}, i.rowid DESC{limit}",
                 sort.key.column()
@@ -1160,6 +1252,24 @@ impl InvoiceRepository for SqliteRepository {
         range: DateRange,
     ) -> RepositoryResult<usize> {
         Ok(self.detail_coverage(company_id, &[side], range)?.missing())
+    }
+
+    fn pdf_missing(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<usize> {
+        SqliteRepository::pdf_missing(self, company_id, side, range)
+    }
+
+    fn pending_pdfs(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        range: DateRange,
+    ) -> RepositoryResult<Vec<Invoice>> {
+        SqliteRepository::pending_pdfs(self, company_id, side, range)
     }
 
     fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
@@ -2249,5 +2359,116 @@ mod tests {
         assert!(!page.rows[0].downloaded);
         assert!(!page.rows[0].has_xml);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_invoice_keeps_its_xml_and_its_pdf_in_the_file_index() {
+        let db = TempDb::new("pdf-index");
+        seed(&db.repository);
+        let at = date(3).and_hms_opt(9, 0, 0).unwrap();
+        for (kind, path) in [
+            ("xml", "c1/sold/2025/03/xml/a.xml"),
+            ("pdf", "c1/sold/2025/03/pdf/a.pdf"),
+        ] {
+            db.repository
+                .save_file(&InvoiceFile {
+                    invoice_id: "a".into(),
+                    company_id: "c1".into(),
+                    side: InvoiceSide::Sold,
+                    kind: kind.into(),
+                    path: path.into(),
+                    sha256: "00".into(),
+                    bytes: 42,
+                    at,
+                })
+                .expect("file indexed");
+        }
+
+        // Both kinds exist, and the table still returns one row for the invoice
+        // with the original XML as its file path.
+        assert_eq!(db.repository.files_of("c1").unwrap().len(), 2);
+        let page = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .expect("query");
+        assert_eq!(page.total, 2);
+        let sold = page
+            .rows
+            .iter()
+            .find(|invoice| invoice.id == "a")
+            .expect("sold row");
+        assert_eq!(sold.file_path.as_deref(), Some("c1/sold/2025/03/xml/a.xml"));
+
+        // Having the PDF does not make the XML/detail pass queue it again, and
+        // having the XML does not make the PDF pass queue it again.
+        assert!(
+            db.repository
+                .pending_files("c1", InvoiceSide::Sold, march())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.repository
+                .pending_pdfs("c1", InvoiceSide::Sold, march())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.repository
+                .pdf_missing("c1", InvoiceSide::Sold, march())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.repository
+                .pdf_missing("c1", InvoiceSide::Purchase, march())
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_v8_file_index_migrates_to_per_kind_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "kta-test-v8-migrate-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let connection = rusqlite::Connection::open(&path).expect("old db");
+            connection
+                .execute_batch(
+                    "CREATE TABLE invoice_files (
+                        invoice_id TEXT PRIMARY KEY, company_id TEXT NOT NULL,
+                        side TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
+                        sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, at TEXT NOT NULL
+                     );
+                     INSERT INTO invoice_files VALUES
+                        ('a', 'c1', 'Sold', 'xml', 'c1/sold/2025/03/xml/a.xml', '00', 42,
+                         '2025-03-03T09:00:00');
+                     PRAGMA user_version = 8;",
+                )
+                .expect("old schema");
+        }
+        let repository = SqliteRepository::open(&path).expect("migrated");
+        let files = repository.files_of("c1").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].kind, "xml");
+
+        // The migrated table accepts a second kind for the same invoice.
+        repository
+            .save_file(&InvoiceFile {
+                invoice_id: "a".into(),
+                company_id: "c1".into(),
+                side: InvoiceSide::Sold,
+                kind: "pdf".into(),
+                path: "c1/sold/2025/03/pdf/a.pdf".into(),
+                sha256: "11".into(),
+                bytes: 43,
+                at: date(3).and_hms_opt(9, 0, 0).unwrap(),
+            })
+            .expect("pdf row");
+        assert_eq!(repository.files_of("c1").unwrap().len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -7,7 +7,9 @@ mod invoice;
 mod range;
 pub(crate) mod xml;
 
-pub use company::{Account, Company, CompanySettings, DocumentSync, InvoiceSync};
+pub use company::{
+    Account, Company, CompanySettings, DocumentSync, GmailSettings, InvoiceSync,
+};
 pub use detail::{
     DetailExport, DetailItem, InvoiceDetail, InvoiceSource, Party, TaxGroup, parse_tax_rate,
     printed_number,

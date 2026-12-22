@@ -13,6 +13,12 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rust_xlsxwriter = { version = "0.105.0", features = ["constant_memory"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Original invoice PDF download straight in the app: the shared crate is vendored
+# so the app never calls the separate invoice-api service.
+invoice-finder = { path = "third_party/invoice-finder" }
+# invoice-finder's provider flows are async; each download runs on a small
+# current-thread runtime beside the UI thread.
+tokio = { version = "1", features = ["rt", "net", "time"] }
 # An invoice XML the user opens by hand is the same document the portal exports:
 # parsed instead of fetched, into the shape the detail view already reads.
 quick-xml = "0.38"
@@ -25,9 +31,13 @@ url = "2"
 # Base64 payloads: the Cổng DVC download endpoints answer files that way.
 base64 = "0.22"
 sha2 = "0.10"
-ureq = { version = "3", features = ["json", "cookies"] }
+ureq = { version = "3", features = ["json", "cookies", "socks-proxy"] }
 # The XML export answers with a zip for some invoices.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Gmail scanning: IMAP over TLS, plus MIME parsing for invoice attachments.
+imap = "2.4.1"
+native-tls = "0.2"
+mailparse = "0.19"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Native file/folder/save dialogs on Windows; macOS keeps the osascript panels.
