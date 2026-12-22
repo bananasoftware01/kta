@@ -6,7 +6,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use kta::application::{InvoiceSync, Workspace};
 use kta::infrastructure::{
-    ExcelExporter, FileStore, GdtInvoiceSync, SqliteRepository, XmlImporter,
+    DvcDocumentSync, ExcelExporter, FileStore, GdtInvoiceSync, SqliteRepository, XmlImporter,
 };
 use kta::ui::root::Root;
 use kta::ui::theme;
@@ -19,19 +19,22 @@ fn main() {
         // More than one window now (the main one plus company settings), and
         // there is no dock/menu handler that could reopen one, so a windowless
         // process would be stuck: quit when the last window goes.
-        // The same action as the title bar's `Mở tệp`, and the only global one.
+        // The same action as the title bar's `Mở tệp`, plus quit: there is no
+        // native menu bar to provide ⌘Q, so the app has to own it.
         // `KeyBinding::new` parses statically and does not resolve `secondary-`;
         // spell the platform's primary modifier here.
-        let (open, palette, search) = if cfg!(target_os = "macos") {
-            ("cmd-o", "cmd-k", "cmd-f")
+        let (open, palette, search, quit) = if cfg!(target_os = "macos") {
+            ("cmd-o", "cmd-k", "cmd-f", "cmd-q")
         } else {
-            ("ctrl-o", "ctrl-k", "ctrl-f")
+            ("ctrl-o", "ctrl-k", "ctrl-f", "ctrl-q")
         };
         cx.bind_keys([
             KeyBinding::new(open, kta::ui::root::OpenXmlFile, None),
             KeyBinding::new(palette, kta::ui::root::OpenCommandPalette, None),
             KeyBinding::new(search, kta::ui::root::FocusSearch, None),
+            KeyBinding::new(quit, kta::ui::root::Quit, None),
         ]);
+        cx.on_action(|_: &kta::ui::root::Quit, cx| cx.quit());
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -40,16 +43,9 @@ fn main() {
         })
         .detach();
 
-        // Open at the usable area of the screen: the platform's restored frame
-        // can be taller than the display, which leaves the status bar (and the
-        // bottom of the app) off screen.
-        let bounds = cx
-            .primary_display()
-            .map(|display| display.visible_bounds())
-            .unwrap_or_else(|| Bounds {
-                origin: point(px(0.), px(0.)),
-                size: size(px(1280.), px(800.)),
-            });
+        // Open at the remembered size (or a comfortable default), clamped to
+        // the usable area so the status bar cannot end up off screen.
+        let bounds = kta::ui::window_size::initial_bounds(cx);
         // Transparent system title bar: the app draws its own (traffic lights
         // stay native, at the spot the bar reserves).
         let options = WindowOptions {
@@ -72,8 +68,10 @@ fn main() {
             // A file deleted or moved outside the app is not silently offered:
             // its index row goes, and the next detail pass reads it again.
             let _ = repository.forget_missing_files(&files);
+            let _ = repository.forget_missing_document_files(&files);
             let invoice_sync: Arc<dyn InvoiceSync + Send + Sync> =
                 Arc::new(GdtInvoiceSync::new(repository.clone(), files.clone()));
+            let document_sync = Arc::new(DvcDocumentSync::new(repository.clone(), files.clone()));
             let xml_import = Arc::new(XmlImporter::new(repository.clone(), files));
             let workspace = Workspace::new(
                 Box::new(repository.clone()),
@@ -84,6 +82,7 @@ fn main() {
                 Root::new(workspace, invoice_sync, win, root_cx)
                     .with_excel_export(Arc::new(ExcelExporter))
                     .with_xml_import(xml_import)
+                    .with_document_sync(document_sync, root_cx)
             })
         })
         .expect("Failed to open window");

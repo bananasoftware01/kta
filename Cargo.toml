@@ -22,8 +22,10 @@ wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 # A file path turned into a URL: spaces and Vietnamese characters in a folder
 # name must not break the viewer.
 url = "2"
+# Base64 payloads: the Cổng DVC download endpoints answer files that way.
+base64 = "0.22"
 sha2 = "0.10"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "cookies"] }
 # The XML export answers with a zip for some invoices.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

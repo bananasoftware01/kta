@@ -2,7 +2,9 @@ pub mod company_dialog;
 pub mod data_view;
 pub mod detail_items_table;
 pub mod detail_panel;
+pub mod document_detail_panel;
 pub mod document_table;
+pub mod document_xml;
 pub mod explorer;
 pub mod export_dialog;
 pub mod invoice_table;
@@ -16,6 +18,7 @@ pub mod sync_log;
 pub mod tab_menu;
 pub mod theme;
 pub mod webview;
+pub mod window_size;
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;

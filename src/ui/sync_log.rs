@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::domain::{DateRange, InvoiceSide};
+use crate::domain::{CompanyItemKind, DateRange};
 use crate::ui::progress;
 
 /// Where one read got to.
@@ -43,15 +43,15 @@ impl LogState {
 /// What a row's control asks the workspace to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogAction {
-    /// Stop this book's read in flight (and what it has queued).
+    /// Stop this tab's read in flight (and what it has queued).
     Cancel {
         company_id: String,
-        side: InvoiceSide,
+        kind: CompanyItemKind,
     },
     /// Drop one range from the queue, by the log line that announced it.
     DropQueued {
         company_id: String,
-        side: InvoiceSide,
+        kind: CompanyItemKind,
         log_id: u64,
     },
 }
@@ -71,9 +71,9 @@ pub struct LogEntry {
     pub at: NaiveDateTime,
     pub company_id: String,
     pub company: String,
-    /// Which book this job reads: a tax account keeps two, and the queue says
-    /// which one is running.
-    pub side: InvoiceSide,
+    /// Which tab this job reads: a tax account keeps two books, or the
+    /// company's submitted declarations.
+    pub kind: CompanyItemKind,
     /// What was asked for; also what the row's control drops.
     pub range: DateRange,
     /// Rendered form of `range`, e.g. `Tháng 12/2025`.
@@ -150,7 +150,7 @@ impl SyncLogPanel {
                     .w(px(70.))
                     .truncate()
                     .text_color(theme.primary)
-                    .child(entry.side.to_string()),
+                    .child(entry.kind.short_label()),
             )
             .child(
                 div()
@@ -201,7 +201,7 @@ impl SyncLogPanel {
             )
             .when(entry.state == LogState::Running, |row| {
                 let company_id = entry.company_id.clone();
-                let side = entry.side;
+                let kind = entry.kind;
                 row.child(
                     div()
                         .debug_selector(move || format!("log-action-{}", entry.id))
@@ -215,7 +215,7 @@ impl SyncLogPanel {
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.emit(LogActionRequested(LogAction::Cancel {
                                         company_id: company_id.clone(),
-                                        side,
+                                        kind,
                                     }))
                                 })),
                         ),
@@ -223,7 +223,7 @@ impl SyncLogPanel {
             })
             .when(entry.state == LogState::Queued, |row| {
                 let company_id = entry.company_id.clone();
-                let side = entry.side;
+                let kind = entry.kind;
                 let log_id = entry.id;
                 row.child(
                     Button::new(SharedString::from(format!("log-drop-{}", entry.id)))
@@ -234,7 +234,7 @@ impl SyncLogPanel {
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(LogActionRequested(LogAction::DropQueued {
                                 company_id: company_id.clone(),
-                                side,
+                                kind,
                                 log_id,
                             }))
                         })),
@@ -333,7 +333,9 @@ impl Render for SyncLogPanel {
                 .justify_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Chưa có lần tải nào. Bấm \"Tải\" trong tab Hóa đơn để bắt đầu.")
+                .child(
+                    "Chưa có lần tải nào. Bấm \"Tải\" trong tab Hóa đơn hoặc Chứng từ để bắt đầu.",
+                )
                 .into_any_element()
         } else {
             let rows: Vec<AnyElement> = entries

@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::application::{
-    ExcelExport, ExportSheet, FetchProgress, InvoiceSync, RangeFetch, RepositoryError,
-    RepositoryResult, Workspace, WorkspaceTab, XmlImport,
+    CaptchaChallenge, DocumentSync as DocumentSyncPort, ExcelExport, ExportSheet, FetchProgress,
+    InvoiceSync, RangeFetch, RepositoryError, RepositoryResult, Workspace, WorkspaceTab, XmlImport,
 };
 use crate::domain::{
-    Company, CompanyItemKind, DateRange, Invoice, InvoiceDetail, InvoiceSide, KIND_HTML, KIND_PDF,
-    KIND_XML, Period,
+    Company, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail, InvoiceSide, KIND_HTML,
+    KIND_PDF, KIND_XML, Period,
 };
 use chrono::Datelike as _;
 use gpui_kit::base::TestTextExt as _;
@@ -22,18 +22,22 @@ use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::dock::{
     DockArea, DockLayout, DockPlacement, DockSkin, Panel, PanelId, PanelStyle, panel_handle,
 };
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TITLE_BAR_HEIGHT, WindowExt as _};
 use gpui_kit::*;
 
 use crate::ui::company_dialog::open_company_window;
 use crate::ui::data_view::{
-    DataViewPanel, DetailPassRequested, DetailRequested, ExportFilesRequested, ExportRequested,
-    FetchRangeRequested, FetchState, FilterChanged, ImportXmlRequested,
-    PanelActivated, PanelClosed, ViewData,
+    DataViewPanel, DetailPassRequested, DetailRequested, DocumentDetailRequested,
+    ExportFilesRequested, ExportRequested, FetchRangeRequested, FetchState, FilterChanged,
+    ImportXmlRequested, PanelActivated, PanelClosed, ViewData,
 };
 use crate::ui::detail_panel::{
     DetailActivated, DetailClosed, DetailReloadRequested, DetailState, InvoiceDetailPanel,
     PendingImport, XmlImported,
+};
+use crate::ui::document_detail_panel::{
+    DocumentDetailActivated, DocumentDetailClosed, DocumentDetailPanel,
 };
 use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
@@ -48,13 +52,16 @@ use crate::ui::sync_log::{
 // The app's first key binding: opening a file is a window action, the way an
 // editor's ⌘O is, and it is reachable with no company open.
 use gpui_kit as gpui;
-gpui::actions!(kta, [OpenXmlFile, FocusSearch, OpenCommandPalette]);
+gpui::actions!(kta, [OpenXmlFile, FocusSearch, OpenCommandPalette, Quit]);
 
 pub struct Root {
     dock_area: Entity<DockArea>,
     workspace: Workspace,
     /// Import port, shared with background sync runs.
     invoice_sync: Arc<dyn InvoiceSync + Send + Sync>,
+    /// Submitted-declarations ("Chứng từ") port, supplied by the composition
+    /// root; without it a "Chứng từ" read says so instead of doing nothing.
+    document_sync: Option<Arc<dyn DocumentSyncPort + Send + Sync>>,
     /// Spreadsheet writer, supplied by the composition root.
     excel: Option<Arc<dyn ExcelExport>>,
     /// Reads an invoice XML the user opens by hand, supplied by the composition
@@ -66,6 +73,8 @@ pub struct Root {
     /// Open detail tabs, keyed by invoice id, so the same invoice is never
     /// opened twice but several invoices can be.
     detail_tabs: HashMap<String, Entity<InvoiceDetailPanel>>,
+    /// Open document detail tabs, keyed by mã hồ sơ.
+    document_detail_tabs: HashMap<String, Entity<DocumentDetailPanel>>,
     /// The detail currently shown in the right dock, if any. It is also in
     /// `detail_tabs`: the right dock is a placement, not a second kind of tab.
     right_detail: Option<Entity<InvoiceDetailPanel>>,
@@ -128,6 +137,7 @@ pub struct Root {
 enum InFront {
     List(WorkspaceTab),
     Detail(Box<Detail>),
+    DocumentDetail(Box<DocumentDetail>),
 }
 
 /// An invoice in front, next to the list it was opened from.
@@ -135,6 +145,13 @@ enum InFront {
 struct Detail {
     target: WorkspaceTab,
     invoice: Invoice,
+}
+
+/// A declaration in front, next to the list it was opened from.
+#[derive(Clone, Debug)]
+struct DocumentDetail {
+    target: WorkspaceTab,
+    document: Document,
 }
 
 /// How many log lines the dock keeps; older ones fall off the end.
@@ -203,6 +220,19 @@ fn range_label(range: DateRange) -> String {
     .label()
 }
 
+/// The day submitted declarations moved from Thuế điện tử to Cổng DVC.
+fn declaration_split_date() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2025, 7, 1).expect("the declaration split date is valid")
+}
+
+/// A file pass's line: how many declarations it downloaded files for.
+fn document_files_note(done: usize, total: usize) -> String {
+    match total {
+        0 => "không có tệp nào cần tải".to_string(),
+        total => format!("{done}/{total} tệp"),
+    }
+}
+
 /// A detail pass's line: how many of the invoices it set out to read it read.
 /// A pass with nothing to do says so instead of `0/0 đã tải`.
 fn details_note(done: usize, total: usize) -> String {
@@ -215,18 +245,26 @@ fn details_note(done: usize, total: usize) -> String {
 /// What runs when a detail pass ends cleanly: the export that waited for it.
 type AfterDetails = Box<dyn FnOnce(&mut Root, &mut Context<Root>)>;
 
-/// One book of one company: the unit a read, a queue and a log line belong to.
+/// One tab of one company: the unit a read, a queue and a log line belong to.
+/// It is either one invoice book or the submitted declarations ("Chứng từ").
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Job {
     company_id: String,
-    side: InvoiceSide,
+    kind: CompanyItemKind,
 }
 
 impl Job {
     fn new(company_id: impl Into<String>, side: InvoiceSide) -> Self {
         Self {
             company_id: company_id.into(),
-            side,
+            kind: CompanyItemKind::Invoices(side),
+        }
+    }
+
+    fn documents(company_id: impl Into<String>) -> Self {
+        Self {
+            company_id: company_id.into(),
+            kind: CompanyItemKind::Documents,
         }
     }
 }
@@ -295,11 +333,13 @@ impl Root {
             dock_area,
             workspace,
             invoice_sync,
+            document_sync: None,
             excel: None,
             xml_import: None,
             export_sheets: ExportSheet::ALL.to_vec(),
             open_panels,
             detail_tabs: HashMap::new(),
+            document_detail_tabs: HashMap::new(),
             right_detail: None,
             right_empty: None,
             right_visible: false,
@@ -377,14 +417,25 @@ impl Root {
         let sub_log = cx.subscribe(
             &root.log_panel,
             |root, _, event: &LogActionRequested, cx| match &event.0 {
-                LogAction::Cancel { company_id, side } => {
-                    root.cancel_read(&Job::new(company_id.clone(), *side), cx)
-                }
+                LogAction::Cancel { company_id, kind } => root.cancel_read(
+                    &Job {
+                        company_id: company_id.clone(),
+                        kind: *kind,
+                    },
+                    cx,
+                ),
                 LogAction::DropQueued {
                     company_id,
-                    side,
+                    kind,
                     log_id,
-                } => root.drop_queued(&Job::new(company_id.clone(), *side), *log_id, cx),
+                } => root.drop_queued(
+                    &Job {
+                        company_id: company_id.clone(),
+                        kind: *kind,
+                    },
+                    *log_id,
+                    cx,
+                ),
             },
         );
         root._subscriptions.push(sub_log);
@@ -399,6 +450,11 @@ impl Root {
             },
         );
         root._subscriptions.push(sub_log_close);
+
+        let sub_bounds = cx.observe_window_bounds(window, |_, window, _| {
+            crate::ui::window_size::remember(window.bounds().size);
+        });
+        root._subscriptions.push(sub_bounds);
 
         // The current month of every company whose cadence is due is read once
         // at startup, so the app keeps itself current without being asked.
@@ -525,6 +581,35 @@ impl Root {
         }
     }
 
+    /// Reads the current month of declarations for companies whose cadence is
+    /// due and whose Cổng DVC session is already live (an auto read never pops
+    /// a captcha unasked).
+    fn refresh_due_documents(&mut self, cx: &mut Context<Self>) {
+        let Some(sync) = self.document_sync.clone() else {
+            return;
+        };
+        let now = Local::now().naive_local();
+        let range = Period::current(now.date()).range;
+        if range.from < declaration_split_date() {
+            return;
+        }
+        let due_documents: Vec<Company> = self
+            .workspace
+            .groups()
+            .iter()
+            .map(|group| group.company.clone())
+            .filter(|company| {
+                let username = company.settings.documents.account.username.trim();
+                sync.due(company, now).unwrap_or(false)
+                    && (crate::infrastructure::is_demo_account(username)
+                        || sync.has_session(company))
+            })
+            .collect();
+        for company in due_documents {
+            self.start_document_read(company, range, None, cx);
+        }
+    }
+
     /// Asks for one book of `range` to be read: now if that book is idle,
     /// otherwise queued behind whatever it is reading.
     ///
@@ -597,7 +682,7 @@ impl Root {
             at: Local::now().naive_local(),
             company_id: company.id.clone(),
             company: company.name.clone(),
-            side,
+            kind: CompanyItemKind::Invoices(side),
             range,
             what: range_label(range),
             state,
@@ -944,7 +1029,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.progress.entry(job.clone()).or_default().details = (done, total);
-        if let Some(panel) = self.invoice_panel(job) {
+        if let Some(panel) = self.panel_for_job(job) {
             panel.update(cx, |panel, cx| panel.set_details(done, total, running, cx));
         }
         self.repaint_tab_titles(cx);
@@ -972,7 +1057,7 @@ impl Root {
     }
 
     fn set_fetch_progress(&mut self, job: &Job, progress: &FetchProgress, cx: &mut Context<Self>) {
-        let Some(panel) = self.invoice_panel(job) else {
+        let Some(panel) = self.panel_for_job(job) else {
             return;
         };
         let invoices = progress.invoices();
@@ -1037,7 +1122,7 @@ impl Root {
     }
 
     fn set_queued(&mut self, job: &Job, waiting: usize, cx: &mut Context<Self>) {
-        if let Some(panel) = self.invoice_panel(job) {
+        if let Some(panel) = self.panel_for_job(job) {
             panel.update(cx, |panel, cx| panel.set_queued(waiting, cx));
         }
         self.repaint_tab_titles(cx);
@@ -1051,10 +1136,11 @@ impl Root {
         self.set_queued(job, waiting, cx);
         if let Some((range, log_id)) = next
             && let Some(company) = self.workspace.company(&job.company_id).cloned()
+            && let Some(side) = job.kind.side()
         {
             // The queued line becomes the running one.
             self.update_log(log_id, LogState::Queued, String::new(), None, cx);
-            self.start_read(company, job.side, range, cx);
+            self.start_read(company, side, range, cx);
         }
     }
 
@@ -1087,7 +1173,7 @@ impl Root {
     fn set_fetch_state(&mut self, job: &Job, state: FetchState, cx: &mut Context<Self>) {
         let record = self.progress.entry(job.clone()).or_default();
         record.fetch = (!matches!(state, FetchState::Idle)).then(|| state.clone());
-        if let Some(panel) = self.invoice_panel(job) {
+        if let Some(panel) = self.panel_for_job(job) {
             panel.update(cx, |panel, cx| panel.set_fetch_state(state, cx));
         }
         self.repaint_tab_titles(cx);
@@ -1128,13 +1214,11 @@ impl Root {
         }
     }
 
-    /// The open invoice tab of one book, if any.
-    fn invoice_panel(&self, job: &Job) -> Option<Entity<DataViewPanel>> {
+    /// The open tab of this job (an invoice book or the declarations tab), if any.
+    fn panel_for_job(&self, job: &Job) -> Option<Entity<DataViewPanel>> {
         self.open_panels
             .iter()
-            .find(|(tab, _)| {
-                tab.company_id == job.company_id && tab.item_kind.side() == Some(job.side)
-            })
+            .find(|(tab, _)| tab.company_id == job.company_id && tab.item_kind == job.kind)
             .map(|(_, panel)| panel.clone())
     }
 
@@ -1188,6 +1272,656 @@ impl Root {
             .filter(|(tab, _)| tab.company_id == company_id)
             .filter_map(|(tab, panel)| tab.item_kind.side().map(|side| (side, panel.clone())))
             .collect()
+    }
+
+    /// Re-runs every open "Chứng từ" tab of a company, so a finished read or
+    /// file pass shows its rows and status without the user changing anything.
+    fn refresh_document_panel(&mut self, company_id: &str, cx: &mut Context<Self>) {
+        let panels: Vec<Entity<DataViewPanel>> = self
+            .open_panels
+            .iter()
+            .filter(|(tab, _)| {
+                tab.company_id == company_id && tab.item_kind == CompanyItemKind::Documents
+            })
+            .map(|(_, panel)| panel.clone())
+            .collect();
+        for panel in panels {
+            let query = panel.read(cx).filter().to_document_query(company_id);
+            let page = self.workspace.query_documents(&query);
+            panel.update(cx, |panel, cx| panel.set_document_page(page, cx));
+        }
+    }
+
+    /// A log line for one declaration read or file pass.
+    fn document_log_entry(
+        &self,
+        company: &Company,
+        range: DateRange,
+        state: LogState,
+        note: String,
+    ) -> LogEntry {
+        LogEntry {
+            id: 0,
+            at: Local::now().naive_local(),
+            company_id: company.id.clone(),
+            company: company.name.clone(),
+            kind: CompanyItemKind::Documents,
+            range,
+            what: range_label(range),
+            state,
+            note,
+            fraction: None,
+        }
+    }
+
+    /// Fails a declaration read before it starts, on both the tab's status line
+    /// and its queue line.
+    fn fail_document_read(
+        &mut self,
+        company: &Company,
+        range: DateRange,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let job = Job::documents(&company.id);
+        self.set_fetch_state(&job, FetchState::Failed(message.clone()), cx);
+        self.push_log(
+            self.document_log_entry(company, range, LogState::Failed, message),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Starts (or refuses) a declaration read for the tab's range. Login and the
+    /// pre-01/07/2025 search captcha are asked for before the background read
+    /// starts, so each dialog has a clear yes/no answer.
+    fn fetch_documents_range(
+        &mut self,
+        company: Company,
+        range: DateRange,
+        cx: &mut Context<Self>,
+    ) {
+        let today = Local::now().date_naive();
+        let Some(range) = range.clip_to(today) else {
+            let message = format!("Khoảng {} chưa tới", range.from.format("%d/%m/%Y"));
+            self.fail_document_read(&company, range, message, cx);
+            return;
+        };
+        let job = Job::documents(&company.id);
+        if self.reading.borrow().contains(&job) {
+            return;
+        }
+        let Some(sync) = self.document_sync.clone() else {
+            self.fail_document_read(&company, range, "Chưa cấu hình đồng bộ chứng từ".into(), cx);
+            return;
+        };
+        if Self::account_missing(&company, CompanyItemKind::Documents) {
+            self.open_company_settings_at(
+                company.clone(),
+                false,
+                Self::account_tab(CompanyItemKind::Documents),
+                cx,
+            );
+            return;
+        }
+        let username = company
+            .settings
+            .documents
+            .account
+            .username
+            .trim()
+            .to_string();
+        let demo = crate::infrastructure::is_demo_account(&username);
+        if demo || sync.has_session(&company) {
+            self.prepare_document_search_captcha(company, range, cx);
+            return;
+        }
+        let company_for_update = company.clone();
+        let company_bg = company.clone();
+        cx.spawn(async move |this, cx| {
+            let challenge = cx
+                .background_spawn(async move { sync.login_challenge(&company_bg) })
+                .await;
+            this.update(cx, |root, cx| match challenge {
+                Ok(challenge) => {
+                    let company = company_for_update.clone();
+                    root.prompt_captcha(
+                        challenge,
+                        move |root, answer, _window, cx| {
+                            root.submit_document_login(company.clone(), answer, range, cx);
+                        },
+                        cx,
+                    );
+                }
+                Err(error) => root.fail_document_read(&company_for_update, range, error.0, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Sends the captcha answer to Cổng DVC and, when it is accepted, continues
+    /// with the read (asking the search captcha if the range needs one).
+    fn submit_document_login(
+        &mut self,
+        company: Company,
+        answer: String,
+        range: DateRange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sync) = self.document_sync.clone() else {
+            self.fail_document_read(&company, range, "Chưa cấu hình đồng bộ chứng từ".into(), cx);
+            return;
+        };
+        let company_for_update = company.clone();
+        let company_bg = company.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { sync.login(&company_bg, &answer) })
+                .await;
+            this.update(cx, |root, cx| match result {
+                Ok(()) => {
+                    root.prepare_document_search_captcha(company_for_update.clone(), range, cx);
+                }
+                Err(error) => root.fail_document_read(
+                    &company_for_update,
+                    range,
+                    format!("Đăng nhập dichvucong lỗi: {}", error.0),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A range reaching before 01/07/2025 searches Thuế điện tử through the
+    /// Cổng DVC bridge, which asks for a captcha; newer ranges start straight
+    /// away.
+    fn prepare_document_search_captcha(
+        &mut self,
+        company: Company,
+        range: DateRange,
+        cx: &mut Context<Self>,
+    ) {
+        if range.from >= declaration_split_date() {
+            self.start_document_read(company, range, None, cx);
+            return;
+        }
+        let username = company.settings.documents.account.username.trim();
+        if crate::infrastructure::is_demo_account(username) {
+            self.start_document_read(company, range, None, cx);
+            return;
+        }
+        let Some(sync) = self.document_sync.clone() else {
+            self.fail_document_read(&company, range, "Chưa cấu hình đồng bộ chứng từ".into(), cx);
+            return;
+        };
+        let company_for_update = company.clone();
+        let company_bg = company.clone();
+        cx.spawn(async move |this, cx| {
+            let challenge = cx
+                .background_spawn(async move { sync.search_challenge(&company_bg) })
+                .await;
+            this.update(cx, |root, cx| match challenge {
+                Ok(challenge) => {
+                    let company = company_for_update.clone();
+                    root.prompt_captcha(
+                        challenge,
+                        move |root, answer, _window, cx| {
+                            root.start_document_read(company.clone(), range, Some(answer), cx);
+                        },
+                        cx,
+                    );
+                }
+                Err(error) => root.fail_document_read(&company_for_update, range, error.0, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows a captcha image + input in an alert dialog. `on_answer` runs on
+    /// the main thread with the typed code when the user confirms; cancelling
+    /// simply closes the dialog.
+    fn prompt_captcha<F>(
+        &mut self,
+        challenge: CaptchaChallenge,
+        on_answer: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: Fn(&mut Root, String, &mut Window, &mut Context<Root>) + 'static,
+    {
+        let image_path = std::env::temp_dir().join(format!(
+            "kta-captcha-{}.png",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        if std::fs::write(&image_path, &challenge.image_png).is_err() {
+            self.sync_error = Some("Không lưu được ảnh mã xác nhận.".into());
+            cx.notify();
+            return;
+        }
+        let window_handle = self.window_handle;
+        let root_weak = cx.entity().downgrade();
+        let on_answer = Rc::new(on_answer);
+        let opened = window_handle.update(cx, move |_, window, cx| {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Nhập mã xác nhận trong ảnh"));
+            let focus_once = Rc::new(RefCell::new(true));
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let input = input.clone();
+                let image_path = image_path.clone();
+                let focus_once = focus_once.clone();
+                let input_for_ok = input.clone();
+                let on_answer = on_answer.clone();
+                let root_weak = root_weak.clone();
+                let title = challenge.title.clone();
+                let description = challenge.description.clone();
+                alert
+                    .title(title)
+                    .description(description)
+                    .confirm()
+                    .ok_text("Đăng nhập")
+                    .cancel_text("Hủy")
+                    .show_cancel(true)
+                    .content(move |content, window, cx| {
+                        if *focus_once.borrow() {
+                            *focus_once.borrow_mut() = false;
+                            input.focus_handle(cx).focus(window, cx);
+                        }
+                        content.child(
+                            v_flex()
+                                .gap_2()
+                                .child(gpui_kit::img(image_path.clone()).w(px(190.)).h(px(48.)))
+                                .child(Input::new(&input).small()),
+                        )
+                    })
+                    .on_ok(move |_, window, cx| {
+                        let answer = input_for_ok.read(cx).value().trim().to_string();
+                        if answer.is_empty() {
+                            return false;
+                        }
+                        root_weak
+                            .update(cx, |root, cx| {
+                                on_answer(root, answer, window, cx);
+                            })
+                            .ok();
+                        true
+                    })
+            });
+        });
+        let _ = opened;
+    }
+
+    /// Runs one declaration list read in the background, publishing rows and
+    /// progress through the same log dock as an invoice read.
+    fn start_document_read(
+        &mut self,
+        company: Company,
+        range: DateRange,
+        search_captcha: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sync) = self.document_sync.clone() else {
+            self.fail_document_read(&company, range, "Chưa cấu hình đồng bộ chứng từ".into(), cx);
+            return;
+        };
+        let job = Job::documents(&company.id);
+        if self.reading.borrow().contains(&job) {
+            return;
+        }
+        self.reading.borrow_mut().insert(job.clone());
+        let guard = PresenceGuard {
+            set: self.reading.clone(),
+            job: job.clone(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stops.insert(job.clone(), stop.clone());
+        let progress = Arc::new(FetchProgress::default());
+        let finished = Arc::new(AtomicBool::new(false));
+        let log_id = self.push_log(
+            self.document_log_entry(&company, range, LogState::Running, String::new()),
+            cx,
+        );
+        self.set_queued(&job, 0, cx);
+        self.set_fetch_state(
+            &job,
+            FetchState::Loading {
+                range,
+                label: range_label(range),
+                done: 0,
+                total: 1,
+                invoices: 0,
+                expected: 0,
+            },
+            cx,
+        );
+        {
+            let progress = progress.clone();
+            let finished = finished.clone();
+            let job = job.clone();
+            cx.spawn(async move |root, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if finished.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let rows = progress.invoices();
+                    root.update(cx, |root, cx| {
+                        root.set_fetch_progress(&job, &progress, cx);
+                        root.update_log(
+                            log_id,
+                            LogState::Running,
+                            format!("{rows} tờ khai"),
+                            progress.list_fraction(),
+                            cx,
+                        );
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
+        cx.spawn(async move |root, cx| {
+            let _guard = guard;
+            let sync_bg = sync.clone();
+            let company_bg = company.clone();
+            let progress_bg = progress.clone();
+            let stop_bg = stop.clone();
+            let result = cx
+                .background_spawn(async move {
+                    sync_bg.fetch(
+                        &company_bg,
+                        range,
+                        search_captcha.as_deref(),
+                        &progress_bg,
+                        &stop_bg,
+                    )
+                })
+                .await;
+            finished.store(true, Ordering::Relaxed);
+            let cancelled = stop.load(Ordering::Relaxed);
+            root.update(cx, |root, cx| {
+                root.stops.remove(&job);
+                if cancelled {
+                    root.progress.remove(&job);
+                    root.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);
+                    root.set_fetch_state(&job, FetchState::Idle, cx);
+                    root.refresh_document_panel(&company.id, cx);
+                    root.start_next(&job, cx);
+                    return;
+                }
+                match result {
+                    Ok(fetched) => {
+                        root.progress.remove(&job);
+                        root.set_fetch_state(&job, FetchState::Idle, cx);
+                        root.update_log(
+                            log_id,
+                            LogState::Done,
+                            format!("{} tờ khai", fetched.rows),
+                            None,
+                            cx,
+                        );
+                        root.workspace.refresh_counts();
+                        root.refresh_document_panel(&company.id, cx);
+                        root.refresh_explorer(Some(&company.id), cx);
+                        root.start_document_file_pass(company.clone(), range, None, None, cx);
+                    }
+                    Err(error) => {
+                        root.progress.remove(&job);
+                        root.update_log(log_id, LogState::Failed, error.0.clone(), None, cx);
+                        root.set_fetch_state(&job, FetchState::Failed(error.0), cx);
+                        root.refresh_document_panel(&company.id, cx);
+                    }
+                }
+                root.start_next(&job, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn request_document_file_pass(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        let Some(sync) = self.document_sync.clone() else {
+            return;
+        };
+        let job = Job::documents(&tab.company_id);
+        if self.reading.borrow().contains(&job) || self.detailing.borrow().contains(&job) {
+            return;
+        }
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        let range = self
+            .open_panels
+            .get(&tab)
+            .map(|panel| panel.read(cx).filter().period.range)
+            .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
+        let username = company.settings.documents.account.username.trim();
+        let demo = crate::infrastructure::is_demo_account(username);
+        if demo || sync.has_session(&company) {
+            self.start_document_file_pass(company, range, None, None, cx);
+            return;
+        }
+        let company_for_update = company.clone();
+        let company_bg = company;
+        cx.spawn(async move |this, cx| {
+            let challenge = cx
+                .background_spawn(async move { sync.login_challenge(&company_bg) })
+                .await;
+            this.update(cx, |root, cx| match challenge {
+                Ok(challenge) => {
+                    let company = company_for_update.clone();
+                    root.prompt_captcha(
+                        challenge,
+                        move |root, answer, _window, cx| {
+                            root.submit_document_file_login(company.clone(), answer, range, cx);
+                        },
+                        cx,
+                    );
+                }
+                Err(error) => root.fail_document_file_pass(
+                    &company_for_update,
+                    range,
+                    format!("Đăng nhập dichvucong lỗi: {}", error.0),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Logs in for a file-only pass and, when accepted, starts downloading the
+    /// declarations' files.
+    fn submit_document_file_login(
+        &mut self,
+        company: Company,
+        answer: String,
+        range: DateRange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sync) = self.document_sync.clone() else {
+            self.fail_document_file_pass(
+                &company,
+                range,
+                "Chưa cấu hình đồng bộ chứng từ".into(),
+                cx,
+            );
+            return;
+        };
+        let company_for_update = company.clone();
+        let company_bg = company;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { sync.login(&company_bg, &answer) })
+                .await;
+            this.update(cx, |root, cx| match result {
+                Ok(()) => {
+                    root.start_document_file_pass(company_for_update, range, None, None, cx);
+                }
+                Err(error) => root.fail_document_file_pass(
+                    &company_for_update,
+                    range,
+                    format!("Đăng nhập dichvucong lỗi: {}", error.0),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fails a file pass before it starts, on its queue line.
+    fn fail_document_file_pass(
+        &mut self,
+        company: &Company,
+        range: DateRange,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut entry = self.document_log_entry(company, range, LogState::Failed, message);
+        entry.what = format!("Tệp {}", entry.what);
+        self.push_log(entry, cx);
+        cx.notify();
+    }
+
+    /// Downloads the files of declarations in `range` that have none yet, in
+    /// the background, one declaration at a time.
+    fn start_document_file_pass(
+        &mut self,
+        company: Company,
+        range: DateRange,
+        only: Option<String>,
+        then: Option<AfterDetails>,
+        cx: &mut Context<Self>,
+    ) {
+        let job = Job::documents(&company.id);
+        if only.is_none()
+            && self
+                .workspace
+                .document_files_missing(&company.id, range)
+                .is_ok_and(|missing| missing == 0)
+        {
+            if let Some(then) = then {
+                then(self, cx);
+            }
+            return;
+        }
+        let Some(sync) = self.document_sync.clone() else {
+            return;
+        };
+        self.detailing.borrow_mut().insert(job.clone());
+        let guard = PresenceGuard {
+            set: self.detailing.clone(),
+            job: job.clone(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = self.detail_passes.insert(job.clone(), stop.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        let mut entry = self.document_log_entry(&company, range, LogState::Running, String::new());
+        entry.what = format!("Tệp {}", entry.what);
+        let log_id = self.push_log(entry, cx);
+        self.detail_logs.insert(job.clone(), log_id);
+        let progress = Arc::new(FetchProgress::default());
+        let finished = Arc::new(AtomicBool::new(false));
+        {
+            let progress = progress.clone();
+            let finished = finished.clone();
+            let stop = stop.clone();
+            let job = job.clone();
+            cx.spawn(async move |root, cx| {
+                let mut shown = 0;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if finished.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (done, total) = progress.details();
+                    let refresh = done >= shown + 10;
+                    if refresh {
+                        shown = done;
+                    }
+                    let fraction = (total > 0).then(|| done as f32 / total as f32);
+                    root.update(cx, |root, cx| {
+                        root.set_details(&job, done, total, true, cx);
+                        root.update_log(
+                            log_id,
+                            LogState::Running,
+                            document_files_note(done, total),
+                            fraction,
+                            cx,
+                        );
+                        if refresh {
+                            root.refresh_document_panel(&job.company_id, cx);
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
+        cx.spawn(async move |root, cx| {
+            let _guard = guard;
+            let sync_bg = sync.clone();
+            let company_bg = company.clone();
+            let progress_bg = progress.clone();
+            let stop_bg = stop.clone();
+            let result = cx
+                .background_spawn(async move {
+                    sync_bg.fetch_files(&company_bg, range, only.as_deref(), &progress_bg, &stop_bg)
+                })
+                .await;
+            finished.store(true, Ordering::Relaxed);
+            let stopped = stop.load(Ordering::Relaxed);
+            root.update(cx, |root, cx| {
+                root.detail_passes.remove(&job);
+                if root.detail_logs.get(&job) == Some(&log_id) {
+                    root.detail_logs.remove(&job);
+                }
+                let (done, total) = progress.details();
+                root.set_details(&job, done, total, false, cx);
+                match (&result, stopped) {
+                    (_, true) => root.update_log(
+                        log_id,
+                        LogState::Cancelled,
+                        document_files_note(done, total),
+                        None,
+                        cx,
+                    ),
+                    (Ok(_), false) => root.update_log(
+                        log_id,
+                        LogState::Done,
+                        document_files_note(done, total),
+                        None,
+                        cx,
+                    ),
+                    (Err(error), false) => root.update_log(
+                        log_id,
+                        LogState::Failed,
+                        format!("Không tải được tệp chứng từ: {error}"),
+                        None,
+                        cx,
+                    ),
+                }
+                root.refresh_document_panel(&job.company_id, cx);
+                let clean = result.is_ok() && !stopped;
+                if clean && let Some(then) = then {
+                    then(root, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// ⌘K: every company, every tab, and the app's few actions behind one
@@ -1379,8 +2113,19 @@ impl Root {
             self.defer_remove_panel(panel, window, cx);
         }
 
+        let documents: Vec<_> = self
+            .document_detail_tabs
+            .values()
+            .filter(|panel| panel.read(cx).document().company_id == company_id)
+            .cloned()
+            .collect();
+        for panel in documents {
+            self.defer_remove_panel(panel, window, cx);
+        }
+
         if matches!(&self.in_front, Some(InFront::List(tab)) if tab.company_id == company_id)
             || matches!(&self.in_front, Some(InFront::Detail(detail)) if detail.invoice.company_id == company_id)
+            || matches!(&self.in_front, Some(InFront::DocumentDetail(detail)) if detail.document.company_id == company_id)
         {
             self.in_front = None;
         }
@@ -1413,6 +2158,15 @@ impl Root {
             .cloned()
         {
             self.defer_remove_panel(panel, window, cx);
+            return;
+        }
+        if let Some(panel) = self
+            .document_detail_tabs
+            .values()
+            .find(|panel| panel.entity_id() == id)
+            .cloned()
+        {
+            self.defer_remove_panel(panel, window, cx);
         }
     }
 
@@ -1437,10 +2191,19 @@ impl Root {
             .filter(|panel| panel.entity_id() != keep)
             .cloned()
             .collect();
+        let documents: Vec<_> = self
+            .document_detail_tabs
+            .values()
+            .filter(|panel| panel.entity_id() != keep)
+            .cloned()
+            .collect();
         for panel in books {
             self.defer_remove_panel(panel, window, cx);
         }
         for panel in details {
+            self.defer_remove_panel(panel, window, cx);
+        }
+        for panel in documents {
             self.defer_remove_panel(panel, window, cx);
         }
     }
@@ -1502,6 +2265,10 @@ impl Root {
                 .detail_tabs
                 .get(&detail.invoice.id)
                 .map(|panel| panel.entity_id()),
+            Some(InFront::DocumentDetail(detail)) => self
+                .document_detail_tabs
+                .get(&detail.document.id)
+                .map(|panel| panel.entity_id()),
             None => None,
         }
     }
@@ -1521,12 +2288,26 @@ impl Root {
     }
 
     fn open_company_settings(&mut self, company: Company, is_new: bool, cx: &mut Context<Self>) {
+        self.open_company_settings_at(company, is_new, 0, cx);
+    }
+
+    /// Opens the company settings on a chosen tab: 0 Công ty, 1 Hóa đơn điện
+    /// tử, 2 Dịch vụ công.
+    fn open_company_settings_at(
+        &mut self,
+        company: Company,
+        is_new: bool,
+        tab: usize,
+        cx: &mut Context<Self>,
+    ) {
         let root = cx.weak_entity();
         let root_for_delete = root.clone();
         let window = self.window_handle;
         let opened = open_company_window(
             company,
             is_new,
+            tab,
+            self.document_sync.clone(),
             cx,
             move |company, cx| {
                 root.update(cx, |root, cx| root.save_company(company, cx))
@@ -1551,22 +2332,49 @@ impl Root {
         }
     }
 
+    /// The settings tab that configures the account a tab's sync signs in with.
+    fn account_tab(kind: CompanyItemKind) -> usize {
+        match kind {
+            CompanyItemKind::Invoices(_) => 1,
+            CompanyItemKind::Documents => 2,
+        }
+    }
+
+    /// Whether the account this tab's sync needs is missing a login (username
+    /// or password). The demo account needs no password.
+    fn account_missing(company: &Company, kind: CompanyItemKind) -> bool {
+        let account = match kind {
+            CompanyItemKind::Invoices(_) => &company.settings.invoices.account,
+            CompanyItemKind::Documents => &company.settings.documents.account,
+        };
+        let username = account.username.trim();
+        username.is_empty()
+            || (!crate::infrastructure::is_demo_account(username) && account.password.is_empty())
+    }
+
+    /// Returns true when the account is configured; otherwise opens the
+    /// company settings straight on that service's account tab so the user can
+    /// fill it in instead of watching a read fail.
+    fn ensure_account(
+        &mut self,
+        company: &Company,
+        kind: CompanyItemKind,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if Self::account_missing(company, kind) {
+            self.open_company_settings_at(company.clone(), false, Self::account_tab(kind), cx);
+            false
+        } else {
+            true
+        }
+    }
+
     fn save_company(&mut self, company: &Company, cx: &mut Context<Self>) {
         match self.workspace.save_company(company.clone()) {
             Ok(stored) => {
                 self.save_error = None;
                 self.refresh_explorer(Some(stored.id.as_str()), cx);
                 self.rename_open_tabs(&stored, cx);
-                // A company that was just configured has nothing locally, so its
-                // current month is read right away instead of opening on nothing.
-                if !stored.settings.invoices.account.username.trim().is_empty() {
-                    // A newly configured company has nothing locally: read both
-                    // books of the current month, one job each.
-                    let range = Period::current(Local::now().date_naive()).range;
-                    for side in InvoiceSide::ALL {
-                        self.fetch_range(stored.clone(), side, range, cx);
-                    }
-                }
             }
             Err(error) => self.save_error = Some(error),
         }
@@ -1613,6 +2421,18 @@ impl Root {
 
     pub fn with_xml_import(mut self, import: Arc<dyn XmlImport>) -> Self {
         self.xml_import = Some(import);
+        self
+    }
+
+    /// Gives the root the submitted-declarations sync ("Chứng từ") built by the
+    /// composition root.
+    pub fn with_document_sync(
+        mut self,
+        sync: Arc<dyn DocumentSyncPort + Send + Sync>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        self.document_sync = Some(sync);
+        self.refresh_due_documents(cx);
         self
     }
 
@@ -2054,11 +2874,107 @@ impl Root {
         detail.zip(detail_json)
     }
 
+    /// Opens one declaration in its own center tab: its metadata and the
+    /// rendered original XML, reused when the same declaration is clicked again.
+    fn show_document_detail(
+        &mut self,
+        target: WorkspaceTab,
+        document: Document,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let front = InFront::DocumentDetail(Box::new(DocumentDetail {
+            target: target.clone(),
+            document: document.clone(),
+        }));
+        self.in_front = Some(front.clone());
+        self.remember_front(front);
+        cx.notify();
+        if let Some(panel) = self.document_detail_tabs.get(&document.id).cloned()
+            && self
+                .dock_area
+                .read(cx)
+                .panel(PanelId::from(panel.entity_id()))
+                .is_some()
+        {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            return;
+        }
+        let panel = cx.new(|cx| DocumentDetailPanel::new(document.clone(), target, window, cx));
+        let sub_activated = cx.subscribe(&panel, |root, _, event: &DocumentDetailActivated, cx| {
+            let front = InFront::DocumentDetail(Box::new(DocumentDetail {
+                target: event.target.clone(),
+                document: event.document.clone(),
+            }));
+            root.in_front = Some(front.clone());
+            root.remember_front(front);
+            cx.notify();
+        });
+        let sub_closed = cx.subscribe_in(
+            &panel,
+            window,
+            |root, emitter, event: &DocumentDetailClosed, window, cx| {
+                if root
+                    .document_detail_tabs
+                    .get(&event.0)
+                    .is_some_and(|panel| panel.entity_id() == emitter.entity_id())
+                {
+                    root.document_detail_tabs.remove(&event.0);
+                }
+                let was_front = matches!(
+                    &root.in_front,
+                    Some(InFront::DocumentDetail(detail)) if detail.document.id == event.0
+                );
+                root.forget_document_detail(&event.0);
+                if was_front {
+                    root.in_front = None;
+                    let root_entity = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        root_entity.update(cx, |root, cx| root.restore_front(window, cx));
+                    });
+                }
+                cx.notify();
+            },
+        );
+        let sub_close = cx.subscribe_in(
+            &panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseTabRequested, window, cx| {
+                root.close_panel_entity(emitter.entity_id(), window, cx);
+            },
+        );
+        let sub_close_others = cx.subscribe_in(
+            &panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseOtherTabsRequested, window, cx| {
+                root.close_other_panels(emitter.entity_id(), window, cx);
+            },
+        );
+        self._subscriptions.push(sub_activated);
+        self._subscriptions.push(sub_closed);
+        self._subscriptions.push(sub_close);
+        self._subscriptions.push(sub_close_others);
+        self.document_detail_tabs
+            .insert(document.id.clone(), panel.clone());
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                panel_handle(panel.clone()),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
+        });
+    }
+
     /// Adds a detail tab: the invoice, its parsed detail when there is one, and
     /// — for a file that is not in the store yet — what importing it would do.
     /// `loaded` is the invoice's parsed detail together with the JSON it came
     /// from — the two always travel together, because the working view reads the
     /// first and the official rendition generator reads the second.
+    #[allow(clippy::too_many_arguments)]
     fn open_detail_panel(
         &mut self,
         target: WorkspaceTab,
@@ -2361,7 +3277,11 @@ impl Root {
                     .update(cx, |exp, cx| exp.set_active_target(None, cx));
             });
         let sub_filter = cx.subscribe(panel, |root, _, event: &FilterChanged, cx| {
-            root.refresh_invoice_panel(&event.0.company_id, cx);
+            if event.0.item_kind.side().is_some() {
+                root.refresh_invoice_panel(&event.0.company_id, cx);
+            } else {
+                root.refresh_document_panel(&event.0.company_id, cx);
+            }
         });
         let source = panel.clone();
         let sub_detail = cx.subscribe_in(
@@ -2370,6 +3290,15 @@ impl Root {
             move |root, _, event: &DetailRequested, window, cx| {
                 let target = source.read(cx).target.clone();
                 root.show_detail(target, event.0.clone(), window, cx);
+            },
+        );
+        let source_doc = panel.clone();
+        let sub_document_detail = cx.subscribe_in(
+            panel,
+            window,
+            move |root, _, event: &DocumentDetailRequested, window, cx| {
+                let target = source_doc.read(cx).target.clone();
+                root.show_document_detail(target, event.0.clone(), window, cx);
             },
         );
         let sub_export = cx.subscribe_in(
@@ -2393,8 +3322,18 @@ impl Root {
             panel,
             window,
             |root, _, event: &DetailPassRequested, window, cx| {
+                let Some(company) = root.workspace.company(&event.0.company_id).cloned() else {
+                    return;
+                };
+                if !root.ensure_account(&company, event.0.item_kind, cx) {
+                    return;
+                }
                 root.open_log(window, cx);
-                root.request_detail_pass(event.0.clone(), cx);
+                if event.0.item_kind.side().is_some() {
+                    root.request_detail_pass(event.0.clone(), cx);
+                } else {
+                    root.request_document_file_pass(event.0.clone(), cx);
+                }
             },
         );
         self._subscriptions.push(sub_pass);
@@ -2402,18 +3341,26 @@ impl Root {
             panel,
             window,
             |root, _, event: &FetchRangeRequested, window, cx| {
-                let Some(side) = event.0.item_kind.side() else {
+                let Some(company) = root.workspace.company(&event.0.company_id).cloned() else {
                     return;
                 };
+                if !root.ensure_account(&company, event.0.item_kind, cx) {
+                    return;
+                }
                 root.open_log(window, cx);
-                if let Some(company) = root.workspace.company(&event.0.company_id).cloned() {
-                    // The tab's own period, so the read matches what is on screen.
-                    let range = root
-                        .open_panels
-                        .get(&event.0)
-                        .map(|panel| panel.read(cx).filter().period.range)
-                        .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
-                    root.fetch_range(company, side, range, cx);
+                // The tab's own period, so the read matches what is on screen.
+                let range = root
+                    .open_panels
+                    .get(&event.0)
+                    .map(|panel| panel.read(cx).filter().period.range)
+                    .unwrap_or_else(|| Period::current(Local::now().date_naive()).range);
+                match event.0.item_kind {
+                    CompanyItemKind::Invoices(side) => {
+                        root.fetch_range(company, side, range, cx);
+                    }
+                    CompanyItemKind::Documents => {
+                        root.fetch_documents_range(company, range, cx);
+                    }
                 }
             },
         );
@@ -2438,6 +3385,7 @@ impl Root {
         self._subscriptions.push(sub_filter);
         self._subscriptions.push(sub_fetch);
         self._subscriptions.push(sub_detail);
+        self._subscriptions.push(sub_document_detail);
         self._subscriptions.push(sub_export);
         self._subscriptions.push(sub_export_files);
         self._subscriptions.push(sub_import);
@@ -2463,6 +3411,12 @@ impl Root {
         );
     }
 
+    fn forget_document_detail(&mut self, document_id: &str) {
+        self.tab_history.retain(
+            |entry| !matches!(entry, InFront::DocumentDetail(detail) if detail.document.id == document_id),
+        );
+    }
+
     /// After a close: the most recently used tab that is still open. The dock
     /// hands focus to the next panel in *layout* order; this is the order the
     /// user actually worked in, so it wins — both the selection and the focus,
@@ -2476,6 +3430,10 @@ impl Root {
             InFront::Detail(detail) => self
                 .detail_tabs
                 .get(&detail.invoice.id)
+                .map(|panel| (entry.clone(), panel.entity_id())),
+            InFront::DocumentDetail(detail) => self
+                .document_detail_tabs
+                .get(&detail.document.id)
                 .map(|panel| (entry.clone(), panel.entity_id())),
         });
         let Some((front, entity_id)) = next else {
@@ -2543,18 +3501,24 @@ impl Root {
                 (ViewData::invoices(page, side, window, cx), coverage)
             }
             CompanyItemKind::Documents => {
-                let rows = self.workspace.documents_for_company(&tab.company_id);
-                (
-                    ViewData::documents(rows, window, cx),
-                    crate::domain::RangeCoverage::default(),
-                )
+                let filter = crate::ui::data_view::InvoiceFilter::current();
+                let page = self
+                    .workspace
+                    .query_documents(&filter.to_document_query(&tab.company_id));
+                let coverage = page
+                    .as_ref()
+                    .map(|page| page.coverage.clone())
+                    .unwrap_or_default();
+                (ViewData::documents(page, window, cx), coverage)
             }
         };
 
         let panel = cx.new(|cx| DataViewPanel::new(tab.clone(), data, coverage, window, cx));
-        if let Some(side) = tab.item_kind.side() {
-            self.apply_progress(&Job::new(tab.company_id.clone(), side), &panel, cx);
-        }
+        let job = match tab.item_kind {
+            CompanyItemKind::Invoices(side) => Job::new(tab.company_id.clone(), side),
+            CompanyItemKind::Documents => Job::documents(tab.company_id.clone()),
+        };
+        self.apply_progress(&job, &panel, cx);
         self.open_panels.insert(tab, panel.clone());
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(
@@ -2575,6 +3539,9 @@ fn same_tab(a: &InFront, b: &InFront) -> bool {
     match (a, b) {
         (InFront::List(left), InFront::List(right)) => left == right,
         (InFront::Detail(left), InFront::Detail(right)) => left.invoice.id == right.invoice.id,
+        (InFront::DocumentDetail(left), InFront::DocumentDetail(right)) => {
+            left.document.id == right.document.id
+        }
         _ => false,
     }
 }
@@ -2749,6 +3716,7 @@ impl Root {
         let company = match &self.in_front {
             Some(InFront::List(tab)) => Some(tab.company_name.clone()),
             Some(InFront::Detail(detail)) => Some(detail.target.company_name.clone()),
+            Some(InFront::DocumentDetail(detail)) => Some(detail.target.company_name.clone()),
             None => None,
         };
         if let Some(company) = company {
@@ -2779,6 +3747,15 @@ impl Root {
                 )));
                 crumbs.push(chevron());
                 crumbs.push(text(crate::ui::detail_panel::tab_label(invoice)));
+            }
+            Some(InFront::DocumentDetail(detail)) => {
+                let DocumentDetail { target, document } = detail.as_ref();
+                crumbs.push(chevron());
+                if !target.company_id.is_empty() {
+                    crumbs.push(back(target.clone(), target.item_kind.to_string()));
+                    crumbs.push(chevron());
+                }
+                crumbs.push(text(crate::ui::document_detail_panel::tab_label(document)));
             }
             None => {}
         }
@@ -3102,10 +4079,7 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
             NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
         );
-        assert_eq!(
-            export_folder_name(range, KIND_XML),
-            "xml-20261101-20261130"
-        );
+        assert_eq!(export_folder_name(range, KIND_XML), "xml-20261101-20261130");
     }
 
     #[test]
@@ -3166,13 +4140,13 @@ mod tests {
         crate::infrastructure::FileStore::new(root)
     }
     use crate::application::{
-        CompanyRepository, DetailCoverage, DocumentRepository, FetchProgress, InvoicePage,
-        InvoiceQuery, InvoiceRepository, InvoiceSync, RangeFetch, RepositoryError,
-        RepositoryResult, Workspace, WorkspaceTab,
+        CompanyRepository, DetailCoverage, DocumentPage, DocumentQuery, DocumentRepository,
+        FetchProgress, InvoicePage, InvoiceQuery, InvoiceRepository, InvoiceSync, RangeFetch,
+        RepositoryError, RepositoryResult, Workspace, WorkspaceTab,
     };
     use crate::domain::{
-        Company, CompanyItemKind, DateRange, Document, DocumentStatus, DocumentType, Invoice,
-        InvoiceSide, InvoiceStatus, Period, PeriodKind, RangeCoverage, month_start,
+        Company, CompanyItemKind, DateRange, Document, DocumentSource, Invoice, InvoiceSide,
+        InvoiceStatus, Period, PeriodKind, RangeCoverage, month_start,
     };
     use crate::infrastructure::{GdtInvoiceSync, SqliteRepository};
     use crate::ui::data_view::{FetchState, PanelClosed, ViewData};
@@ -3255,19 +4229,41 @@ mod tests {
     }
 
     impl DocumentRepository for TestRepo {
-        fn count(&self, _: &str) -> RepositoryResult<usize> {
+        fn count_documents(&self, _: &str) -> RepositoryResult<usize> {
             Ok(0)
         }
-        fn list(&self, _: &str) -> RepositoryResult<Vec<Document>> {
+        fn list_documents(&self, _: &str) -> RepositoryResult<Vec<Document>> {
             Ok(vec![Document {
                 id: "d1".into(),
                 company_id: "c1".into(),
-                title: "Doc".into(),
-                doc_type: DocumentType::Contract,
-                created_at: chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
-                file_size_kb: 245,
-                status: DocumentStatus::Active,
+                source: DocumentSource::DichVuCong,
+                title: "Tờ khai".into(),
+                ten_tthc: String::new(),
+                ky_tinh_thue: "2025".into(),
+                loai_to_khai: "Chính thức".into(),
+                lan_nop: "1".into(),
+                lan_bo_sung: "0".into(),
+                submitted_on: chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                submitted_at: "01/01/2025 09:00".into(),
+                status: "Đã chấp nhận".into(),
+                has_xml: false,
+                file_count: 0,
+                file_bytes: 0,
+                downloaded: false,
             }])
+        }
+        fn query_documents(&self, query: &DocumentQuery) -> RepositoryResult<DocumentPage> {
+            let rows = DocumentRepository::list_documents(self, &query.company_id)?;
+            let total = rows.len();
+            Ok(DocumentPage {
+                rows,
+                total,
+                coverage: RangeCoverage::default(),
+                files: DetailCoverage::default(),
+            })
+        }
+        fn files_missing(&self, _: &str, _: DateRange) -> RepositoryResult<usize> {
+            Ok(0)
         }
     }
 
@@ -3289,7 +4285,7 @@ mod tests {
                 return Err(RepositoryError("Sai mật khẩu".into()));
             }
             Ok(RangeFetch {
-                invoices: 3,
+                rows: 3,
                 at: NaiveDate::from_ymd_opt(2025, 3, 5)
                     .unwrap()
                     .and_hms_opt(9, 30, 0)
@@ -3459,6 +4455,31 @@ mod tests {
                 root.save_company(&Company::new("c2", "Gamma"), cx);
                 assert_eq!(root.workspace.groups().len(), 2);
                 assert!(root.explorer.read(cx).has_row("company:c2", cx));
+            })
+            .unwrap();
+    }
+
+    /// Saving settings must not start any download: the user asks for a read
+    /// with the button on the tab they are looking at.
+    #[gpui_kit::test]
+    fn saving_a_company_does_not_start_reads(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        window
+            .update(cx, |root, _, cx| {
+                let mut company = root.workspace.groups()[0].company.clone();
+                company.settings.invoices.account.username = "demo".into();
+                company.settings.documents.account.username = "demo".into();
+                root.save_company(&company, cx);
+                assert!(root.log.is_empty(), "saving settings started a read");
+                assert!(root.reading.borrow().is_empty());
             })
             .unwrap();
     }
@@ -3686,11 +4707,17 @@ mod tests {
             }
         }
         impl DocumentRepository for Failing {
-            fn count(&self, _: &str) -> RepositoryResult<usize> {
+            fn count_documents(&self, _: &str) -> RepositoryResult<usize> {
                 Ok(0)
             }
-            fn list(&self, _: &str) -> RepositoryResult<Vec<Document>> {
+            fn list_documents(&self, _: &str) -> RepositoryResult<Vec<Document>> {
                 Ok(vec![])
+            }
+            fn query_documents(&self, _: &DocumentQuery) -> RepositoryResult<DocumentPage> {
+                Err(RepositoryError("db down".into()))
+            }
+            fn files_missing(&self, _: &str, _: DateRange) -> RepositoryResult<usize> {
+                Err(RepositoryError("db down".into()))
             }
         }
 
@@ -3781,9 +4808,11 @@ mod tests {
         };
 
         // The store has the rows under the company id the tab asks for.
-        let direct = repository
-            .query(&crate::application::InvoiceQuery::range(&stored_id, range))
-            .expect("query");
+        let direct = crate::application::InvoiceRepository::query(
+            &repository,
+            &crate::application::InvoiceQuery::range(&stored_id, range),
+        )
+        .expect("query");
         assert_eq!(direct.total, PAGE_SIZE + 50, "seed rows are queryable");
 
         // A filter change is answered after the update that asked for it, so
@@ -3990,6 +5019,39 @@ mod tests {
 
     /// The whole path with the real store: a demo company, an unread month, then
     /// the month read and the rows appearing in the open tab.
+    #[test]
+    fn an_account_that_is_missing_or_passwordless_opens_its_settings_tab() {
+        use super::Root;
+        let mut company = Company::new("c1", "Acme");
+        let invoice = CompanyItemKind::Invoices(InvoiceSide::Purchase);
+        let documents = CompanyItemKind::Documents;
+
+        // No account at all: both reads need settings, on their own tab.
+        assert!(Root::account_missing(&company, invoice));
+        assert!(Root::account_missing(&company, documents));
+        assert_eq!(Root::account_tab(invoice), 1);
+        assert_eq!(Root::account_tab(documents), 2);
+
+        // A username without a password still cannot sign in.
+        company.settings.invoices.account.username = "hddt".into();
+        company.settings.documents.account.username = "dvc".into();
+        assert!(Root::account_missing(&company, invoice));
+        assert!(Root::account_missing(&company, documents));
+
+        // Password supplied: ready.
+        company.settings.invoices.account.password = "p1".into();
+        company.settings.documents.account.password = "p2".into();
+        assert!(!Root::account_missing(&company, invoice));
+        assert!(!Root::account_missing(&company, documents));
+
+        // The demo account needs no password.
+        let mut demo = Company::new("c2", "Demo");
+        demo.settings.invoices.account.username = "demo".into();
+        demo.settings.documents.account.username = "123456".into();
+        assert!(!Root::account_missing(&demo, invoice));
+        assert!(!Root::account_missing(&demo, documents));
+    }
+
     #[gpui_kit::test]
     fn reading_a_range_fills_the_tab_and_records_it(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join(format!("kta-root-{}.db", std::process::id()));
@@ -4095,6 +5157,131 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn reading_a_declaration_range_lists_it_then_downloads_its_files(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("kta-root-docs-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        let mut company = Company::new("c1", "Acme");
+        company.settings.documents.account.username = "demo".into();
+        let stored = CompanyRepository::save(&repository, company).expect("saved");
+        let range = DateRange::new(
+            NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 5, 5).unwrap(),
+        );
+
+        cx.skip_drawing();
+        let window = cx.add_window({
+            let repository = repository.clone();
+            let saved = repository.clone();
+            let files = files.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    Arc::new(GdtInvoiceSync::new(repository.clone(), files.clone())),
+                    window,
+                    cx,
+                )
+                .with_document_sync(
+                    Arc::new(crate::infrastructure::DvcDocumentSync::new(
+                        repository, files,
+                    )),
+                    cx,
+                )
+            }
+        });
+        let tab = WorkspaceTab::new(
+            stored.id.clone(),
+            stored.name.clone(),
+            CompanyItemKind::Documents,
+        );
+        let stored_id = stored.id.clone();
+
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |panel, cx| {
+                    panel.set_period(
+                        Period {
+                            kind: PeriodKind::Custom,
+                            range,
+                        },
+                        cx,
+                    )
+                });
+                assert_eq!(panel.read(cx).summary(cx).0, "0 tờ khai");
+                assert!(panel.read(cx).header_note().ends_with("chưa tải"));
+                let company = root
+                    .workspace
+                    .company(&stored.id)
+                    .cloned()
+                    .expect("company");
+                root.fetch_documents_range(company, range, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Wait for both the list read and its automatic file pass.
+        let mut state = (0usize, 0usize);
+        for _ in 0..400 {
+            cx.run_until_parked();
+            state = window
+                .update(cx, |root, _, cx| {
+                    let panel = root.open_panels[&tab].clone();
+                    let count = match &panel.read(cx).data {
+                        ViewData::Documents(state) => state.read(cx).delegate().count(),
+                        _ => 0,
+                    };
+                    let downloaded = root
+                        .workspace
+                        .query_documents(&DocumentQuery::range(&stored_id, range))
+                        .map(|page| page.files.loaded)
+                        .unwrap_or(0);
+                    (count, downloaded)
+                })
+                .unwrap();
+            if state == (6, 6) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            state,
+            (6, 6),
+            "five days, one of them twice, all with files"
+        );
+        window
+            .update(cx, |root, _, cx| {
+                let panel = root.open_panels[&tab].clone();
+                assert_eq!(panel.read(cx).summary(cx).0, "6 tờ khai");
+                assert_eq!(panel.read(cx).summary(cx).1, "6 đã tải tệp");
+                let note = panel.read(cx).header_note();
+                assert!(note.starts_with("Đã tải đủ"), "{note}");
+                assert_eq!(root.workspace.groups()[0].document_count, 6);
+                // Every queue line was closed.
+                assert!(
+                    root.log
+                        .iter()
+                        .all(|entry| entry.state != LogState::Running),
+                    "{:?}",
+                    root.log
+                );
+                assert!(root.log.iter().any(|entry| {
+                    entry.kind == CompanyItemKind::Documents
+                        && entry.state == LogState::Done
+                        && entry.note.contains("6 tờ khai")
+                }));
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui_kit::test]
     fn changing_the_filter_requeries_the_tab(cx: &mut TestAppContext) {
         cx.skip_drawing();
         let window = cx.add_window(|window, cx| {
@@ -4141,7 +5328,7 @@ mod tests {
         ) -> RepositoryResult<RangeFetch> {
             self.ranges.lock().expect("lock").push(range);
             Ok(RangeFetch {
-                invoices: 0,
+                rows: 0,
                 at: NaiveDate::from_ymd_opt(2025, 3, 5)
                     .unwrap()
                     .and_hms_opt(9, 0, 0)
@@ -4173,7 +5360,15 @@ mod tests {
         let sync = Arc::new(RecordingSync::default());
         let window = cx.add_window({
             let sync = sync.clone();
-            move |window, cx| Root::new(workspace(TestRepo::new(vec![invoice()])), sync, window, cx)
+            move |window, cx| {
+                // A configured account: the click reaches the sync port
+                // instead of opening the settings for a missing login.
+                let mut workspace = workspace(TestRepo::new(vec![invoice()]));
+                let mut company = workspace.groups()[0].company.clone();
+                company.settings.invoices.account.username = "demo".into();
+                workspace.save_company(company).expect("account saved");
+                Root::new(workspace, sync, window, cx)
+            }
         });
         let tab = invoices_tab();
 
@@ -4327,7 +5522,15 @@ mod tests {
         let sync = Arc::new(RecordingSync::default());
         let window = cx.add_window({
             let sync = sync.clone();
-            move |window, cx| Root::new(workspace(TestRepo::new(vec![invoice()])), sync, window, cx)
+            move |window, cx| {
+                // A configured account: the click reaches the sync port
+                // instead of opening the settings for a missing login.
+                let mut workspace = workspace(TestRepo::new(vec![invoice()]));
+                let mut company = workspace.groups()[0].company.clone();
+                company.settings.invoices.account.username = "demo".into();
+                workspace.save_company(company).expect("account saved");
+                Root::new(workspace, sync, window, cx)
+            }
         });
         let tab = invoices_tab();
 
@@ -4963,7 +6166,7 @@ mod tests {
                     at: Local::now().naive_local(),
                     company_id: company_id.to_string(),
                     company: company.to_string(),
-                    side: InvoiceSide::Purchase,
+                    kind: CompanyItemKind::Invoices(InvoiceSide::Purchase),
                     range,
                     what: crate::ui::root::range_label(range),
                     state,
@@ -5121,7 +6324,7 @@ mod tests {
                 log_panel.update(cx, |_, cx| {
                     cx.emit(LogActionRequested(LogAction::DropQueued {
                         company_id: "c1".to_string(),
-                        side: InvoiceSide::Purchase,
+                        kind: CompanyItemKind::Invoices(InvoiceSide::Purchase),
                         log_id: july_id,
                     }))
                 });
@@ -5157,7 +6360,7 @@ mod tests {
                 log_panel.update(cx, |_, cx| {
                     cx.emit(LogActionRequested(LogAction::Cancel {
                         company_id: "c1".to_string(),
-                        side: InvoiceSide::Purchase,
+                        kind: CompanyItemKind::Invoices(InvoiceSide::Purchase),
                     }))
                 });
             })

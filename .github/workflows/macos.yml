@@ -12,6 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install lxml pyinstaller
+      - run: python3 installer/build_itax_helper.py
       # installer/macos.sh wraps the binary in a Kta.app (its icon included)
       # and a DMG with an Applications shortcut; no admin or signing needed.
       - run: sh installer/macos.sh

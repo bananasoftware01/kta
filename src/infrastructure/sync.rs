@@ -138,7 +138,10 @@ impl InvoiceSync for GdtInvoiceSync {
         };
         self.repository
             .record_coverage(&company.id, side, range, now)?;
-        Ok(RangeFetch { invoices, at: now })
+        Ok(RangeFetch {
+            rows: invoices,
+            at: now,
+        })
     }
 
     fn fetch_details(
@@ -458,7 +461,7 @@ mod tests {
         let week = range((2024, 5, 1), (2024, 5, 7));
         let progress = FetchProgress::default();
 
-        let RangeFetch { invoices, .. } = sync
+        let RangeFetch { rows: invoices, .. } = sync
             .fetch(
                 &company,
                 InvoiceSide::Purchase,

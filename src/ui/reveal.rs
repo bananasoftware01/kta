@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::domain::{
-    Invoice, KIND_HTML, KIND_PDF, invoice_file_path, invoice_folder, sibling_path,
+    Document, Invoice, KIND_HTML, KIND_PDF, document_folder, invoice_file_path, invoice_folder,
+    sibling_path,
 };
 
 /// The root one company's files live under — its own folder when it was pointed
@@ -41,6 +42,18 @@ pub fn open_folder(company_id: &str, relative: &str) {
     let path = root(company_id).join(relative);
     let _ = std::fs::create_dir_all(&path);
     open_path(&path);
+}
+
+/// Opens the folder that holds one submitted declaration's files.
+pub fn open_document_folder(document: &Document) {
+    let folder = document_folder(&document.company_id, document.submitted_on, &document.id);
+    open_folder(&document.company_id, &folder);
+}
+
+/// Opens a declaration's original XML, when it was downloaded.
+pub fn open_document_xml(document: &Document) {
+    let folder = document_folder(&document.company_id, document.submitted_on, &document.id);
+    open(&document.company_id, &format!("{folder}/ToKhai.xml"));
 }
 
 /// Opens the folder that holds one invoice's files.
@@ -180,9 +193,7 @@ pub fn reveal_path(path: &Path) {
 #[cfg(target_os = "windows")]
 fn open_windows(path: &Path) {
     if path.is_dir() {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(path)
-            .spawn();
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
     } else {
         // ShellExecute through the built-in handler: no cmd.exe quoting to get
         // wrong on a path with spaces or Vietnamese characters.

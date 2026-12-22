@@ -19,16 +19,16 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::application::{
-    DetailCoverage, InvoicePage, InvoiceQuery, InvoiceSort, PAGE_SIZE, RepositoryError,
-    WorkspaceTab,
+    DetailCoverage, DocumentPage, DocumentQuery, InvoicePage, InvoiceQuery, InvoiceSort, PAGE_SIZE,
+    RepositoryError, WorkspaceTab,
 };
 use crate::domain::{
-    CompanyItemKind, DateRange, Document, InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period,
-    PeriodKind, RangeCoverage, format_vnd,
+    CompanyItemKind, DateRange, InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period, PeriodKind,
+    RangeCoverage, format_vnd,
 };
 
 use crate::ui::document_table::DocumentTableDelegate;
-use crate::ui::invoice_table::InvoiceTableDelegate;
+use crate::ui::invoice_table::{InvoiceTableDelegate, SortCallback};
 
 pub struct PanelClosed(pub WorkspaceTab);
 pub struct PanelActivated(pub WorkspaceTab);
@@ -85,6 +85,20 @@ impl InvoiceFilter {
             search: self.search.clone(),
             offset,
             sort: self.sort,
+        }
+    }
+
+    /// The declaration query this filter describes, for a company's "Chứng từ"
+    /// tab. The range is cut at today, exactly like an invoice tab.
+    pub fn to_document_query(&self, company_id: &str) -> DocumentQuery {
+        let today = Local::now().date_naive();
+        DocumentQuery {
+            company_id: company_id.to_string(),
+            range: DateRange::new(
+                self.period.range.from.min(today),
+                self.period.range.to.min(today),
+            ),
+            search: self.search.clone(),
         }
     }
 }
@@ -182,13 +196,13 @@ impl ViewData {
     }
 
     pub fn documents(
-        rows: Result<Vec<Document>, RepositoryError>,
+        page: Result<DocumentPage, RepositoryError>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        match rows {
-            Ok(rows) => Self::Documents(
-                cx.new(|cx| TableState::new(DocumentTableDelegate::new(rows), window, cx)),
+        match page {
+            Ok(page) => Self::Documents(
+                cx.new(|cx| TableState::new(DocumentTableDelegate::new(page.rows), window, cx)),
             ),
             Err(error) => Self::Failed(error),
         }
@@ -225,7 +239,7 @@ pub struct DataViewPanel {
     /// The calendar opened by "Tùy chọn", drawn where the period label sits.
     custom_range: Option<Entity<DatePickerState>>,
     /// A header click: tells the panel to re-read the rows in the new order.
-    on_sort: Rc<dyn Fn(InvoiceSort, &mut App)>,
+    on_sort: SortCallback,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -242,32 +256,37 @@ impl DataViewPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let is_invoices = target.item_kind.side().is_some();
+        let is_documents = matches!(target.item_kind, CompanyItemKind::Documents);
         let period = Period::current(Local::now().date_naive());
 
-        let search = is_invoices.then(|| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Tìm số HĐ, ký hiệu, MST, tên đối tác")
-                    .default_value("")
-            })
-        });
+        let placeholder = if is_documents {
+            "Tìm mã hồ sơ, tờ khai, kỳ tính thuế, trạng thái"
+        } else {
+            "Tìm số HĐ, ký hiệu, MST, tên đối tác"
+        };
+        let search = Some(cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value("")
+        }));
         // Only for "Tùy chọn", but created up front so the calendar keeps its
         // place (and its state) while the user switches periods.
-        let custom_range = is_invoices.then(|| {
-            cx.new(|cx| {
-                let mut state = DatePickerState::range(window, cx);
-                state.set_date((period.range.from, period.range.to), window, cx);
-                state
-            })
-        });
+        let custom_range = Some(cx.new(|cx| {
+            let mut state = DatePickerState::range(window, cx);
+            state.set_date((period.range.from, period.range.to), window, cx);
+            state
+        }));
 
         let table = match &data {
             ViewData::Invoices(state) => Some(state.clone()),
             _ => None,
         };
+        let document_table = match &data {
+            ViewData::Documents(state) => Some(state.clone()),
+            _ => None,
+        };
 
-        let on_sort: Rc<dyn Fn(InvoiceSort, &mut App)> = {
+        let on_sort: SortCallback = {
             let panel = cx.weak_entity();
             Rc::new(move |sort, cx| {
                 panel
@@ -337,6 +356,16 @@ impl DataViewPanel {
                     && let Some(invoice) = table.read(cx).delegate().invoice(*row_ix)
                 {
                     cx.emit(DetailRequested(invoice));
+                }
+            });
+            panel._subscriptions.push(subscription);
+        }
+        if let Some(table) = document_table {
+            let subscription = cx.subscribe(&table, |_panel, table, event: &TableEvent, cx| {
+                if let TableEvent::SelectRow(row_ix) = event
+                    && let Some(document) = table.read(cx).delegate().document(*row_ix)
+                {
+                    cx.emit(DocumentDetailRequested(document));
                 }
             });
             panel._subscriptions.push(subscription);
@@ -439,6 +468,51 @@ impl DataViewPanel {
         cx.notify();
     }
 
+    /// Whether this tab lists invoices (either book) rather than declarations.
+    fn is_invoices(&self) -> bool {
+        matches!(self.target.item_kind, CompanyItemKind::Invoices(_))
+    }
+
+    fn is_documents(&self) -> bool {
+        matches!(self.target.item_kind, CompanyItemKind::Documents)
+    }
+
+    /// The word the status line and tooltips use for rows in this tab.
+    fn unit(&self) -> &'static str {
+        if self.is_documents() {
+            "tờ khai"
+        } else {
+            "hóa đơn"
+        }
+    }
+
+    /// Applies a declaration page (rows, coverage and file progress), keeping
+    /// the open table and swapping only its rows and summary.
+    pub fn set_document_page(
+        &mut self,
+        page: Result<DocumentPage, RepositoryError>,
+        cx: &mut Context<Self>,
+    ) {
+        match page {
+            Ok(page) => {
+                self.coverage = page.coverage;
+                self.detail_coverage = page.files;
+                let state = match &self.data {
+                    ViewData::Documents(state) => Some(state.clone()),
+                    _ => None,
+                };
+                if let Some(state) = state {
+                    state.update(cx, |state, cx| {
+                        *state.delegate_mut() = DocumentTableDelegate::new(page.rows);
+                        state.refresh(cx);
+                    });
+                }
+            }
+            Err(error) => self.fetch = FetchState::Failed(error.0),
+        }
+        cx.notify();
+    }
+
     pub fn set_fetch_state(&mut self, state: FetchState, cx: &mut Context<Self>) {
         self.fetch = state;
         cx.notify();
@@ -533,20 +607,28 @@ impl DataViewPanel {
                 } else {
                     label.clone()
                 };
+                let unit = self.unit();
                 if *invoices == 0 {
                     format!("Đang tải {progress}…")
                 } else if *expected > 0 {
-                    format!("Đang tải {progress} · {invoices}/{expected} hóa đơn…")
+                    format!("Đang tải {progress} · {invoices}/{expected} {unit}…")
                 } else {
-                    format!("Đang tải {progress} · {invoices} hóa đơn…")
+                    format!("Đang tải {progress} · {invoices} {unit}…")
                 }
             }
             FetchState::Failed(error) => format!("Tải lỗi: {error}"),
             // The list is on disk; the second, slower phase is what is running.
-            FetchState::Idle if self.detailing => match self.details {
-                (done, total) if total > 0 => format!("Đang tải chi tiết {done}/{total}…"),
-                _ => "Đang tải chi tiết…".to_string(),
-            },
+            FetchState::Idle if self.detailing => {
+                let noun = if self.is_documents() {
+                    "tệp"
+                } else {
+                    "chi tiết"
+                };
+                match self.details {
+                    (done, total) if total > 0 => format!("Đang tải {noun} {done}/{total}…"),
+                    _ => format!("Đang tải {noun}…"),
+                }
+            }
             FetchState::Idle => {
                 let mut note = match self.sync_state() {
                     SyncState::Missing => format!("{} chưa tải", self.filter.period.label()),
@@ -554,10 +636,17 @@ impl DataViewPanel {
                         "Đã tải {}/{} ngày · còn {missing} ngày",
                         self.coverage.covered, self.coverage.days
                     ),
-                    SyncState::Details { .. } => format!(
-                        "Đã tải danh sách · còn {} chi tiết",
-                        self.detail_coverage.missing()
-                    ),
+                    SyncState::Details { .. } => {
+                        let noun = if self.is_documents() {
+                            "tệp"
+                        } else {
+                            "chi tiết"
+                        };
+                        format!(
+                            "Đã tải danh sách · còn {} {noun}",
+                            self.detail_coverage.missing()
+                        )
+                    }
                     SyncState::Complete => match self.coverage.last_at {
                         Some(at) => format!("Đã tải đủ lúc {}", at.format("%H:%M %d/%m")),
                         None => "Đã tải đủ".to_string(),
@@ -607,8 +696,8 @@ impl DataViewPanel {
             ViewData::Documents(state) => {
                 let delegate = state.read(cx).delegate();
                 (
-                    format!("{} tệp", delegate.count()),
-                    format!("Tổng dung lượng: {} KB", delegate.total_size_kb()),
+                    format!("{} tờ khai", delegate.count()),
+                    format!("{} đã tải tệp", delegate.downloaded_count()),
                 )
             }
             ViewData::Failed(_) => ("—".into(), "Không tải được dữ liệu".into()),
@@ -723,9 +812,13 @@ impl DataViewPanel {
     fn fetch_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let range = self.filter.period.range;
         let period = self.filter.period.label();
-        let reading_this =
-            matches!(&self.fetch, FetchState::Loading { range: reading, .. } if *reading == range);
+        let reading_any_document =
+            self.is_documents() && matches!(self.fetch, FetchState::Loading { .. });
+        let reading_this = matches!(&self.fetch, FetchState::Loading { range: reading, .. } if *reading == range)
+            || reading_any_document;
         let target = self.target.clone();
+        let documents = self.is_documents();
+        let noun = if documents { "tệp" } else { "chi tiết" };
 
         let (label, icon, variant, enabled, details, tooltip) = if reading_this {
             (
@@ -753,7 +846,11 @@ impl DataViewPanel {
                     ButtonVariant::Primary,
                     true,
                     false,
-                    format!("Đọc {period} từ máy chủ thuế"),
+                    if documents {
+                        format!("Đọc {period} trên Cổng DVC và Thuế điện tử")
+                    } else {
+                        format!("Đọc {period} từ máy chủ thuế")
+                    },
                 ),
                 SyncState::Partial { missing } => (
                     format!("Tải nốt {missing} ngày"),
@@ -768,23 +865,38 @@ impl DataViewPanel {
                     ),
                 ),
                 SyncState::Details { loaded, total } if self.detailing => (
-                    "Đang tải chi tiết…".to_string(),
+                    format!("Đang tải {noun}…"),
                     IconName::FileText,
                     ButtonVariant::Primary,
                     false,
                     true,
-                    format!("Đang đọc chi tiết hóa đơn {loaded}/{total}"),
+                    if documents {
+                        format!("Đang đọc tệp tờ khai {loaded}/{total}")
+                    } else {
+                        format!("Đang đọc chi tiết hóa đơn {loaded}/{total}")
+                    },
                 ),
                 SyncState::Details { loaded, total } => (
-                    "Tải chi tiết".to_string(),
+                    if documents {
+                        "Tải tệp".to_string()
+                    } else {
+                        "Tải chi tiết".to_string()
+                    },
                     IconName::FileText,
                     ButtonVariant::Primary,
                     true,
                     true,
-                    format!(
-                        "{} hóa đơn của kỳ chưa có chi tiết trên máy (đã có {loaded}/{total})",
-                        self.detail_coverage.missing()
-                    ),
+                    if documents {
+                        format!(
+                            "{} tờ khai của kỳ chưa có tệp trên máy (đã có {loaded}/{total})",
+                            self.detail_coverage.missing()
+                        )
+                    } else {
+                        format!(
+                            "{} hóa đơn của kỳ chưa có chi tiết trên máy (đã có {loaded}/{total})",
+                            self.detail_coverage.missing()
+                        )
+                    },
                 ),
                 SyncState::Complete => (
                     "Cập nhật".to_string(),
@@ -1082,6 +1194,7 @@ impl DataViewPanel {
     /// What the table says when it has nothing to draw, and what to do about it.
     fn empty_body(&self, theme: &gpui_kit::component::Theme, cx: &mut Context<Self>) -> AnyElement {
         let label = self.filter.period.label();
+        let documents = self.is_documents();
         let (title, hint): (String, String) = match &self.fetch {
             FetchState::Loading { .. } => (
                 format!("Đang tải {label}"),
@@ -1090,14 +1203,29 @@ impl DataViewPanel {
             FetchState::Failed(error) => (format!("Không tải được {label}"), error.clone()),
             FetchState::Idle if self.coverage.is_empty() => (
                 format!("{label} chưa tải"),
-                "Ứng dụng chỉ hiện hóa đơn đã tải về máy. Bấm tải để lấy khoảng này.".into(),
+                if documents {
+                    "Ứng dụng chỉ hiện tờ khai đã tải về máy. Bấm tải để lấy khoảng này.".into()
+                } else {
+                    "Ứng dụng chỉ hiện hóa đơn đã tải về máy. Bấm tải để lấy khoảng này.".into()
+                },
             ),
             FetchState::Idle => (
-                "Không có hóa đơn nào khớp bộ lọc".to_string(),
-                format!(
-                    "{label}: {} ngày đã tải, không có hóa đơn nào khớp. Thử bỏ lọc bên bán/mua hoặc xóa ô tìm kiếm.",
-                    self.coverage.covered
-                ),
+                if documents {
+                    "Không có tờ khai nào khớp bộ lọc".to_string()
+                } else {
+                    "Không có hóa đơn nào khớp bộ lọc".to_string()
+                },
+                if documents {
+                    format!(
+                        "{label}: {} ngày đã tải, không có tờ khai nào khớp. Thử xóa ô tìm kiếm.",
+                        self.coverage.covered
+                    )
+                } else {
+                    format!(
+                        "{label}: {} ngày đã tải, không có hóa đơn nào khớp. Thử bỏ lọc bên bán/mua hoặc xóa ô tìm kiếm.",
+                        self.coverage.covered
+                    )
+                },
             ),
         };
 
@@ -1226,7 +1354,8 @@ impl Panel for DataViewPanel {
 impl Render for DataViewPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let is_invoices = self.target.item_kind.side().is_some();
+        let is_invoices = self.is_invoices();
+        let is_list = is_invoices || self.is_documents();
         let (count_label, summary) = self.summary(cx);
 
         // One row of chrome: the period, the search box, the figures and the two
@@ -1241,7 +1370,7 @@ impl Render for DataViewPanel {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .when(is_invoices, |row| {
+            .when(is_list, |row| {
                 row.child(self.period_control(cx)).child(
                     div()
                         .flex_1()
@@ -1279,7 +1408,7 @@ impl Render for DataViewPanel {
             )
             .when(is_invoices, |row| row.child(self.export_menu(cx)))
             .when(is_invoices, |row| row.child(self.more_menu(cx)))
-            .when(is_invoices, |row| row.child(self.fetch_button(cx)));
+            .when(is_list, |row| row.child(self.fetch_button(cx)));
 
         let body: AnyElement = match &self.data {
             ViewData::Invoices(state) => {
@@ -1293,10 +1422,17 @@ impl Render for DataViewPanel {
                         .into_any_element()
                 }
             }
-            ViewData::Documents(state) => DataTable::new(state)
-                .stripe(true)
-                .bordered(false)
-                .into_any_element(),
+            ViewData::Documents(state) => {
+                if state.read(cx).delegate().count() == 0 {
+                    // Nothing to draw: say why, and offer the one action that helps.
+                    self.empty_body(&theme, cx)
+                } else {
+                    DataTable::new(state)
+                        .stripe(false)
+                        .bordered(false)
+                        .into_any_element()
+                }
+            }
             ViewData::Failed(error) => v_flex()
                 .size_full()
                 .p_6()
@@ -1327,7 +1463,7 @@ impl Render for DataViewPanel {
             .size_full()
             .bg(theme.background)
             .child(header)
-            .when(is_invoices, |panel| panel.child(self.status_line(&theme)))
+            .when(is_list, |panel| panel.child(self.status_line(&theme)))
             .child(div().flex_1().min_h_0().size_full().child(body))
             .children(self.pager(&theme, cx))
     }
@@ -1346,6 +1482,9 @@ impl Focusable for DataViewPanel {
 /// A row was picked: the detail view should show this invoice.
 pub struct DetailRequested(pub crate::domain::Invoice);
 
+/// A declaration row was picked: open its document detail tab.
+pub struct DocumentDetailRequested(pub crate::domain::Document);
+
 /// The user asked for this tab's list as a spreadsheet.
 pub struct ExportRequested(pub WorkspaceTab);
 
@@ -1358,6 +1497,7 @@ pub struct ExportFilesRequested {
 
 impl EventEmitter<PanelEvent> for DataViewPanel {}
 impl EventEmitter<DetailRequested> for DataViewPanel {}
+impl EventEmitter<DocumentDetailRequested> for DataViewPanel {}
 impl EventEmitter<ExportRequested> for DataViewPanel {}
 impl EventEmitter<ExportFilesRequested> for DataViewPanel {}
 impl EventEmitter<PanelClosed> for DataViewPanel {}

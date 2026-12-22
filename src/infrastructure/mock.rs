@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use crate::application::FetchProgress;
-use crate::domain::{DateRange, Invoice, InvoiceSide, InvoiceStatus};
+use crate::domain::{DateRange, Document, DocumentSource, Invoice, InvoiceSide, InvoiceStatus};
 
 /// Rows per demo page, matching the real client's fallback page size.
 const DEMO_PAGE_ROWS: usize = 25;
@@ -82,6 +82,122 @@ pub fn xml(invoice_id: &str) -> Vec<u8> {
 <ThTien>500000</ThTien><TSuat>10%</TSuat></HHDVu></NDHDon></DLHDon></HDon>"
     )
     .into_bytes()
+}
+
+/// Deterministic mock submissions for the "Chứng từ" tab: one declaration per
+/// day, and a second one every fifth day, split at 01/07/2025 the way the
+/// portal does (older rows come from Thuế điện tử, newer ones from Cổng DVC).
+pub fn documents(
+    company_id: &str,
+    range: DateRange,
+    progress: &FetchProgress,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<Document> {
+    std::thread::sleep(DEMO_CONNECT_PAUSE);
+    let rows = document_rows(company_id, range);
+    progress.set_expected(rows.len());
+    for page in rows.chunks(DEMO_PAGE_ROWS) {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        progress.add_page(page.len());
+        std::thread::sleep(DEMO_PAGE_PAUSE);
+    }
+    rows
+}
+
+/// The files the demo declaration's download pass writes: the original XML and
+/// one notification, the same shape a real filing produces.
+pub fn document_files(document: &Document) -> Vec<(&'static str, Vec<u8>)> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<HSoThueDTu><TTin><MaHoSo>{}</MaHoSo><TenTTHC>{}</TenTTHC>\
+<TenTKhai>{}</TenTKhai><KyTinhThue>{}</KyTinhThue><NgayNop>{}</NgayNop>\
+<TrangThai>{}</TrangThai></TTin></HSoThueDTu>",
+        document.id,
+        document.ten_tthc,
+        document.title,
+        document.ky_tinh_thue,
+        document.submitted_at,
+        document.status
+    )
+    .into_bytes();
+    vec![
+        ("ToKhai.xml", xml),
+        (
+            "thong_bao/TB1_Vv_tiep_nhan_ho_so.xml",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<ThongBao><MaHoSo>{}</MaHoSo><NoiDung>Thông báo mock</NoiDung></ThongBao>",
+                document.id
+            )
+            .into_bytes(),
+        ),
+    ]
+}
+
+fn document_rows(company_id: &str, range: DateRange) -> Vec<Document> {
+    let split = chrono::NaiveDate::from_ymd_opt(2025, 7, 1).expect("split date");
+    let mut rows = Vec::new();
+    let mut day = range.from;
+    let mut index = 0;
+    while day <= range.to {
+        let per_day = if index % 5 == 0 { 2 } else { 1 };
+        for slot in 0..per_day {
+            let source = if day >= split {
+                DocumentSource::DichVuCong
+            } else {
+                DocumentSource::ThueDienTu
+            };
+            let (title, ten_tthc, ky_tinh_thue) = match source {
+                DocumentSource::DichVuCong => (
+                    "01/GTGT - TỜ KHAI THUẾ GIÁ TRỊ GIA TĂNG Mẫu số 01/GTGT (TT80/2021)",
+                    "1.007014 - Khai thuế GTGT đối với phương pháp khấu trừ",
+                    format!(
+                        "Tháng {:02}/{}",
+                        chrono::Datelike::month(&day),
+                        chrono::Datelike::year(&day)
+                    ),
+                ),
+                DocumentSource::ThueDienTu => (
+                    "03/TNDN - Tờ khai quyết toán thuế TNDN (TT80/2021)",
+                    "",
+                    format!("Năm {}", chrono::Datelike::year(&day)),
+                ),
+            };
+            let status = match source {
+                DocumentSource::DichVuCong => "Đã chấp nhận",
+                DocumentSource::ThueDienTu => {
+                    "Cơ quan thuế chấp nhận hồ sơ khai thuế điện tử của NNT"
+                }
+            };
+            rows.push(Document {
+                id: format!("mock-{}-{slot}", day.format("%Y%m%d")),
+                company_id: company_id.to_string(),
+                source,
+                title: title.to_string(),
+                ten_tthc: ten_tthc.to_string(),
+                ky_tinh_thue,
+                loai_to_khai: "Chính thức".into(),
+                lan_nop: "1".into(),
+                lan_bo_sung: "0".into(),
+                submitted_on: day,
+                submitted_at: format!("09:00 {}", day.format("%d/%m/%Y")),
+                status: status.to_string(),
+                has_xml: false,
+                file_count: 0,
+                file_bytes: 0,
+                downloaded: false,
+            });
+        }
+        index += 1;
+        day = match day.succ_opt() {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    rows.reverse();
+    rows
 }
 
 /// The rows themselves, with no pauses: one invoice per day, plus a second one
@@ -188,6 +304,33 @@ mod tests {
         assert_eq!(rows.len(), 68, "59 days plus 9 second invoices");
         assert_eq!(progress.pages(), rows.len().div_ceil(DEMO_PAGE_ROWS));
         assert_eq!(progress.invoices(), rows.len());
+    }
+
+    #[test]
+    fn a_demo_declaration_lands_in_its_source_side_of_the_split() {
+        use super::document_rows;
+        use crate::domain::DocumentSource;
+        let range = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 6, 29).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 7, 2).unwrap(),
+        );
+        let rows = document_rows("c1", range);
+        // Four days: 29/06 (index 0, two rows), 30/06, 01/07, 02/07.
+        assert_eq!(rows.len(), 5);
+        for row in &rows {
+            let expected = if row.submitted_on < NaiveDate::from_ymd_opt(2025, 7, 1).unwrap() {
+                DocumentSource::ThueDienTu
+            } else {
+                DocumentSource::DichVuCong
+            };
+            assert_eq!(row.source, expected, "{}", row.id);
+            assert!(!row.downloaded);
+            assert_eq!(row.file_count, 0);
+        }
+        assert!(
+            rows.iter()
+                .all(|row| row.title().contains("Tờ khai") || row.title().contains("TỜ KHAI"))
+        );
     }
 
     #[test]

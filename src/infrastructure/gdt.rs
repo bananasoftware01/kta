@@ -419,7 +419,14 @@ pub fn http_log_path() -> Option<PathBuf> {
 /// One line per portal call — method, status, time, size, URL, and the answer
 /// when it is not a 2xx — so a 429 storm reads like a network tab after the
 /// fact. Request bodies are never written: the login one carries the password.
-fn log_call(method: &str, url: &str, status: u16, bytes: usize, started: Instant, body: &[u8]) {
+pub(super) fn log_call(
+    method: &str,
+    url: &str,
+    status: u16,
+    bytes: usize,
+    started: Instant,
+    body: &[u8],
+) {
     let Some(path) = http_log_path() else {
         return;
     };

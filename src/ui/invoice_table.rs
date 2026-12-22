@@ -10,6 +10,9 @@ use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+/// The callback the table calls when a header click changes the sort order.
+pub type SortCallback = Rc<dyn Fn(InvoiceSort, &mut App)>;
+
 pub struct InvoiceTableDelegate {
     data: Rc<[Invoice]>,
     /// Every invoice the filter matched, which can exceed the rows loaded.
@@ -22,7 +25,7 @@ pub struct InvoiceTableDelegate {
     sort: InvoiceSort,
     /// The panel that owns the query: a header click re-reads the rows in the
     /// new order instead of sorting the page that happens to be loaded.
-    on_sort: Option<Rc<dyn Fn(InvoiceSort, &mut App)>>,
+    on_sort: Option<SortCallback>,
 }
 
 /// The column key the store can sort by, if it sorts at all.
@@ -103,7 +106,7 @@ impl InvoiceTableDelegate {
         page: InvoicePage,
         side: InvoiceSide,
         sort: InvoiceSort,
-        on_sort: Option<Rc<dyn Fn(InvoiceSort, &mut App)>>,
+        on_sort: Option<SortCallback>,
     ) -> Self {
         let mut delegate = Self {
             data: page.rows.into(),
@@ -163,7 +166,7 @@ impl InvoiceTableDelegate {
     }
 
     /// Lets the panel hear a header click.
-    pub fn set_on_sort(&mut self, on_sort: Option<Rc<dyn Fn(InvoiceSort, &mut App)>>) {
+    pub fn set_on_sort(&mut self, on_sort: Option<SortCallback>) {
         self.on_sort = on_sort;
     }
 

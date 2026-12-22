@@ -282,10 +282,48 @@ pub trait ExcelExport: Send + Sync {
     ) -> RepositoryResult<Vec<u8>>;
 }
 
-/// Port for a company's documents. `list` is only called when a tab opens.
+/// What a "Chứng từ" tab asks for: the declarations of one day range, narrowed
+/// by search text. The range is the unit, exactly as it is for invoices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentQuery {
+    pub company_id: String,
+    pub range: DateRange,
+    /// Matched against mã hồ sơ, tờ khai, kỳ tính thuế, trạng thái and nguồn.
+    pub search: String,
+}
+
+impl DocumentQuery {
+    pub fn range(company_id: impl Into<String>, range: DateRange) -> Self {
+        Self {
+            company_id: company_id.into(),
+            range,
+            search: String::new(),
+        }
+    }
+}
+
+/// One tab's worth of declarations, plus what the store knows about the range:
+/// which days were read and how many declarations already have files on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentPage {
+    pub rows: Vec<Document>,
+    /// How many declarations the filter matched.
+    pub total: usize,
+    /// Days of the range already read from the portal.
+    pub coverage: RangeCoverage,
+    /// Declarations of the whole range that have at least one file downloaded.
+    pub files: DetailCoverage,
+}
+
+/// Port for a company's submitted declarations ("Chứng từ"). `list` is only
+/// called when a tab opens; `query` runs when its period or search changes.
 pub trait DocumentRepository {
-    fn count(&self, company_id: &str) -> RepositoryResult<usize>;
-    fn list(&self, company_id: &str) -> RepositoryResult<Vec<Document>>;
+    fn count_documents(&self, company_id: &str) -> RepositoryResult<usize>;
+    fn list_documents(&self, company_id: &str) -> RepositoryResult<Vec<Document>>;
+    fn query_documents(&self, query: &DocumentQuery) -> RepositoryResult<DocumentPage>;
+    /// Declarations of the range still without files on disk — what the file
+    /// pass queues.
+    fn files_missing(&self, company_id: &str, range: DateRange) -> RepositoryResult<usize>;
 }
 
 /// Counters a read publishes while it runs.
@@ -355,7 +393,7 @@ impl FetchProgress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RangeFetch {
     /// Rows written (new and updated).
-    pub invoices: usize,
+    pub rows: usize,
     /// Local time of the read.
     pub at: NaiveDateTime,
 }
@@ -407,6 +445,68 @@ pub trait InvoiceSync {
     /// themselves. Only the current month is refreshed automatically: older
     /// months change rarely and are read on request.
     fn due(&self, company: &Company, now: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>>;
+}
+
+/// One captcha the user has to read: the image the portal served and the line
+/// that explains what it is for. The image is PNG bytes; the UI writes it to a
+/// temp file and shows it beside an input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptchaChallenge {
+    pub image_png: Vec<u8>,
+    pub title: String,
+    pub description: String,
+}
+
+/// Port that reads submitted declarations ("Chứng từ") from Cổng DVC and the
+/// old Thuế điện tử (eTax) system into the local store and its file folder.
+///
+/// The two portals need a session before anything can be read: `login_challenge`
+/// and `login` establish it with a captcha the user reads, exactly as the old
+/// browser extension asked for. A pre-01/07/2025 range additionally needs one
+/// search captcha, fetched with `search_challenge` and passed to `fetch`.
+pub trait DocumentSync: Send + Sync {
+    /// Whether a live Cổng DVC session is already held for this company.
+    fn has_session(&self, company: &Company) -> bool;
+
+    /// Fetches a login captcha image and primes a pending login for `company`.
+    fn login_challenge(&self, company: &Company) -> RepositoryResult<CaptchaChallenge>;
+
+    /// Completes the pending login with the captcha answer the user typed.
+    fn login(&self, company: &Company, answer: &str) -> RepositoryResult<()>;
+
+    /// Forgets the company's session, so the next read asks to log in again.
+    fn logout(&self, company: &Company);
+
+    /// Fetches the captcha needed to search ranges before 01/07/2025 through
+    /// the Cổng DVC → Thuế điện tử bridge.
+    fn search_challenge(&self, company: &Company) -> RepositoryResult<CaptchaChallenge>;
+
+    /// Reads the declarations of `range`, writes the rows and records every day
+    /// covered. `search_captcha` is required when the range reaches before
+    /// 01/07/2025 (the Thuế điện tử half).
+    fn fetch(
+        &self,
+        company: &Company,
+        range: DateRange,
+        search_captcha: Option<&str>,
+        progress: &FetchProgress,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> RepositoryResult<RangeFetch>;
+
+    /// Downloads the files (original XML, notifications, attachments) of the
+    /// declarations in `range` that have none yet, or of the one `only` names.
+    fn fetch_files(
+        &self,
+        company: &Company,
+        range: DateRange,
+        only: Option<&str>,
+        progress: &FetchProgress,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> RepositoryResult<usize>;
+
+    /// Whether the current month's declarations are stale enough to read on
+    /// their own under the company's cadence.
+    fn due(&self, company: &Company, now: NaiveDateTime) -> RepositoryResult<bool>;
 }
 
 /// An open tab in the database workspace representing an item (invoices or documents) of a company.
@@ -470,7 +570,7 @@ impl Workspace {
                             .count_side(company_id, InvoiceSide::Purchase)
                             .unwrap_or(0)
                     },
-                    |company_id| document_repo.count(company_id).unwrap_or(0),
+                    |company_id| document_repo.count_documents(company_id).unwrap_or(0),
                 ),
                 company_repo,
                 invoice_repo,
@@ -507,7 +607,7 @@ impl Workspace {
                     .invoice_repo
                     .count_side(&stored.id, InvoiceSide::Purchase)
                     .unwrap_or(0),
-                document_count: self.document_repo.count(&stored.id).unwrap_or(0),
+                document_count: self.document_repo.count_documents(&stored.id).unwrap_or(0),
             }),
         }
         Ok(stored)
@@ -542,7 +642,10 @@ impl Workspace {
                 .invoice_repo
                 .count_side(&group.company.id, InvoiceSide::Purchase)
                 .unwrap_or(0);
-            group.document_count = self.document_repo.count(&group.company.id).unwrap_or(0);
+            group.document_count = self
+                .document_repo
+                .count_documents(&group.company.id)
+                .unwrap_or(0);
         }
     }
 
@@ -594,7 +697,22 @@ impl Workspace {
 
     /// Fetch a company's documents. Called only when a tab is opened.
     pub fn documents_for_company(&self, company_id: &str) -> RepositoryResult<Vec<Document>> {
-        self.document_repo.list(company_id)
+        self.document_repo.list_documents(company_id)
+    }
+
+    /// One filtered range of a company's declarations, with the range's
+    /// coverage and file count.
+    pub fn query_documents(&self, query: &DocumentQuery) -> RepositoryResult<DocumentPage> {
+        self.document_repo.query_documents(query)
+    }
+
+    /// Declarations of a range still without files on disk.
+    pub fn document_files_missing(
+        &self,
+        company_id: &str,
+        range: DateRange,
+    ) -> RepositoryResult<usize> {
+        self.document_repo.files_missing(company_id, range)
     }
 }
 
@@ -669,15 +787,33 @@ mod tests {
     }
 
     impl DocumentRepository for MockRepo {
-        fn count(&self, _: &str) -> RepositoryResult<usize> {
+        fn count_documents(&self, _: &str) -> RepositoryResult<usize> {
             Ok(0)
         }
-        fn list(&self, _: &str) -> RepositoryResult<Vec<Document>> {
+        fn list_documents(&self, _: &str) -> RepositoryResult<Vec<Document>> {
             if self.fail {
                 return Err(RepositoryError("db down".into()));
             }
             self.document_loads.set(self.document_loads.get() + 1);
             Ok(vec![])
+        }
+        fn query_documents(&self, _: &DocumentQuery) -> RepositoryResult<DocumentPage> {
+            if self.fail {
+                return Err(RepositoryError("db down".into()));
+            }
+            self.document_loads.set(self.document_loads.get() + 1);
+            Ok(DocumentPage {
+                rows: Vec::new(),
+                total: 0,
+                coverage: RangeCoverage::default(),
+                files: DetailCoverage::default(),
+            })
+        }
+        fn files_missing(&self, _: &str, _: DateRange) -> RepositoryResult<usize> {
+            if self.fail {
+                return Err(RepositoryError("db down".into()));
+            }
+            Ok(0)
         }
     }
 

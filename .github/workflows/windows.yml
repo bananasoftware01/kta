@@ -12,10 +12,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install lxml pyinstaller
       - run: cargo build --release
         env:
           # Static CRT: the exe only needs Windows' own DLLs, no VC++ redistributable.
           RUSTFLAGS: -C target-feature=+crt-static -C strip=symbols
+      - run: python installer/build_itax_helper.py
       # Per-user installer (no admin needed); Inno Setup wraps the exe with
       # its icon, Start-menu shortcut and an uninstaller.
       - run: choco install innosetup --yes --no-progress

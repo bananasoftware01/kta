@@ -1,5 +1,3 @@
-use super::DocumentType;
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Company {
     pub id: String,
@@ -18,14 +16,15 @@ impl Company {
 }
 
 /// Per-company configuration the workspace needs. The hoadondientu values drive
-/// the invoice import; the dichvucong ones are stored until that import exists.
+/// the invoice import; the dichvucong ones drive the submitted-declaration
+/// ("Chứng từ") import, which reads Cổng DVC and Thuế điện tử.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CompanySettings {
     /// Mã số thuế the remote tax services are queried with.
     pub tax_code: String,
     /// hoadondientu: which invoices to import.
     pub invoices: InvoiceSync,
-    /// dichvucong: which documents to import.
+    /// dichvucong: the submitted declarations ("Chứng từ") to import.
     pub documents: DocumentSync,
 }
 
@@ -66,32 +65,14 @@ impl Default for InvoiceSync {
     }
 }
 
-/// Which documents to pull from dichvucong, and how often.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// Which submitted declarations to pull from dichvucong/thuedientu, and how
+/// often. The declaration types are filtered on the tab itself, not here: every
+/// declaration of the current month is small enough to read in one search.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DocumentSync {
     pub account: Account,
-    /// Document types to pull. Empty = none.
-    pub types: Vec<DocumentType>,
     /// Minutes between runs. 0 = auto-sync off.
     pub auto_sync_minutes: u32,
-}
-
-impl Default for DocumentSync {
-    fn default() -> Self {
-        Self {
-            account: Account::default(),
-            types: DocumentType::ALL.to_vec(),
-            auto_sync_minutes: 0,
-        }
-    }
-}
-
-/// Toggle `doc_type` in a sync selection, keeping the list unique.
-pub fn toggle_type(types: &mut Vec<DocumentType>, doc_type: DocumentType, on: bool) {
-    types.retain(|selected| *selected != doc_type);
-    if on {
-        types.push(doc_type);
-    }
 }
 
 #[cfg(test)]
@@ -103,19 +84,16 @@ mod tests {
         let settings = CompanySettings::default();
         assert!(settings.invoices.sale && settings.invoices.buy);
         assert!(settings.invoices.e_invoice && settings.invoices.pos_invoice);
-        assert_eq!(settings.documents.types, DocumentType::ALL);
         assert_eq!(settings.invoices.auto_sync_minutes, 0);
         assert_eq!(settings.documents.auto_sync_minutes, 0);
+        assert!(settings.documents.account.username.is_empty());
     }
 
     #[test]
-    fn toggling_a_document_type_keeps_the_list_unique() {
-        let mut types = vec![DocumentType::Contract];
-        toggle_type(&mut types, DocumentType::Contract, true);
-        assert_eq!(types, vec![DocumentType::Contract]);
-        toggle_type(&mut types, DocumentType::Legal, true);
-        assert_eq!(types, vec![DocumentType::Contract, DocumentType::Legal]);
-        toggle_type(&mut types, DocumentType::Contract, false);
-        assert_eq!(types, vec![DocumentType::Legal]);
+    fn old_stored_settings_without_a_document_cadence_still_load() {
+        let stored = r#"{"id":"c1","name":"Acme","settings":{"tax_code":"0101248141","invoices":{"account":{"username":"u","password":"p"},"sale":true,"buy":true,"e_invoice":true,"pos_invoice":false,"auto_sync_minutes":0},"documents":{"account":{"username":"d","password":"p"},"types":["TaxDocument"],"auto_sync_minutes":60}}}"#;
+        let company: Company = serde_json::from_str(stored).expect("old settings load");
+        assert_eq!(company.settings.documents.auto_sync_minutes, 60);
+        assert_eq!(company.settings.documents.account.username, "d");
     }
 }

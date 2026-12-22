@@ -12,12 +12,13 @@
 //! description on the left and the control on the right, like the system
 //! settings panes they imitate.
 //!
-//! The hoadondientu values drive the invoice import that runs in the
-//! background; the dichvucong ones are stored until that import exists.
+//! The hoadondientu values drive the invoice import; the dichvucong ones drive
+//! the submitted-declaration ("Chứng từ") import from Cổng DVC and Thuế điện tử.
 
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::checkbox::Checkbox;
@@ -31,9 +32,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::domain::{
-    Account, Company, CompanySettings, DocumentSync, DocumentType, InvoiceSync, toggle_type,
-};
+use crate::application::{CaptchaChallenge, DocumentSync as DocumentSyncPort};
+use crate::domain::{Account, Company, CompanySettings, DocumentSync, InvoiceSync};
 
 type SaveHandler = Rc<dyn Fn(&Company, &mut App)>;
 
@@ -84,11 +84,29 @@ pub struct CompanyForm {
     last_tax_code: String,
     /// The last result of the account check, shown beside its button.
     login_check: LoginCheck,
+    /// The last result of the dichvucong/thuedientu account check.
+    document_login_check: LoginCheck,
+    /// The declarations port, used by the dichvucong "check login" button.
+    document_sync: Option<Arc<dyn DocumentSyncPort + Send + Sync>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl CompanyForm {
+    #[cfg(test)]
     fn new(draft: Company, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_at_tab(draft, 0, None, window, cx)
+    }
+
+    /// Builds the form on `tab` (0 company, 1 dichvucong/hoadondientu, 2
+    /// dichvucong): a sync that finds no account opens the settings straight
+    /// on the account page the user has to fill in.
+    fn new_at_tab(
+        draft: Company,
+        tab: usize,
+        document_sync: Option<Arc<dyn DocumentSyncPort + Send + Sync>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name = text_input(window, cx, draft.name.clone(), "Chưa có tên", false);
         let tax_code = text_input(
             window,
@@ -98,12 +116,10 @@ impl CompanyForm {
             false,
         );
         let tax_code_value = draft.settings.tax_code.clone();
-        let invoice_username = text_input(
+        let invoice_username = account_input(
             window,
             cx,
             account_username(&draft.settings.invoices.account.username, &tax_code_value),
-            "Tên đăng nhập",
-            false,
         );
         let invoice_password = text_input(
             window,
@@ -112,12 +128,10 @@ impl CompanyForm {
             "Chưa đặt mật khẩu",
             true,
         );
-        let document_username = text_input(
+        let document_username = account_input(
             window,
             cx,
             account_username(&draft.settings.documents.account.username, &tax_code_value),
-            "Tên đăng nhập",
-            false,
         );
         let document_password = text_input(
             window,
@@ -129,7 +143,7 @@ impl CompanyForm {
         let files_root = shown_root(&draft);
         let last_tax_code = tax_code_value;
         let mut form = Self {
-            tab: 0,
+            tab: tab.min(2),
             draft,
             files_root,
             files_error: None,
@@ -141,6 +155,8 @@ impl CompanyForm {
             document_password,
             last_tax_code,
             login_check: LoginCheck::default(),
+            document_login_check: LoginCheck::default(),
+            document_sync,
             _subscriptions: Vec::new(),
         };
 
@@ -355,6 +371,193 @@ impl CompanyForm {
         .detach();
     }
 
+    /// Tries the dichvucong/thuedientu account as typed. Unlike hoadondientu's
+    /// auto-solved SVG captcha, this portal's login captcha is an image the
+    /// user has to read and type in.
+    fn check_document_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let company = self.company(cx);
+        let username = company
+            .settings
+            .documents
+            .account
+            .username
+            .trim()
+            .to_string();
+        if username.is_empty() {
+            self.document_login_check = LoginCheck::Failed("Chưa có tài khoản".into());
+            cx.notify();
+            return;
+        }
+        if crate::infrastructure::is_demo_account(&username) {
+            self.document_login_check = LoginCheck::Ok;
+            cx.notify();
+            return;
+        }
+        if company.settings.documents.account.password.is_empty() {
+            self.document_login_check = LoginCheck::Failed("Chưa đặt mật khẩu".into());
+            cx.notify();
+            return;
+        }
+        let Some(sync) = self.document_sync.clone() else {
+            self.document_login_check = LoginCheck::Failed("Chưa cấu hình đồng bộ chứng từ".into());
+            cx.notify();
+            return;
+        };
+        self.document_login_check = LoginCheck::Checking;
+        cx.notify();
+
+        let handle = window.window_handle();
+        let company_bg = company.clone();
+        cx.spawn(async move |form, cx| {
+            let challenge = cx
+                .background_spawn(async move { sync.login_challenge(&company_bg) })
+                .await;
+            match challenge {
+                Ok(challenge) => {
+                    let form_weak = form.clone();
+                    let form_for_cancel = form.clone();
+                    let company_for_ok = company.clone();
+                    let opened = handle.update(cx, |_, window, cx| {
+                        Self::prompt_document_captcha(
+                            challenge,
+                            company_for_ok,
+                            form_weak,
+                            form_for_cancel,
+                            window,
+                            cx,
+                        );
+                    });
+                    if opened.is_err() {
+                        form.update(cx, |form, cx| {
+                            form.document_login_check =
+                                LoginCheck::Failed("Không mở được hộp thoại mã xác nhận".into());
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                }
+                Err(error) => {
+                    form.update(cx, |form, cx| {
+                        form.document_login_check = LoginCheck::Failed(error.0);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Shows the portal's login captcha image in the settings window and
+    /// submits the typed code. The answer is read by the user, never solved.
+    fn prompt_document_captcha(
+        challenge: CaptchaChallenge,
+        company: Company,
+        form_weak: WeakEntity<CompanyForm>,
+        form_for_cancel: WeakEntity<CompanyForm>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let image_path = std::env::temp_dir().join(format!(
+            "kta-captcha-{}.png",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        if std::fs::write(&image_path, &challenge.image_png).is_err() {
+            form_weak
+                .update(cx, |form, cx| {
+                    form.document_login_check =
+                        LoginCheck::Failed("Không lưu được ảnh mã xác nhận.".into());
+                    cx.notify();
+                })
+                .ok();
+            return;
+        }
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Nhập mã xác nhận trong ảnh"));
+        let focus_once = Rc::new(Cell::new(true));
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let input = input.clone();
+            let image_path = image_path.clone();
+            let focus_once = focus_once.clone();
+            let input_for_ok = input.clone();
+            let form_weak = form_weak.clone();
+            let form_for_cancel = form_for_cancel.clone();
+            let company = company.clone();
+            let title = challenge.title.clone();
+            let description = challenge.description.clone();
+            alert
+                .title(title)
+                .description(description)
+                .confirm()
+                .ok_text("Đăng nhập")
+                .cancel_text("Hủy")
+                .show_cancel(true)
+                .content(move |content, window, cx| {
+                    if focus_once.replace(false) {
+                        input.focus_handle(cx).focus(window, cx);
+                    }
+                    content.child(
+                        v_flex()
+                            .gap_2()
+                            .child(gpui_kit::img(image_path.clone()).w(px(190.)).h(px(48.)))
+                            .child(Input::new(&input).small()),
+                    )
+                })
+                .on_ok(move |_, _, cx| {
+                    let answer = input_for_ok.read(cx).value().trim().to_string();
+                    if answer.is_empty() {
+                        return false;
+                    }
+                    form_weak
+                        .update(cx, |form, cx| {
+                            form.submit_document_login(company.clone(), answer, cx);
+                        })
+                        .ok();
+                    true
+                })
+                .on_cancel(move |_, _, cx| {
+                    form_for_cancel
+                        .update(cx, |form, cx| {
+                            if form.document_login_check == LoginCheck::Checking {
+                                form.document_login_check = LoginCheck::Idle;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    /// Sends the typed captcha to dichvucong and reports the result beside the
+    /// check button.
+    fn submit_document_login(&mut self, company: Company, answer: String, cx: &mut Context<Self>) {
+        let Some(sync) = self.document_sync.clone() else {
+            self.document_login_check = LoginCheck::Failed("Chưa cấu hình đồng bộ chứng từ".into());
+            cx.notify();
+            return;
+        };
+        self.document_login_check = LoginCheck::Checking;
+        cx.notify();
+        cx.spawn(async move |form, cx| {
+            let result = cx
+                .background_spawn(async move { sync.login(&company, &answer) })
+                .await;
+            form.update(cx, |form, cx| {
+                form.document_login_check = match result {
+                    Ok(()) => LoginCheck::Ok,
+                    Err(error) => LoginCheck::Failed(error.0),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The check button and its verdict, in the account card's last row.
     fn login_check_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (success, danger, muted) = {
@@ -385,6 +588,48 @@ impl CompanyForm {
                     .label("Kiểm tra")
                     .disabled(checking)
                     .on_click(cx.listener(|form, _, _, cx| form.check_invoice_login(cx))),
+            )
+            .children((!message.is_empty()).then(|| {
+                div()
+                    .text_xs()
+                    .max_w(px(200.))
+                    .text_color(color)
+                    .child(message)
+            }))
+    }
+
+    /// The dichvucong account's check button and verdict.
+    fn document_login_check_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (success, danger, muted) = {
+            let theme = cx.theme();
+            (theme.success, theme.danger, theme.muted_foreground)
+        };
+        let color = match &self.document_login_check {
+            LoginCheck::Idle | LoginCheck::Checking => muted,
+            LoginCheck::Ok => success,
+            LoginCheck::Failed(_) => danger,
+        };
+        let message = match &self.document_login_check {
+            LoginCheck::Idle => String::new(),
+            LoginCheck::Checking => "Đang đăng nhập…".to_string(),
+            LoginCheck::Ok => "Đăng nhập được".to_string(),
+            LoginCheck::Failed(message) => message.clone(),
+        };
+        let checking = self.document_login_check == LoginCheck::Checking;
+
+        h_flex()
+            .gap_2()
+            .items_center()
+            .justify_end()
+            .child(
+                Button::new("check-document-login")
+                    .small()
+                    .with_variant(ButtonVariant::Secondary)
+                    .label("Kiểm tra")
+                    .disabled(checking)
+                    .on_click(
+                        cx.listener(|form, _, window, cx| form.check_document_login(window, cx)),
+                    ),
             )
             .children((!message.is_empty()).then(|| {
                 div()
@@ -545,7 +790,6 @@ impl CompanyForm {
     fn document_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let sync = &self.draft.settings.documents;
-        let types = &sync.types;
 
         v_flex()
             .gap_5()
@@ -567,33 +811,23 @@ impl CompanyForm {
                         muted,
                     )
                     .into_any_element(),
+                    row(
+                        "Kiểm tra đăng nhập",
+                        "Đăng nhập thử vào Cổng DVC và Thuế điện tử. Cần nhập mã xác nhận trong ảnh.",
+                        self.document_login_check_control(cx),
+                        muted,
+                    )
+                    .into_any_element(),
                 ],
             ))
             .child(card(
                 "document-scope-card",
-                "Chứng từ cần tải",
+                "Nguồn dữ liệu",
                 [block(
-                    "Loại chứng từ",
-                    "Chứng từ thuộc các loại được chọn.",
-                    h_flex().flex_wrap().gap_4().children(
-                        DocumentType::ALL
-                            .iter()
-                            .enumerate()
-                            .map(|(index, doc_type)| {
-                                let doc_type = *doc_type;
-                                Checkbox::new(("doc-type", index))
-                                    .label(doc_type.to_string())
-                                    .checked(types.contains(&doc_type))
-                                    .on_change(cx.listener(move |this, on, _, cx| {
-                                        toggle_type(
-                                            &mut this.draft.settings.documents.types,
-                                            doc_type,
-                                            *on,
-                                        );
-                                        cx.notify();
-                                    }))
-                            }),
-                    ),
+                    "Tờ khai đã nộp",
+                    "Hồ sơ từ 01/07/2025 trên dichvucong.gdt.gov.vn (Cổng DVC) và \
+                     hồ sơ trước 01/07/2025 trên Thuế điện tử (eTax).",
+                    div(),
                     muted,
                 )
                 .into_any_element()],
@@ -681,6 +915,14 @@ fn account_username(username: &str, tax_code: &str) -> String {
 /// A trimmed input value, so stored settings never keep stray whitespace.
 fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().trim().to_string()
+}
+
+/// Portal account logins are free text: some carry a letter suffix or a
+/// branch/hyphen part (e.g. `2456456456-001`, `45645645-QL`), so the account
+/// fields deliberately set no numeric mask, pattern or validator. Only
+/// surrounding whitespace is trimmed when the form is saved.
+fn account_input(window: &mut Window, cx: &mut App, value: String) -> Entity<InputState> {
+    text_input(window, cx, value, "Tên đăng nhập", false)
 }
 
 fn text_input(
@@ -858,9 +1100,18 @@ impl CompanyWindow {
 
 impl Render for CompanyWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Ready to type the moment it opens, like a rename field.
+        // Ready to type the moment it opens, on the field that belongs to the
+        // tab it opened on.
         if !self.focused.replace(true) {
-            self.form.read(cx).name.focus_handle(cx).focus(window, cx);
+            let form = self.form.read(cx);
+            let input = match form.tab {
+                1 if value(&form.invoice_username, cx).is_empty() => &form.invoice_username,
+                1 => &form.invoice_password,
+                2 if value(&form.document_username, cx).is_empty() => &form.document_username,
+                2 => &form.document_password,
+                _ => &form.name,
+            };
+            input.focus_handle(cx).focus(window, cx);
         }
         let theme = cx.theme().clone();
 
@@ -938,6 +1189,8 @@ impl Render for CompanyWindow {
 pub fn open_company_window(
     draft: Company,
     is_new: bool,
+    tab: usize,
+    document_sync: Option<Arc<dyn DocumentSyncPort + Send + Sync>>,
     cx: &mut App,
     on_save: impl Fn(&Company, &mut App) + 'static,
     on_delete: impl Fn(&str, &mut App) + 'static,
@@ -985,7 +1238,7 @@ pub fn open_company_window(
     // focus coordination. Without it the settings window would look right and
     // quietly lose its tooltips.
     open_window(options, cx, move |window, cx| {
-        let form = cx.new(|cx| CompanyForm::new(draft, window, cx));
+        let form = cx.new(|cx| CompanyForm::new_at_tab(draft, tab, document_sync, window, cx));
         cx.new(move |_| CompanyWindow {
             form,
             on_save,
@@ -999,8 +1252,8 @@ pub fn open_company_window(
 #[cfg(test)]
 mod tests {
     // No `use super::*`: that glob pulls GPUI's `test` attribute in.
-    use super::{CompanyForm, shown_root};
-    use crate::domain::{Account, Company, CompanySettings, DocumentType, InvoiceSync};
+    use super::{CompanyForm, LoginCheck, shown_root};
+    use crate::domain::{Account, Company, CompanySettings, InvoiceSync};
     use gpui_kit::{
         AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window, WindowHandle,
     };
@@ -1032,13 +1285,91 @@ mod tests {
         })
     }
 
+    fn open_form_at(cx: &mut TestAppContext, draft: Company, tab: usize) -> WindowHandle<FormHost> {
+        cx.update(gpui_kit::init);
+        cx.add_window(|window, cx| {
+            let form = cx.new(|cx| CompanyForm::new_at_tab(draft, tab, None, window, cx));
+            FormHost(form)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn account_inputs_accept_letters_and_hyphens_as_typed(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let form_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = form_slot.clone();
+        let window = cx.add_window(move |window, cx| {
+            let form = cx
+                .new(|cx| CompanyForm::new_at_tab(Company::new("c1", "Acme"), 1, None, window, cx));
+            *slot.borrow_mut() = Some(form.clone());
+            gpui_kit::component::Root::new(form, window, cx)
+        });
+        let form = form_slot.borrow().clone().expect("form");
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let draw = |visual: &mut gpui_kit::VisualTestContext| {
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        visual.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                form.invoice_username
+                    .update(cx, |state, cx| state.focus(window, cx));
+            });
+        });
+        draw(&mut visual);
+        visual.simulate_input("45645645-QL");
+        visual.update(|window, cx| {
+            form.update(cx, |form, cx| {
+                assert_eq!(
+                    super::value(&form.invoice_username, cx),
+                    "45645645-QL",
+                    "an account with a letter suffix must be typed as written"
+                );
+                form.tab = 2;
+                cx.notify();
+                form.document_username
+                    .update(cx, |state, cx| state.focus(window, cx));
+            });
+        });
+        draw(&mut visual);
+        visual.simulate_input("2456456456-001");
+        visual.update(|_, cx| {
+            let form = form.read(cx);
+            assert_eq!(super::value(&form.document_username, cx), "2456456456-001");
+            let company = form.company(cx);
+            assert_eq!(company.settings.invoices.account.username, "45645645-QL");
+            assert_eq!(
+                company.settings.documents.account.username,
+                "2456456456-001"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn opening_settings_for_a_missing_account_selects_that_account_tab(cx: &mut TestAppContext) {
+        for (tab, expected) in [(1usize, 1usize), (2, 2)] {
+            let window = open_form_at(cx, Company::new("c1", "Acme"), tab);
+            window
+                .update(cx, |host, _, cx| {
+                    assert_eq!(host.0.read(cx).tab, expected);
+                })
+                .unwrap();
+        }
+        // An out-of-range tab falls back to the company page.
+        let window = open_form_at(cx, Company::new("c1", "Acme"), 9);
+        window
+            .update(cx, |host, _, cx| {
+                assert_eq!(host.0.read(cx).tab, 2, "clamped to the last tab");
+            })
+            .unwrap();
+    }
+
     #[gpui_kit::test]
     fn form_returns_the_edited_fields_and_keeps_the_sync_choices(cx: &mut TestAppContext) {
         let mut draft = Company::new("c1", "Acme");
         draft.settings.invoices.auto_sync_minutes = 60;
         draft.settings.documents.auto_sync_minutes = 1440;
         draft.settings.invoices.pos_invoice = false;
-        draft.settings.documents.types = vec![DocumentType::TaxDocument];
         let window = open_form(cx, draft);
 
         window
@@ -1078,10 +1409,6 @@ mod tests {
                             username: "dvc-user".into(),
                             password: "dvc-pass".into(),
                         }
-                    );
-                    assert_eq!(
-                        company.settings.documents.types,
-                        vec![DocumentType::TaxDocument]
                     );
                     assert_eq!(company.settings.documents.auto_sync_minutes, 1440);
                 });
@@ -1136,6 +1463,48 @@ mod tests {
                     cx.notify();
                     assert_eq!(form.company(cx).name, "Acme");
                     assert_eq!(form.company(cx).settings.tax_code, "0101248141");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn checking_document_login_validates_before_calling_the_portal(cx: &mut TestAppContext) {
+        let window = open_form_at(cx, Company::new("c1", "Acme"), 2);
+        window
+            .update(cx, |host, window, cx| {
+                let form = host.0.clone();
+                form.update(cx, |form, cx| {
+                    form.document_username
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    form.check_document_login(window, cx);
+                    assert_eq!(
+                        form.document_login_check,
+                        LoginCheck::Failed("Chưa có tài khoản".into())
+                    );
+
+                    form.document_username
+                        .update(cx, |state, cx| state.set_value("dvc-user", window, cx));
+                    form.document_password
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    form.check_document_login(window, cx);
+                    assert_eq!(
+                        form.document_login_check,
+                        LoginCheck::Failed("Chưa đặt mật khẩu".into())
+                    );
+
+                    form.document_password
+                        .update(cx, |state, cx| state.set_value("secret", window, cx));
+                    form.check_document_login(window, cx);
+                    assert_eq!(
+                        form.document_login_check,
+                        LoginCheck::Failed("Chưa cấu hình đồng bộ chứng từ".into())
+                    );
+
+                    form.document_username
+                        .update(cx, |state, cx| state.set_value("demo", window, cx));
+                    form.check_document_login(window, cx);
+                    assert_eq!(form.document_login_check, LoginCheck::Ok);
                 });
             })
             .unwrap();

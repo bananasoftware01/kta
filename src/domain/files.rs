@@ -69,6 +69,48 @@ pub fn invoice_file_path(
     )
 }
 
+/// The folder one submitted declaration's files live in:
+/// `<company>/chungtu/<yyyy>/<mm>/<ma ho so>`.
+///
+/// A declaration is a folder rather than one file: the portal answers with the
+/// original XML, any notification XMLs and any attached documents, each with
+/// its own name. Keeping them together makes "where are this filing's files?"
+/// a single path, and opening the folder answers the rest.
+pub fn document_folder(company_id: &str, submitted_on: NaiveDate, document_id: &str) -> String {
+    format!(
+        "{}/chungtu/{:04}/{:02}/{}",
+        part(company_id),
+        submitted_on.year(),
+        submitted_on.month(),
+        part(document_id)
+    )
+}
+
+/// One file inside a declaration's folder. `name` may carry a sub-folder
+/// (`thong_bao/TB1.xml`); every component is sanitized, so a name a portal or
+/// an archive supplied can never escape the document's folder.
+pub fn document_file_path(
+    company_id: &str,
+    submitted_on: NaiveDate,
+    document_id: &str,
+    name: &str,
+) -> String {
+    let safe: Vec<String> = name
+        .split('/')
+        .filter(|part_name| !part_name.is_empty() && *part_name != "." && *part_name != "..")
+        .map(part)
+        .collect();
+    let name = if safe.is_empty() {
+        "file".to_string()
+    } else {
+        safe.join("/")
+    };
+    format!(
+        "{}/{name}",
+        document_folder(company_id, submitted_on, document_id)
+    )
+}
+
 /// The month folder one invoice's files live in.
 pub fn invoice_folder(company_id: &str, side: InvoiceSide, issued_on: NaiveDate) -> String {
     format!(
@@ -158,6 +200,28 @@ mod tests {
         assert_eq!(
             sibling_path(legacy, "html"),
             "c1/purchase/2026/08/html/2026-08-14_0106180909-C26TLV-783.html"
+        );
+    }
+
+    #[test]
+    fn a_declaration_keeps_its_files_together_and_inside_its_folder() {
+        use super::{document_file_path, document_folder};
+        assert_eq!(
+            document_folder("c1", date(14), "000.501.18.G12-260330-25031100598441"),
+            "c1/chungtu/2026/08/000.501.18.G12-260330-25031100598441"
+        );
+        assert_eq!(
+            document_file_path("c1", date(14), "hs 1/2", "thong_bao/TB1.xml"),
+            "c1/chungtu/2026/08/hs-1-2/thong_bao/TB1.xml"
+        );
+        // A name an archive supplied cannot walk out of the folder.
+        assert_eq!(
+            document_file_path("c1", date(14), "hs1", "../../etc/passwd"),
+            "c1/chungtu/2026/08/hs1/etc/passwd"
+        );
+        assert_eq!(
+            document_file_path("c1", date(14), "hs1", ""),
+            "c1/chungtu/2026/08/hs1/file"
         );
     }
 

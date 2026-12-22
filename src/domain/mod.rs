@@ -7,15 +7,15 @@ mod invoice;
 mod range;
 pub(crate) mod xml;
 
-pub use company::{Account, Company, CompanySettings, DocumentSync, InvoiceSync, toggle_type};
+pub use company::{Account, Company, CompanySettings, DocumentSync, InvoiceSync};
 pub use detail::{
     DetailExport, DetailItem, InvoiceDetail, InvoiceSource, Party, TaxGroup, parse_tax_rate,
     printed_number,
 };
-pub use document::{Document, DocumentStatus, DocumentType};
+pub use document::{Document, DocumentSource};
 pub use files::{
-    KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, invoice_file_path, invoice_folder, part,
-    range_folder, sibling_path,
+    KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, document_file_path, document_folder,
+    invoice_file_path, invoice_folder, part, range_folder, sibling_path,
 };
 pub use grouping::{CompanyItem, CompanyItemKind};
 pub use invoice::{Invoice, InvoiceSide, InvoiceStatus, format_vnd};

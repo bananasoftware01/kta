@@ -20,7 +20,7 @@ use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
 
 use crate::application::{RepositoryError, RepositoryResult};
-use crate::domain::{InvoiceSide, invoice_file_path};
+use crate::domain::{InvoiceSide, document_file_path, invoice_file_path};
 
 use super::sqlite::{InvoiceFile, PendingDetail};
 
@@ -106,8 +106,19 @@ impl FileStore {
             &invoice.number,
             kind,
         );
-        let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
-        let absolute = self.root(company_id).join(&relative);
+        self.write_relative(company_id, &relative, bytes)
+    }
+
+    /// Writes one relative path for `company_id`: temp file then rename, so a
+    /// crash never leaves half a file where the app expects a whole one.
+    fn write_relative(
+        &self,
+        company_id: &str,
+        relative: &str,
+        bytes: &[u8],
+    ) -> RepositoryResult<StoredFile> {
+        let name = relative.rsplit('/').next().unwrap_or(relative).to_string();
+        let absolute = self.root(company_id).join(relative);
         let dir = absolute
             .parent()
             .ok_or_else(|| RepositoryError(format!("Đường dẫn tệp không hợp lệ: {relative}")))?;
@@ -131,10 +142,25 @@ impl FileStore {
             })?;
         }
         Ok(StoredFile {
-            path: relative,
+            path: relative.to_string(),
             sha256: hex(&Sha256::digest(bytes)),
             bytes: bytes.len(),
         })
+    }
+
+    /// Writes one file of a submitted declaration into its folder and returns
+    /// where it landed and its hash. The folder is the declaration's own, so
+    /// the XML, the notifications and the attachments sit together.
+    pub fn put_document_file(
+        &self,
+        company_id: &str,
+        submitted_on: NaiveDate,
+        document_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> RepositoryResult<StoredFile> {
+        let relative = document_file_path(company_id, submitted_on, document_id, name);
+        self.write_relative(company_id, &relative, bytes)
     }
 
     /// Index rows whose file is gone (deleted or moved by the user), so startup

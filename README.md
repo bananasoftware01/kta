@@ -77,8 +77,31 @@
 - [x] export waits for missing details: a sheet built from invoice lines reads
       them first (a detail pass, logged and cancellable), then writes the file, so
       no sheet is quietly half empty.
+- [x] account logins are free text — letters, digits and separators such as
+      `2456456456-001` or `45645645-QL` are accepted and saved verbatim (only
+      surrounding whitespace is trimmed); the hoadondientu and dichvucong
+      account fields apply no numeric mask or pattern.
+- [x] a sync clicked with no account (missing login/password) does not start
+      and fail: the company settings open directly on the account tab that
+      service needs (`Hóa đơn điện tử` or `Dịch vụ công`), with its username
+      field focused, so the account can be filled in on the spot.
+- [x] chứng từ / tờ khai đã nộp: the "Chứng từ" explorer row opens submitted
+      declarations from Cổng DVC (01/07/2025 onward, search on `/tthc/ho-so/search`)
+      and Thuế điện tử (before it, through Cổng DVC's `/tthc/tchs/thuedientu`
+      bridge). The company dialog's dichvucong account logs in with a captcha
+      image the app shows (pre-01/07/2025 ranges also ask one search captcha),
+      then a range read lists mã hồ sơ, tờ khai, kỳ, loại, lần nộp, ngày nộp,
+      trạng thái and file state; a second pass downloads each declaration's
+      original XML (`ToKhai.xml`), notifications and attachments into
+      `<files>/<company>/chungtu/<yyyy>/<mm>/<mã hồ sơ>/`
+      summary. The tab has the same period/search/status-line/`Tải` button as an
+      invoice tab; the table's menu opens the folder or XML. Auto-sync reads the
+      current month on the company's cadence when a session is live. Demo
+      accounts get deterministic mock declarations, split at 01/07/2025.
 - [ ] an *edited* file is hashed but not compared, and the folder cannot rebuild
       the index yet.
+- [ ] direct thuedientu.gdt.gov.vn login/fallback for old declarations is not
+      ported; old filings go through Cổng DVC's Thuế điện tử bridge.
 
 ### Debugging the portal
 

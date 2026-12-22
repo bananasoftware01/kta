@@ -22,6 +22,15 @@ impl CompanyItemKind {
             Self::Documents => None,
         }
     }
+
+    /// The compact label a log row shows for the work's kind.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Invoices(InvoiceSide::Sold) => "Bán ra",
+            Self::Invoices(InvoiceSide::Purchase) => "Mua vào",
+            Self::Documents => "Chứng từ",
+        }
+    }
 }
 
 impl std::fmt::Display for CompanyItemKind {
@@ -79,9 +88,7 @@ impl CompanyItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{
-        Document, DocumentStatus, DocumentType, Invoice, InvoiceSide, InvoiceStatus,
-    };
+    use crate::domain::{Document, DocumentSource, Invoice, InvoiceSide, InvoiceStatus};
     use chrono::NaiveDate;
 
     #[test]
@@ -130,11 +137,20 @@ mod tests {
         let documents = [Document {
             id: "d1".into(),
             company_id: "c2".into(),
-            title: "Doc 1".into(),
-            doc_type: DocumentType::Contract,
-            created_at: date,
-            file_size_kb: 100,
-            status: DocumentStatus::Active,
+            source: DocumentSource::DichVuCong,
+            title: "Tờ khai 01/GTGT".into(),
+            ten_tthc: String::new(),
+            ky_tinh_thue: "Q1/2025".into(),
+            loai_to_khai: "Chính thức".into(),
+            lan_nop: "1".into(),
+            lan_bo_sung: "0".into(),
+            submitted_on: date,
+            submitted_at: "01/01/2025 09:00".into(),
+            status: "Đã chấp nhận".into(),
+            has_xml: false,
+            file_count: 0,
+            file_bytes: 0,
+            downloaded: false,
         }];
 
         let groups = CompanyItem::build_groups(

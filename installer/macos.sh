@@ -19,6 +19,13 @@ test -x target/release/kta
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/kta "$APP/Contents/MacOS/kta"
+# The bundled XML renderer (Python + lxml + XSLT data in one binary), built by
+# installer/build_itax_helper.py in CI, so no Python is needed on the user's Mac.
+test -x target/release/itax-transform || {
+    echo "missing target/release/itax-transform — run: python3 installer/build_itax_helper.py" >&2
+    exit 1
+}
+cp target/release/itax-transform "$APP/Contents/MacOS/itax-transform"
 cp assets/kta.icns "$APP/Contents/Resources/kta.icns"
 
 cat > "$APP/Contents/Info.plist" <<EOF

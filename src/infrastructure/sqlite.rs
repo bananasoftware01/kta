@@ -12,19 +12,20 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::application::{
-    CompanyRepository, DetailCoverage, DocumentRepository, InvoicePage, InvoiceQuery,
-    InvoiceRepository, InvoiceSort, PAGE_SIZE, RepositoryError, RepositoryResult,
+    CompanyRepository, DetailCoverage, DocumentPage, DocumentQuery, DocumentRepository,
+    InvoicePage, InvoiceQuery, InvoiceRepository, InvoiceSort, PAGE_SIZE, RepositoryError,
+    RepositoryResult,
 };
 use crate::domain::{
-    Company, DateRange, Document, DocumentStatus, DocumentType, Invoice, InvoiceSide,
-    InvoiceStatus, RangeCoverage,
+    Company, DateRange, Document, DocumentSource, Invoice, InvoiceSide, InvoiceStatus,
+    RangeCoverage,
 };
 
 use super::files::FileStore;
 
 /// Schema version. `PRAGMA user_version` tracks it, and `migrate` upgrades
 /// what an older install left behind.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS companies (
@@ -49,15 +50,40 @@ CREATE TABLE IF NOT EXISTS invoices (
 CREATE INDEX IF NOT EXISTS invoices_by_month ON invoices (company_id, issued_on DESC);
 CREATE INDEX IF NOT EXISTS invoices_by_side ON invoices (company_id, side, issued_on DESC);
 CREATE TABLE IF NOT EXISTS documents (
-    id           TEXT PRIMARY KEY,
-    company_id   TEXT NOT NULL,
-    title        TEXT NOT NULL,
-    doc_type     TEXT NOT NULL,
-    created_at   TEXT NOT NULL,
-    file_size_kb INTEGER NOT NULL,
-    status       TEXT NOT NULL
+    id            TEXT PRIMARY KEY,
+    company_id    TEXT NOT NULL,
+    source        TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    ten_tthc      TEXT NOT NULL,
+    ky_tinh_thue  TEXT NOT NULL,
+    loai_to_khai  TEXT NOT NULL,
+    lan_nop       TEXT NOT NULL,
+    lan_bo_sung   TEXT NOT NULL,
+    submitted_on  TEXT NOT NULL,
+    submitted_at  TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    has_xml       INTEGER NOT NULL DEFAULT 0,
+    downloaded    INTEGER NOT NULL DEFAULT 0,
+    search_text   TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS documents_by_company ON documents (company_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS documents_by_company ON documents (company_id, submitted_on DESC);
+CREATE TABLE IF NOT EXISTS document_files (
+    document_id TEXT NOT NULL,
+    company_id  TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    sha256      TEXT NOT NULL,
+    bytes       INTEGER NOT NULL,
+    at          TEXT NOT NULL,
+    PRIMARY KEY (document_id, name)
+);
+CREATE INDEX IF NOT EXISTS document_files_by_company ON document_files (company_id);
+CREATE TABLE IF NOT EXISTS document_coverage (
+    company_id TEXT NOT NULL,
+    day        TEXT NOT NULL,
+    at         TEXT NOT NULL,
+    PRIMARY KEY (company_id, day)
+);
 CREATE TABLE IF NOT EXISTS invoice_details (
     invoice_id TEXT PRIMARY KEY,
     data       TEXT NOT NULL,
@@ -98,6 +124,21 @@ pub struct PendingDetail {
     pub issued_on: NaiveDate,
     /// The portal's JSON detail is already stored for this row.
     pub has_detail: bool,
+}
+
+/// One file of a submitted declaration, indexed so the table knows how many
+/// files are on disk and what they weigh.
+#[derive(Clone, Debug)]
+pub struct DocumentFile {
+    pub document_id: String,
+    pub company_id: String,
+    /// Name inside the declaration's folder (`ToKhai.xml`, `thong_bao/TB1.xml`).
+    pub name: String,
+    /// Relative to the file store root.
+    pub path: String,
+    pub sha256: String,
+    pub bytes: i64,
+    pub at: NaiveDateTime,
 }
 
 /// One row of the file index: where an invoice's bytes live and what they are.
@@ -553,6 +594,19 @@ impl SqliteRepository {
                 )
                 .map_err(sql_error)?;
         }
+        if version < 8 {
+            // Version 7 had a placeholder `documents` table (title/category)
+            // from before the dichvucong import existed. The real declaration
+            // rows have their own shape, and there was nothing to keep, so the
+            // table is rebuilt instead of migrated column by column.
+            connection
+                .execute_batch(
+                    "DROP TABLE IF EXISTS documents;
+                     DROP TABLE IF EXISTS document_files;
+                     DROP TABLE IF EXISTS document_coverage;",
+                )
+                .map_err(sql_error)?;
+        }
         connection.execute_batch(SCHEMA).map_err(sql_error)?;
         if version < SCHEMA_VERSION {
             connection
@@ -655,6 +709,360 @@ impl SqliteRepository {
     }
 }
 
+impl SqliteRepository {
+    /// Stores or refreshes the declarations of one read, keyed by mã hồ sơ.
+    /// Metadata follows the portal; the downloaded flags and file index are
+    /// left alone, because re-reading a range does not delete files on disk.
+    pub fn upsert_documents(
+        &self,
+        company_id: &str,
+        documents: &[Document],
+    ) -> RepositoryResult<usize> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction().map_err(sql_error)?;
+        {
+            let mut statement = transaction
+                .prepare(
+                    "INSERT INTO documents (
+                        id, company_id, source, title, ten_tthc, ky_tinh_thue,
+                        loai_to_khai, lan_nop, lan_bo_sung, submitted_on, submitted_at,
+                        status, has_xml, downloaded, search_text
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13)
+                     ON CONFLICT(id) DO UPDATE SET
+                        company_id = excluded.company_id,
+                        source = excluded.source,
+                        title = excluded.title,
+                        ten_tthc = excluded.ten_tthc,
+                        ky_tinh_thue = excluded.ky_tinh_thue,
+                        loai_to_khai = excluded.loai_to_khai,
+                        lan_nop = excluded.lan_nop,
+                        lan_bo_sung = excluded.lan_bo_sung,
+                        submitted_on = excluded.submitted_on,
+                        submitted_at = excluded.submitted_at,
+                        status = excluded.status,
+                        search_text = excluded.search_text",
+                )
+                .map_err(sql_error)?;
+            for document in documents {
+                statement
+                    .execute(params![
+                        document.id,
+                        company_id,
+                        document.source.as_str(),
+                        document.title,
+                        document.ten_tthc,
+                        document.ky_tinh_thue,
+                        document.loai_to_khai,
+                        document.lan_nop,
+                        document.lan_bo_sung,
+                        document.submitted_on.format("%Y-%m-%d").to_string(),
+                        document.submitted_at,
+                        document.status,
+                        document_search_text(document),
+                    ])
+                    .map_err(sql_error)?;
+            }
+        }
+        transaction.commit().map_err(sql_error)?;
+        Ok(documents.len())
+    }
+
+    /// Records that every day of `range` has been read for declarations.
+    pub fn record_document_coverage(
+        &self,
+        company_id: &str,
+        range: DateRange,
+        at: NaiveDateTime,
+    ) -> RepositoryResult<()> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction().map_err(sql_error)?;
+        {
+            let mut statement = transaction
+                .prepare(
+                    "INSERT INTO document_coverage (company_id, day, at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(company_id, day) DO UPDATE SET at = excluded.at",
+                )
+                .map_err(sql_error)?;
+            let stored_at = at.format(TIME).to_string();
+            let mut day = range.from;
+            loop {
+                statement
+                    .execute(params![company_id, RangeCoverage::day_key(day), stored_at])
+                    .map_err(sql_error)?;
+                if day >= range.to {
+                    break;
+                }
+                day = day.succ_opt().unwrap_or(range.to);
+            }
+        }
+        transaction.commit().map_err(sql_error)?;
+        Ok(())
+    }
+
+    /// How much of `range` has been read for declarations.
+    pub fn document_coverage_of(
+        &self,
+        company_id: &str,
+        range: DateRange,
+    ) -> RepositoryResult<RangeCoverage> {
+        let (covered, last_at): (i64, Option<String>) = self
+            .connection()?
+            .query_row(
+                "SELECT COUNT(*), MAX(at) FROM document_coverage
+                 WHERE company_id = ?1 AND day BETWEEN ?2 AND ?3",
+                params![
+                    company_id,
+                    RangeCoverage::day_key(range.from),
+                    RangeCoverage::day_key(range.to),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql_error)?;
+        Ok(RangeCoverage {
+            covered: covered.max(0) as usize,
+            days: range.days() as usize,
+            last_at: last_at.and_then(|at| NaiveDateTime::parse_from_str(&at, TIME).ok()),
+        })
+    }
+
+    /// Declarations of `range` whose files have not been downloaded yet,
+    /// newest first.
+    pub fn pending_document_files(
+        &self,
+        company_id: &str,
+        range: DateRange,
+    ) -> RepositoryResult<Vec<Document>> {
+        self.select_documents(
+            "d.company_id = ?1 AND d.submitted_on BETWEEN ?2 AND ?3 \
+             AND (d.downloaded = 0 OR d.has_xml = 0)",
+            vec![
+                Value::Text(company_id.to_string()),
+                Value::Text(RangeCoverage::day_key(range.from)),
+                Value::Text(RangeCoverage::day_key(range.to)),
+            ],
+            company_id,
+        )
+    }
+
+    /// Indexes one file of a declaration. Re-downloading the same name keeps
+    /// one row.
+    pub fn save_document_file(&self, file: &DocumentFile) -> RepositoryResult<()> {
+        self.connection()?
+            .execute(
+                "INSERT INTO document_files (document_id, company_id, name, path, sha256, bytes, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(document_id, name) DO UPDATE SET
+                    path = excluded.path, sha256 = excluded.sha256,
+                    bytes = excluded.bytes, at = excluded.at",
+                params![
+                    file.document_id,
+                    file.company_id,
+                    file.name,
+                    file.path,
+                    file.sha256,
+                    file.bytes,
+                    file.at.format(TIME).to_string(),
+                ],
+            )
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
+    /// Marks a declaration's file pass complete, recording whether the original
+    /// XML was among the files.
+    pub fn mark_document_downloaded(
+        &self,
+        document_id: &str,
+        has_xml: bool,
+    ) -> RepositoryResult<()> {
+        self.connection()?
+            .execute(
+                "UPDATE documents SET downloaded = 1, has_xml = ?2 WHERE id = ?1",
+                params![document_id, has_xml],
+            )
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
+    /// Every indexed declaration file of one company (or all when `None`).
+    pub fn document_files_of(&self, company_id: &str) -> RepositoryResult<Vec<DocumentFile>> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT document_id, company_id, name, path, sha256, bytes, at
+                 FROM document_files WHERE company_id = ?1
+                 ORDER BY document_id, name",
+            )
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map(params![company_id], |row| {
+                Ok(DocumentFile {
+                    document_id: row.get(0)?,
+                    company_id: row.get(1)?,
+                    name: row.get(2)?,
+                    path: row.get(3)?,
+                    sha256: row.get(4)?,
+                    bytes: row.get(5)?,
+                    at: NaiveDateTime::parse_from_str(&row.get::<_, String>(6)?, TIME)
+                        .unwrap_or_default(),
+                })
+            })
+            .map_err(sql_error)?;
+        let mut files = Vec::new();
+        for row in rows {
+            files.push(row.map_err(sql_error)?);
+        }
+        Ok(files)
+    }
+
+    /// Drops declaration file rows whose file is gone and marks those
+    /// declarations undownloaded, so the next file pass reads them again.
+    pub fn forget_missing_document_files(&self, store: &FileStore) -> RepositoryResult<usize> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT document_id, company_id, path FROM document_files")
+            .map_err(sql_error)?;
+        let rows: Vec<(String, String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(sql_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_error)?;
+        drop(statement);
+        let mut removed = 0;
+        for (document_id, company_id, path) in rows {
+            if store.path_of(&company_id, &path).is_file() {
+                continue;
+            }
+            removed += connection
+                .execute(
+                    "DELETE FROM document_files WHERE document_id = ?1 AND path = ?2",
+                    params![document_id, path],
+                )
+                .map_err(sql_error)?;
+            let remaining: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM document_files WHERE document_id = ?1",
+                    params![document_id],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if remaining == 0 {
+                connection
+                    .execute(
+                        "UPDATE documents SET downloaded = 0, has_xml = 0 WHERE id = ?1",
+                        params![document_id],
+                    )
+                    .map_err(sql_error)?;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn select_documents(
+        &self,
+        filter: &str,
+        values: Vec<Value>,
+        company_id: &str,
+    ) -> RepositoryResult<Vec<Document>> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT d.id, d.source, d.title, d.ten_tthc, d.ky_tinh_thue,
+                        d.loai_to_khai, d.lan_nop, d.lan_bo_sung, d.submitted_on,
+                        d.submitted_at, d.status, d.has_xml, d.downloaded,
+                        (SELECT COUNT(*) FROM document_files f WHERE f.document_id = d.id),
+                        COALESCE((SELECT SUM(f.bytes) FROM document_files f
+                                  WHERE f.document_id = d.id), 0)
+                 FROM documents d
+                 WHERE {filter}
+                 ORDER BY d.submitted_on DESC, d.rowid DESC"
+            ))
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map(params_from_iter(values), |row| {
+                Ok(RawDocument {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    title: row.get(2)?,
+                    ten_tthc: row.get(3)?,
+                    ky_tinh_thue: row.get(4)?,
+                    loai_to_khai: row.get(5)?,
+                    lan_nop: row.get(6)?,
+                    lan_bo_sung: row.get(7)?,
+                    submitted_on: row.get(8)?,
+                    submitted_at: row.get(9)?,
+                    status: row.get(10)?,
+                    has_xml: row.get(11)?,
+                    downloaded: row.get(12)?,
+                    file_count: row.get(13)?,
+                    file_bytes: row.get(14)?,
+                })
+            })
+            .map_err(sql_error)?;
+        let mut documents = Vec::new();
+        for row in rows {
+            let row = row.map_err(sql_error)?;
+            documents.push(Document {
+                id: row.id,
+                company_id: company_id.to_string(),
+                source: DocumentSource::parse(&row.source).unwrap_or(DocumentSource::DichVuCong),
+                title: row.title,
+                ten_tthc: row.ten_tthc,
+                ky_tinh_thue: row.ky_tinh_thue,
+                loai_to_khai: row.loai_to_khai,
+                lan_nop: row.lan_nop,
+                lan_bo_sung: row.lan_bo_sung,
+                submitted_on: NaiveDate::parse_from_str(&row.submitted_on, "%Y-%m-%d").map_err(
+                    |error| RepositoryError(format!("Ngày nộp chứng từ không đọc được: {error}")),
+                )?,
+                submitted_at: row.submitted_at,
+                status: row.status,
+                has_xml: row.has_xml,
+                file_count: row.file_count.max(0) as u32,
+                file_bytes: row.file_bytes.max(0) as u64,
+                downloaded: row.downloaded,
+            });
+        }
+        Ok(documents)
+    }
+}
+
+/// One declaration row as SQLite hands it back before the company id and
+/// checked source/flags are attached.
+struct RawDocument {
+    id: String,
+    source: String,
+    title: String,
+    ten_tthc: String,
+    ky_tinh_thue: String,
+    loai_to_khai: String,
+    lan_nop: String,
+    lan_bo_sung: String,
+    submitted_on: String,
+    submitted_at: String,
+    status: String,
+    has_xml: bool,
+    downloaded: bool,
+    file_count: i64,
+    file_bytes: i64,
+}
+
+/// The lowercased text the declaration search matches against.
+fn document_search_text(document: &Document) -> String {
+    [
+        document.id.as_str(),
+        document.title.as_str(),
+        document.ten_tthc.as_str(),
+        document.ky_tinh_thue.as_str(),
+        document.loai_to_khai.as_str(),
+        document.status.as_str(),
+        document.source.as_str(),
+    ]
+    .join(" ")
+    .to_lowercase()
+}
+
 impl CompanyRepository for SqliteRepository {
     fn list(&self) -> RepositoryResult<Vec<Company>> {
         let connection = self.connection()?;
@@ -702,7 +1110,9 @@ impl CompanyRepository for SqliteRepository {
                  (SELECT id FROM invoices WHERE company_id = ?1)",
             "DELETE FROM invoice_files WHERE company_id = ?1",
             "DELETE FROM invoices WHERE company_id = ?1",
+            "DELETE FROM document_files WHERE company_id = ?1",
             "DELETE FROM documents WHERE company_id = ?1",
+            "DELETE FROM document_coverage WHERE company_id = ?1",
             "DELETE FROM invoice_coverage WHERE company_id = ?1",
             "DELETE FROM companies WHERE id = ?1",
         ];
@@ -809,7 +1219,7 @@ impl InvoiceRepository for SqliteRepository {
 }
 
 impl DocumentRepository for SqliteRepository {
-    fn count(&self, company_id: &str) -> RepositoryResult<usize> {
+    fn count_documents(&self, company_id: &str) -> RepositoryResult<usize> {
         let count: i64 = self
             .connection()?
             .query_row(
@@ -821,44 +1231,85 @@ impl DocumentRepository for SqliteRepository {
         Ok(count.max(0) as usize)
     }
 
-    fn list(&self, company_id: &str) -> RepositoryResult<Vec<Document>> {
+    fn list_documents(&self, company_id: &str) -> RepositoryResult<Vec<Document>> {
+        self.select_documents(
+            "d.company_id = ?1",
+            vec![Value::Text(company_id.to_string())],
+            company_id,
+        )
+    }
+
+    fn query_documents(&self, query: &DocumentQuery) -> RepositoryResult<DocumentPage> {
         let connection = self.connection()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT id, title, doc_type, created_at, file_size_kb, status
-                 FROM documents WHERE company_id = ?1
-                 ORDER BY created_at DESC, rowid DESC",
+        let mut conditions = vec![
+            "d.company_id = ?1".to_string(),
+            "d.submitted_on BETWEEN ?2 AND ?3".to_string(),
+        ];
+        let mut values = vec![
+            Value::Text(query.company_id.clone()),
+            Value::Text(RangeCoverage::day_key(query.range.from)),
+            Value::Text(RangeCoverage::day_key(query.range.to)),
+        ];
+        let search = query.search.trim().to_lowercase();
+        if !search.is_empty() {
+            conditions.push("d.search_text LIKE ?".to_string());
+            values.push(Value::Text(format!("%{search}%")));
+        }
+        let filter = conditions.join(" AND ");
+        let total: i64 = connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM documents d WHERE {filter}"),
+                params_from_iter(values.clone()),
+                |row| row.get(0),
             )
             .map_err(sql_error)?;
-        let rows = statement
-            .query_map(params![company_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
+        let rows = self.select_documents(&filter, values, &query.company_id)?;
+        let coverage = self.document_coverage_of(&query.company_id, query.range)?;
+        // The file progress covers the whole range, like the invoice header's
+        // detail count: it answers "how much of this period is on disk?" not
+        // "how much of this search?".
+        let (loaded, all): (i64, i64) = connection
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN downloaded = 1 THEN 1 ELSE 0 END), 0),
+                        COUNT(*)
+                 FROM documents
+                 WHERE company_id = ?1 AND submitted_on BETWEEN ?2 AND ?3",
+                params![
+                    query.company_id,
+                    RangeCoverage::day_key(query.range.from),
+                    RangeCoverage::day_key(query.range.to),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .map_err(sql_error)?;
+        let total = total.max(0) as usize;
+        Ok(DocumentPage {
+            rows,
+            total,
+            coverage,
+            files: DetailCoverage {
+                loaded: loaded.max(0) as usize,
+                total: all.max(0) as usize,
+            },
+        })
+    }
 
-        let mut documents = Vec::new();
-        for row in rows {
-            let (id, title, doc_type, created_at, file_size_kb, status) = row.map_err(sql_error)?;
-            documents.push(Document {
-                id,
-                company_id: company_id.to_string(),
-                title,
-                doc_type: DocumentType::parse(&doc_type).unwrap_or(DocumentType::Contract),
-                created_at: NaiveDate::parse_from_str(&created_at, "%Y-%m-%d").map_err(
-                    |error| RepositoryError(format!("Ngày chứng từ không đọc được: {error}")),
-                )?,
-                file_size_kb: file_size_kb.max(0) as u32,
-                status: DocumentStatus::parse(&status).unwrap_or(DocumentStatus::Active),
-            });
-        }
-        Ok(documents)
+    fn files_missing(&self, company_id: &str, range: DateRange) -> RepositoryResult<usize> {
+        let count: i64 = self
+            .connection()?
+            .query_row(
+                "SELECT COUNT(*) FROM documents
+                 WHERE company_id = ?1 AND submitted_on BETWEEN ?2 AND ?3
+                   AND (downloaded = 0 OR has_xml = 0)",
+                params![
+                    company_id,
+                    RangeCoverage::day_key(range.from),
+                    RangeCoverage::day_key(range.to),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        Ok(count.max(0) as usize)
     }
 }
 
@@ -942,12 +1393,14 @@ struct RawInvoice {
 
 #[cfg(test)]
 mod tests {
-    use super::{InvoiceFile, SqliteRepository};
+    use super::{DocumentFile, InvoiceFile, SqliteRepository};
     use crate::application::{
-        CompanyRepository, InvoiceQuery, InvoiceRepository, InvoiceSort, InvoiceSortKey, PAGE_SIZE,
-        Workspace,
+        CompanyRepository, DocumentQuery, DocumentRepository, InvoiceQuery, InvoiceRepository,
+        InvoiceSort, InvoiceSortKey, PAGE_SIZE, Workspace,
     };
-    use crate::domain::{Company, DateRange, DocumentType, Invoice, InvoiceSide, InvoiceStatus};
+    use crate::domain::{
+        Company, DateRange, Document, DocumentSource, Invoice, InvoiceSide, InvoiceStatus,
+    };
     use crate::infrastructure::FileStore;
     use chrono::NaiveDate;
 
@@ -1038,7 +1491,8 @@ mod tests {
         company.settings.invoices.account.username = "hddt-user".into();
         company.settings.invoices.account.password = "secret".into();
         company.settings.invoices.auto_sync_minutes = 1440;
-        company.settings.documents.types = vec![DocumentType::TaxDocument];
+        company.settings.documents.auto_sync_minutes = 60;
+        company.settings.documents.account.username = "dvc-user".into();
 
         let stored = db.repository.save(company).expect("saved");
         assert!(!stored.id.is_empty(), "a new company gets an id");
@@ -1046,10 +1500,8 @@ mod tests {
         let companies = CompanyRepository::list(&db.repository).expect("listed");
         assert_eq!(companies, vec![stored.clone()]);
         assert_eq!(companies[0].settings.invoices.auto_sync_minutes, 1440);
-        assert_eq!(
-            companies[0].settings.documents.types,
-            vec![DocumentType::TaxDocument]
-        );
+        assert_eq!(companies[0].settings.documents.auto_sync_minutes, 60);
+        assert_eq!(companies[0].settings.documents.account.username, "dvc-user");
     }
 
     #[test]
@@ -1617,5 +2069,185 @@ mod tests {
             2
         );
         assert!(workspace.documents_for_company("c1").unwrap().is_empty());
+    }
+
+    fn document(id: &str, day: u32, source: DocumentSource, title: &str) -> Document {
+        Document {
+            id: id.into(),
+            company_id: "c1".into(),
+            source,
+            title: title.into(),
+            ten_tthc: "Thủ tục hành chính".into(),
+            ky_tinh_thue: "2025".into(),
+            loai_to_khai: "Chính thức".into(),
+            lan_nop: "1".into(),
+            lan_bo_sung: "0".into(),
+            submitted_on: date(day),
+            submitted_at: format!("09:00 {day:02}/03/2025"),
+            status: "Đã chấp nhận".into(),
+            has_xml: false,
+            file_count: 0,
+            file_bytes: 0,
+            downloaded: false,
+        }
+    }
+
+    #[test]
+    fn declarations_round_trip_with_range_search_coverage_and_files() {
+        let db = TempDb::new("documents");
+        let first = document("hs-1", 10, DocumentSource::DichVuCong, "01/GTGT");
+        let second = document("hs-2", 11, DocumentSource::ThueDienTu, "03/TNDN");
+        db.repository
+            .upsert_documents("c1", &[first.clone(), second.clone()])
+            .expect("seed");
+        db.repository
+            .record_document_coverage(
+                "c1",
+                DateRange::new(date(1), date(15)),
+                date(20).and_hms_opt(9, 0, 0).unwrap(),
+            )
+            .expect("coverage");
+
+        let page = db
+            .repository
+            .query_documents(&DocumentQuery::range("c1", march()))
+            .expect("query");
+        assert_eq!(page.total, 2);
+        assert_eq!(page.rows[0].id, "hs-2", "newest first");
+        assert_eq!(page.rows[0].source, DocumentSource::ThueDienTu);
+        assert_eq!(page.coverage.covered, 15);
+        assert_eq!(page.files.total, 2);
+        assert_eq!(page.files.loaded, 0);
+
+        // Search is case-insensitive and covers mã, tờ khai, kỳ, trạng thái.
+        for needle in ["HS-1", "01/gtgt", "dvc"] {
+            let mut query = DocumentQuery::range("c1", march());
+            query.search = needle.into();
+            assert_eq!(
+                db.repository.query_documents(&query).expect("search").total,
+                1,
+                "{needle}"
+            );
+        }
+        let mut common = DocumentQuery::range("c1", march());
+        common.search = "chính thức".into();
+        assert_eq!(
+            db.repository
+                .query_documents(&common)
+                .expect("search")
+                .total,
+            2,
+            "both declarations are official"
+        );
+        let outside = DocumentQuery::range(
+            "c1",
+            DateRange::new(
+                NaiveDate::from_ymd_opt(2025, 4, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(),
+            ),
+        );
+        assert_eq!(db.repository.query_documents(&outside).unwrap().total, 0);
+
+        // Re-reading metadata updates the row but never clears files.
+        let mut updated = first.clone();
+        updated.status = "Không chấp nhận".into();
+        db.repository
+            .upsert_documents("c1", &[updated.clone()])
+            .expect("upsert");
+        let at = date(20).and_hms_opt(10, 0, 0).unwrap();
+        db.repository
+            .save_document_file(&DocumentFile {
+                document_id: "hs-1".into(),
+                company_id: "c1".into(),
+                name: "ToKhai.xml".into(),
+                path: "c1/chungtu/2025/03/hs-1/ToKhai.xml".into(),
+                sha256: "abc".into(),
+                bytes: 10,
+                at,
+            })
+            .expect("file");
+        db.repository
+            .mark_document_downloaded("hs-1", true)
+            .expect("mark");
+        db.repository
+            .upsert_documents("c1", &[updated])
+            .expect("re-upsert");
+        let page = db
+            .repository
+            .query_documents(&DocumentQuery::range("c1", march()))
+            .expect("query");
+        let stored = page.rows.iter().find(|row| row.id == "hs-1").expect("hs-1");
+        assert_eq!(stored.status, "Không chấp nhận");
+        assert!(stored.downloaded && stored.has_xml);
+        assert_eq!(stored.file_count, 1);
+        assert_eq!(stored.file_bytes, 10);
+        assert_eq!(page.files.loaded, 1);
+        assert_eq!(page.files.missing(), 1);
+        assert_eq!(db.repository.files_missing("c1", march()).unwrap(), 1);
+        assert_eq!(
+            db.repository
+                .pending_document_files("c1", march())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A company deletion drops its declarations, file index and coverage.
+        db.repository.delete("c1").expect("delete");
+        assert_eq!(db.repository.list_documents("c1").unwrap().len(), 0);
+        assert_eq!(db.repository.document_files_of("c1").unwrap().len(), 0);
+        assert!(
+            db.repository
+                .document_coverage_of("c1", march())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_document_file_missing_from_disk_is_forgotten() {
+        let db = TempDb::new("document-files-gone");
+        let root = std::env::temp_dir().join(format!("kta-doc-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = FileStore::new(&root);
+        let doc = document("hs-1", 10, DocumentSource::DichVuCong, "01/GTGT");
+        db.repository.upsert_documents("c1", &[doc]).unwrap();
+        let stored = store
+            .put_document_file("c1", date(10), "hs-1", "ToKhai.xml", b"<xml/>")
+            .expect("put file");
+        db.repository
+            .save_document_file(&DocumentFile {
+                document_id: "hs-1".into(),
+                company_id: "c1".into(),
+                name: "ToKhai.xml".into(),
+                path: stored.path.clone(),
+                sha256: stored.sha256,
+                bytes: stored.bytes as i64,
+                at: date(10).and_hms_opt(9, 0, 0).unwrap(),
+            })
+            .unwrap();
+        db.repository
+            .mark_document_downloaded("hs-1", true)
+            .unwrap();
+
+        // Still on disk: nothing is forgotten.
+        assert_eq!(
+            db.repository.forget_missing_document_files(&store).unwrap(),
+            0
+        );
+        // Deleted by hand: index row goes and the declaration needs a re-read.
+        std::fs::remove_file(store.path_of("c1", &stored.path)).unwrap();
+        assert_eq!(
+            db.repository.forget_missing_document_files(&store).unwrap(),
+            1
+        );
+        assert!(db.repository.document_files_of("c1").unwrap().is_empty());
+        let page = db
+            .repository
+            .query_documents(&DocumentQuery::range("c1", march()))
+            .unwrap();
+        assert!(!page.rows[0].downloaded);
+        assert!(!page.rows[0].has_xml);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
