@@ -83,8 +83,12 @@ impl WebDoc {
 
 /// One invoice's rendition, ready to show: the official page, dated the way the
 /// table and the detail view date it.
-fn rendition_of(detail_json: String, issued_on: chrono::NaiveDate) -> WebDoc {
-    WebDoc::page(crate::ui::official::page(&detail_json, Some(issued_on)))
+fn rendition_of(detail_json: String, issued_on: chrono::NaiveDate, background: &str) -> WebDoc {
+    WebDoc::page(crate::ui::official::page_with_background(
+        &detail_json,
+        Some(issued_on),
+        background,
+    ))
 }
 
 /// What `Bản gốc` shows: the real PDF when it is on disk, otherwise the one
@@ -181,7 +185,9 @@ impl InvoiceDetailPanel {
     ) -> Self {
         let table = cx.new(|cx| TableState::new(DetailItemsDelegate::new(Vec::new()), window, cx));
         let original = original_of(&invoice);
-        let rendition = detail_json.map(|json| rendition_of(json, invoice.issued_on));
+        let background = cx.theme().background.to_string();
+        let rendition =
+            detail_json.map(|json| rendition_of(json, invoice.issued_on, &background));
         Self {
             focus_handle: cx.focus_handle(),
             target,
@@ -214,7 +220,8 @@ impl InvoiceDetailPanel {
             .new(|cx| TableState::new(DetailItemsDelegate::new(detail.items.clone()), window, cx));
         let original = original_of(&invoice);
         let issued_on = detail.issued_on.unwrap_or(invoice.issued_on);
-        let rendition = Some(rendition_of(detail_json, issued_on));
+        let background = cx.theme().background.to_string();
+        let rendition = Some(rendition_of(detail_json, issued_on, &background));
         Self {
             focus_handle: cx.focus_handle(),
             target,
@@ -278,7 +285,8 @@ impl InvoiceDetailPanel {
         let issued_on = detail.issued_on.unwrap_or(self.invoice.issued_on);
         self.detail = Some(detail);
         if let Some(json) = detail_json {
-            self.rendition = Some(rendition_of(json, issued_on));
+            let background = cx.theme().background.to_string();
+            self.rendition = Some(rendition_of(json, issued_on, &background));
         }
         self.state = DetailState::Ready;
         cx.notify();
@@ -529,8 +537,8 @@ impl InvoiceDetailPanel {
         h_flex()
             .w_full()
             .gap_3()
-            .px_5()
-            .py_3()
+            .px_4()
+            .py_2()
             .items_center()
             .border_b_1()
             .border_color(theme.border)
@@ -665,8 +673,8 @@ impl InvoiceDetailPanel {
             .w_full()
             .gap_2()
             .items_center()
-            .px_5()
-            .py_2()
+            .px_4()
+            .py_1p5()
             .border_b_1()
             .border_color(theme.border)
             .child(
@@ -825,8 +833,8 @@ impl InvoiceDetailPanel {
                 .w_full()
                 .gap_2()
                 .items_center()
-                .px_5()
-                .py_2()
+                .px_4()
+                .py_1p5()
                 .bg(theme.warning.opacity(0.12))
                 .text_xs()
                 .text_color(theme.warning)
@@ -919,6 +927,7 @@ impl InvoiceDetailPanel {
             WebSource::File(path) => WebSource::File(path.clone()),
         };
         let active = self.active && self.view == view;
+        let background = crate::ui::webview::rgba(theme.background);
         let ready = std::rc::Rc::new(std::cell::Cell::new(web.borrow().is_some()));
 
         v_flex()
@@ -958,8 +967,12 @@ impl InvoiceDetailPanel {
                     let mut web = web.borrow_mut();
                     if web.is_none() {
                         *web = match &source {
-                            WebSource::Page(html) => EmbeddedWebView::html(window, html, bounds),
-                            WebSource::File(path) => EmbeddedWebView::file(window, path, bounds),
+                            WebSource::Page(html) => {
+                                EmbeddedWebView::html(window, html, bounds, background)
+                            }
+                            WebSource::File(path) => {
+                                EmbeddedWebView::file(window, path, bounds, background)
+                            }
                         };
                     }
                     if let Some(view) = web.as_ref() {
@@ -1114,14 +1127,14 @@ impl InvoiceDetailPanel {
         v_flex()
             .id("invoice-detail")
             .size_full()
-            .gap_6()
-            .px_5()
-            .py_4()
+            .gap_5()
+            .px_4()
+            .py_3()
             .overflow_y_scroll()
             .child(
                 h_flex()
                     .w_full()
-                    .gap_10()
+                    .gap_8()
                     .items_start()
                     .child(self.party("Người bán", &detail.seller, cx))
                     .child(self.party("Người mua", &detail.buyer, cx)),

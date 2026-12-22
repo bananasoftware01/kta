@@ -372,7 +372,7 @@ impl Root {
                 window,
                 cx,
             );
-            area.set_dock_size(DockPlacement::Left, px(260.), window, cx);
+            area.set_dock_size(DockPlacement::Left, px(230.), window, cx);
             // Collapsible, so the status bar's explorer button can hide it.
             area.set_dock_collapsible(DockPlacement::Left, true, window, cx);
 
@@ -575,7 +575,7 @@ impl Root {
                 window,
                 cx,
             );
-            area.set_dock_size(DockPlacement::Right, px(420.), window, cx);
+            area.set_dock_size(DockPlacement::Right, px(380.), window, cx);
             area.set_dock_collapsible(DockPlacement::Right, false, window, cx);
         });
         self.right_visible = true;
@@ -4659,8 +4659,8 @@ impl Render for Root {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .px_4()
-                    .py_2()
+                    .px_3()
+                    .py_1p5()
                     .bg(theme.danger.opacity(0.12))
                     .child(
                         Icon::new(IconName::TriangleAlert)
@@ -4680,8 +4680,8 @@ impl Render for Root {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .px_4()
-                    .py_2()
+                    .px_3()
+                    .py_1p5()
                     .bg(theme.danger.opacity(0.12))
                     .child(
                         Icon::new(IconName::TriangleAlert)
@@ -4716,8 +4716,8 @@ impl Render for Root {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .px_4()
-                    .py_2()
+                    .px_3()
+                    .py_1p5()
                     .bg(theme.danger.opacity(0.12))
                     .child(
                         Icon::new(IconName::TriangleAlert)

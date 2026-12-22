@@ -25,17 +25,29 @@ const RENDITION_JS: &str = include_str!("official/rendition.js");
 /// stamp is UTC — so `2026-08-13T17:00:00Z` (the 14th in Vietnam) would print as
 /// the 13th. Anchored at noon, the string's date and any date arithmetic agree.
 pub fn page(detail_json: &str, issued_on: Option<chrono::NaiveDate>) -> String {
+    page_with_background(detail_json, issued_on, "#f4f1ee")
+}
+
+/// The same page with the app's current background behind the invoice sheet.
+pub fn page_with_background(
+    detail_json: &str,
+    issued_on: Option<chrono::NaiveDate>,
+    background: &str,
+) -> String {
     let dated = match issued_on {
         Some(date) => with_date(detail_json, date),
         None => detail_json.to_string(),
     };
     let payload = serde_json::to_string(&dated).unwrap_or_else(|_| "\"{}\"".to_string());
-    let script = SCRIPT.replace("__PAYLOAD__", &payload);
+    let script = SCRIPT
+        .replace("__PAYLOAD__", &payload)
+        .replace("__BG__", background);
     let mut html = String::with_capacity(RENDITION_JS.len() + script.len() + 200);
     html.push_str(
-        "<!doctype html><meta charset=\"utf-8\"><title>Hóa đơn</title>\
-         <style>html,body{margin:0;padding:0;background:#f4f1ee}</style><script>",
+        "<!doctype html><meta charset=\"utf-8\"><title>Hóa đơn</title><style>html,body{margin:0;padding:0;background:",
     );
+    html.push_str(background);
+    html.push_str("}</style><script>");
     html.push_str(&inline_script(RENDITION_JS));
     html.push_str("</script><script>");
     html.push_str(&inline_script(&script));
@@ -77,7 +89,9 @@ const SCRIPT: &str = r#"(function () {
     // The template's signature box is a fixed 260px but does not wrap the
     // certificate subject, so a long `nbcks` runs out past its green border.
     html = html.replace('</head>',
-      '<style>.sign-box{box-sizing:border-box;overflow-wrap:anywhere;word-break:break-word}</style></head>');
+      '<style>.sign-box{box-sizing:border-box;overflow-wrap:anywhere;word-break:break-word}' +
+      'html,body{background:__BG__ !important}.bg-container{background-color:__BG__ !important}' +
+      '</style></head>');
     document.open();
     document.write(html);
     document.close();

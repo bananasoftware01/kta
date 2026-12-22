@@ -125,8 +125,8 @@ impl SyncLogPanel {
 
         h_flex()
             .w_full()
-            .gap_3()
-            .px_3()
+            .gap_2()
+            .px_2()
             .py_1()
             .text_xs()
             .border_b_1()

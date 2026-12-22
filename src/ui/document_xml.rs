@@ -27,11 +27,18 @@ pub fn render_document(document: &Document) -> Result<String, String> {
 /// Renders any XML file from a declaration's folder: the official form for the
 /// main `ToKhai.xml`, a readable XML page for a notification/attachment.
 pub fn render_file(path: &std::path::Path) -> Result<String, String> {
+    render_file_on(path, "#f3f4f6")
+}
+
+/// Renders a declaration file with the app's current background behind the
+/// paper sheet, so the viewer blends into the pane instead of painting a grey
+/// rectangle of its own.
+pub fn render_file_on(path: &std::path::Path, background: &str) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let xml = String::from_utf8_lossy(&bytes);
     match render_official(&xml) {
-        Ok(html) => Ok(wrap_page(&html)),
-        Err(_) => Ok(fallback_page(&xml)),
+        Ok(html) => Ok(wrap_page(&html, background)),
+        Err(_) => Ok(fallback_page(&xml, background)),
     }
 }
 
@@ -125,7 +132,7 @@ fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     std::fs::write(path, bytes)
 }
 
-fn wrap_page(body: &str) -> String {
+fn wrap_page(body: &str, background: &str) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="vi">
@@ -137,7 +144,7 @@ fn wrap_page(body: &str) -> String {
 {CSS}
 {CSS_NTDT}
 body {{
-  background-color: #f3f4f6;
+  background-color: {background};
   margin: 0;
   padding: 24px 16px;
   min-width: 960px;
@@ -167,15 +174,18 @@ body {{
     )
 }
 
-fn fallback_page(xml: &str) -> String {
+fn fallback_page(xml: &str, background: &str) -> String {
     let pretty = xml.trim().replace("><", ">\n<");
     let escaped = pretty
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    wrap_page(&format!(
-        r#"<pre style="white-space: pre-wrap; font-family: Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45;">{escaped}</pre>"#
-    ))
+    wrap_page(
+        &format!(
+            r#"<pre style="white-space: pre-wrap; font-family: Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45;">{escaped}</pre>"#
+        ),
+        background,
+    )
 }
 
 #[cfg(test)]
@@ -184,10 +194,11 @@ mod tests {
 
     #[test]
     fn the_fallback_page_escapes_and_wraps_the_xml() {
-        let page = fallback_page(r#"<HSoThueDTu><a x="1">&</a></HSoThueDTu>"#);
+        let page = fallback_page(r#"<HSoThueDTu><a x="1">&</a></HSoThueDTu>"#, "#202124");
         assert!(page.contains("&lt;HSoThueDTu&gt;"));
         assert!(page.contains("&amp;"));
         assert!(!page.contains("<HSoThueDTu>"));
         assert!(page.contains("paper-sheet"));
+        assert!(page.contains("background-color: #202124"), "{page}");
     }
 }

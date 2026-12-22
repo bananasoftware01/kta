@@ -322,15 +322,15 @@ impl Render for SettingsForm {
 
         v_flex()
             .w_full()
-            .gap_5()
-            .child(card(
+            .gap_0()
+            .child(section(
                 &theme,
                 "settings-appearance-card",
                 "Giao diện",
                 "",
                 [self.theme_row(muted, cx)],
             ))
-            .child(card(
+            .child(section(
                 &theme,
                 "settings-captcha-card",
                 "Giải mã captcha",
@@ -375,9 +375,9 @@ impl Render for SettingsWindow {
             .child(
                 div()
                     .w_full()
-                    .px_6()
-                    .pt_4()
-                    .pb_3()
+                    .px_4()
+                    .pt_2p5()
+                    .pb_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .text_xs()
@@ -392,9 +392,10 @@ impl Render for SettingsWindow {
                     .overflow_y_scroll()
                     .child(
                         div()
-                            .max_w(px(720.))
+                            .max_w(px(680.))
                             .mx_auto()
-                            .p_5()
+                            .px_4()
+                            .py_3()
                             .child(self.form.clone()),
                     ),
             )
@@ -402,8 +403,8 @@ impl Render for SettingsWindow {
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .px_6()
-                    .py_3()
+                    .px_4()
+                    .py_2()
                     .border_t_1()
                     .border_color(theme.border)
                     .children(self.error.as_ref().map(|error| {
@@ -529,15 +530,21 @@ fn row(
 ) -> AnyElement {
     h_flex()
         .w_full()
-        .gap_4()
+        .gap_3()
         .items_center()
         .justify_between()
+        .py_2()
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
-                .child(div().text_sm().child(title))
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
                 .children(
                     (!description.is_empty())
                         .then(|| div().text_xs().text_color(muted).child(description)),
@@ -547,8 +554,9 @@ fn row(
         .into_any_element()
 }
 
-/// A bordered card with a title, an optional description and its rows.
-fn card(
+/// A flat settings section with a small muted heading and a hairline separator,
+/// matching the editor-settings look rather than a boxed card.
+fn section(
     theme: &Theme,
     id: &'static str,
     title: &'static str,
@@ -558,15 +566,21 @@ fn card(
     v_flex()
         .id(id)
         .w_full()
-        .gap_4()
-        .p_4()
-        .rounded(theme.radius)
-        .border_1()
+        .gap_1()
+        .py_3()
+        .border_b_1()
         .border_color(theme.border)
         .child(
             v_flex()
-                .gap_1()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                .gap_0p5()
+                .pb_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(title),
+                )
                 .children((!description.is_empty()).then(|| {
                     div()
                         .text_xs()

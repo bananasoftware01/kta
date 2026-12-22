@@ -1056,8 +1056,13 @@ fn row(
         .child(
             v_flex()
                 .flex_1()
-                .gap_1()
-                .child(div().text_sm().child(title))
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
                 .children(
                     (!description.is_empty())
                         .then(|| div().text_xs().text_color(muted).child(description)),
@@ -1076,7 +1081,12 @@ fn block(
     v_flex()
         .w_full()
         .gap_2()
-        .child(div().text_sm().child(title))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child(title),
+        )
         .children(
             (!description.is_empty()).then(|| div().text_xs().text_color(muted).child(description)),
         )
@@ -1188,9 +1198,9 @@ impl Render for CompanyWindow {
             .child(
                 div()
                     .w_full()
-                    .px_6()
-                    .pt_4()
-                    .pb_3()
+                    .px_4()
+                    .pt_2p5()
+                    .pb_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .text_xs()
@@ -1206,9 +1216,10 @@ impl Render for CompanyWindow {
                     .overflow_y_scroll()
                     .child(
                         div()
-                            .max_w(px(760.))
+                            .max_w(px(680.))
                             .mx_auto()
-                            .p_5()
+                            .px_4()
+                            .py_3()
                             .child(self.form.clone()),
                     ),
             )
@@ -1216,8 +1227,8 @@ impl Render for CompanyWindow {
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .px_6()
-                    .py_3()
+                    .px_4()
+                    .py_2()
                     .border_t_1()
                     .border_color(theme.border)
                     .children(self.on_delete.as_ref().map(|_| {

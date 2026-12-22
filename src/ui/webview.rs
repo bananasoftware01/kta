@@ -27,25 +27,49 @@ pub struct EmbeddedWebView {
     view: WebView,
 }
 
+/// Converts a GPUI theme colour into the `(r, g, b, a)` tuple `wry` takes.
+pub fn rgba(color: gpui_kit::Hsla) -> (u8, u8, u8, u8) {
+    let rgba = color.to_rgb();
+    (
+        (rgba.r * 255.0).round() as u8,
+        (rgba.g * 255.0).round() as u8,
+        (rgba.b * 255.0).round() as u8,
+        (rgba.a * 255.0).round() as u8,
+    )
+}
+
 impl EmbeddedWebView {
     /// A view showing an HTML document, at `bounds` (logical pixels, window
-    /// coordinates).
-    pub fn html(window: &Window, html: &str, bounds: Bounds<Pixels>) -> Option<Self> {
-        Self::build(window, bounds, |builder| {
+    /// coordinates), with the app's surface behind it so no white/grey rectangle
+    /// appears around the page.
+    pub fn html(
+        window: &Window,
+        html: &str,
+        bounds: Bounds<Pixels>,
+        background: (u8, u8, u8, u8),
+    ) -> Option<Self> {
+        Self::build(window, bounds, background, |builder| {
             builder.with_html(html.to_string())
         })
     }
 
     /// A view showing a file — a PDF the seller supplied, say. The system's own
-    /// viewer handles it, pages and all.
-    pub fn file(window: &Window, path: &Path, bounds: Bounds<Pixels>) -> Option<Self> {
+    /// viewer handles it, pages and all; its surrounding page area takes the app
+    /// background instead of the platform's grey.
+    pub fn file(
+        window: &Window,
+        path: &Path,
+        bounds: Bounds<Pixels>,
+        background: (u8, u8, u8, u8),
+    ) -> Option<Self> {
         let url = file_url(path)?;
-        Self::build(window, bounds, |builder| builder.with_url(url))
+        Self::build(window, bounds, background, |builder| builder.with_url(url))
     }
 
     fn build(
         window: &Window,
         bounds: Bounds<Pixels>,
+        background: (u8, u8, u8, u8),
         fill: impl FnOnce(WebViewBuilder<'_>) -> WebViewBuilder<'_>,
     ) -> Option<Self> {
         // A test window has no native view to attach to, and a real one would
@@ -57,7 +81,7 @@ impl EmbeddedWebView {
         let builder = fill(
             WebViewBuilder::new()
                 .with_bounds(rect(bounds))
-                .with_transparent(false)
+                .with_background_color(background)
                 .with_devtools(cfg!(debug_assertions)),
         );
         // wry's default browser args disable WebView2 features including

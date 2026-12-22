@@ -27,10 +27,10 @@ impl Render for EmptyDetailPanel {
             .items_center()
             .justify_center()
             .gap_2()
-            .p_6()
+            .p_5()
             .child(
                 Icon::new(IconName::FileText)
-                    .size(px(28.))
+                    .size(px(24.))
                     .text_color(theme.muted_foreground),
             )
             .child(

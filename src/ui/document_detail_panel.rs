@@ -7,7 +7,6 @@ use std::rc::Rc;
 
 use gpui_kit::base::{ElementExt as _, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
@@ -135,6 +134,31 @@ fn group_label(folder: &str) -> String {
     }
 }
 
+/// One label/value pair in the document info grid.
+fn info_fact(
+    label: &'static str,
+    value: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_w(px(180.))
+        .gap_0p5()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(value),
+        )
+        .into_any_element()
+}
+
 pub struct DocumentDetailPanel {
     focus_handle: FocusHandle,
     target: WorkspaceTab,
@@ -219,7 +243,8 @@ impl DocumentDetailPanel {
             crate::ui::reveal::open_path(&entry.path);
             return;
         }
-        match crate::ui::document_xml::render_file(&entry.path) {
+        let background = cx.theme().background.to_string();
+        match crate::ui::document_xml::render_file_on(&entry.path, &background) {
             Ok(page) => {
                 self.file_preview = Some(Preview {
                     entry_name: entry.name.clone(),
@@ -262,8 +287,8 @@ impl DocumentDetailPanel {
         h_flex()
             .w_full()
             .gap_3()
-            .px_5()
-            .py_3()
+            .px_4()
+            .py_2()
             .items_center()
             .border_b_1()
             .border_color(theme.border)
@@ -326,8 +351,8 @@ impl DocumentDetailPanel {
             .w_full()
             .gap_2()
             .items_center()
-            .px_5()
-            .py_2()
+            .px_4()
+            .py_1p5()
             .border_b_1()
             .border_color(theme.border)
             .child(
@@ -416,36 +441,16 @@ impl DocumentDetailPanel {
     fn info_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let document = &self.document;
         let theme = cx.theme().clone();
-        let mut list = DescriptionList::vertical().columns(1).bordered(false);
-        list = list.item("Mã hồ sơ", document.id.clone(), 1);
-        list = list.item("Nguồn", document.source.to_string(), 1);
-        list = list.item("Tờ khai", document.title().to_string(), 1);
-        if !document.ten_tthc.trim().is_empty() {
-            list = list.item("Tên thủ tục", document.ten_tthc.clone(), 1);
-        }
-        list = list.item("Kỳ tính thuế", document.ky_tinh_thue.clone(), 1);
-        list = list.item("Loại tờ khai", document.loai_to_khai.clone(), 1);
-        let submission = if document.lan_bo_sung.trim().is_empty() || document.lan_bo_sung == "0" {
-            document.lan_nop.clone()
-        } else {
-            format!("{} · BS {}", document.lan_nop, document.lan_bo_sung)
-        };
-        list = list.item("Lần nộp", submission, 1);
         let date = if document.submitted_at.trim().is_empty() {
             document.submitted_on.format("%d/%m/%Y").to_string()
         } else {
             document.submitted_at.clone()
         };
-        list = list.item("Ngày nộp", date, 1);
-        list = list.item(
-            "Trạng thái",
-            div()
-                .text_color(status_color(&document.status, &theme))
-                .font_weight(FontWeight::MEDIUM)
-                .child(document.status.clone())
-                .into_any_element(),
-            1,
-        );
+        let submission = if document.lan_bo_sung.trim().is_empty() || document.lan_bo_sung == "0" {
+            document.lan_nop.clone()
+        } else {
+            format!("{} · BS {}", document.lan_nop, document.lan_bo_sung)
+        };
         let files = if !document.downloaded {
             "Chưa tải tệp".to_string()
         } else if document.has_xml {
@@ -453,26 +458,76 @@ impl DocumentDetailPanel {
         } else {
             format!("{} tệp · thiếu XML gốc", document.file_count)
         };
-        list = list.item(
-            "Tệp",
-            div()
-                .id("document-info-files")
-                .text_color(theme.primary)
-                .underline()
-                .on_click(cx.listener(|panel, _, _, cx| panel.show_tab(Tab::Files, cx)))
-                .child(files)
-                .into_any_element(),
-            1,
-        );
+
+        let mut facts = vec![
+            info_fact("Tờ khai", document.title().to_string(), cx),
+        ];
+        if !document.ten_tthc.trim().is_empty() {
+            facts.push(info_fact("Tên thủ tục", document.ten_tthc.clone(), cx));
+        }
 
         v_flex()
             .id("document-info")
             .size_full()
-            .gap_4()
-            .px_5()
-            .py_4()
             .overflow_y_scroll()
-            .child(list)
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .child(v_flex().w_full().gap_4().children(facts))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_4()
+                            .items_start()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(info_fact("Mã hồ sơ", document.id.clone(), cx))
+                            .child(info_fact("Ngày nộp", date, cx))
+                            .child(info_fact("Nguồn", document.source.to_string(), cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_4()
+                            .items_start()
+                            .child(info_fact("Kỳ tính thuế", document.ky_tinh_thue.clone(), cx))
+                            .child(info_fact("Loại tờ khai", document.loai_to_khai.clone(), cx))
+                            .child(info_fact("Lần nộp", submission, cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_0p5()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Tệp"),
+                            )
+                            .child(
+                                div()
+                                    .id("document-info-files")
+                                    .text_sm()
+                                    .text_color(theme.primary)
+                                    .cursor_pointer()
+                                    .hover(|style| style.underline())
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.show_tab(Tab::Files, cx)
+                                    }))
+                                    .child(files),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -543,7 +598,7 @@ impl DocumentDetailPanel {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
+                        .text_xs()
                         .text_color(if active {
                             cx.theme().foreground
                         } else {
@@ -606,7 +661,7 @@ impl DocumentDetailPanel {
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(cx.theme().foreground)
                                     .child(format!("{} ({count})", group_label(&folder))),
@@ -655,8 +710,8 @@ impl DocumentDetailPanel {
                             .id("document-file-list")
                             .size_full()
                             .gap_0p5()
-                            .px_2()
-                            .py_2()
+                            .px_1p5()
+                            .py_1p5()
                             .overflow_y_scroll()
                             .border_r_1()
                             .border_color(theme.border)
@@ -669,6 +724,7 @@ impl DocumentDetailPanel {
 
     fn web_body(&self, html: String, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
+        let background = crate::ui::webview::rgba(theme.background);
         let web = self.web.clone();
         let active = self.active;
         let ready = Rc::new(Cell::new(web.borrow().is_some()));
@@ -700,7 +756,7 @@ impl DocumentDetailPanel {
                 div().size_full().on_prepaint(move |bounds, window, _cx| {
                     let mut web = web.borrow_mut();
                     if web.is_none() {
-                        *web = EmbeddedWebView::html(window, &html, bounds);
+                        *web = EmbeddedWebView::html(window, &html, bounds, background);
                     }
                     if let Some(view) = web.as_ref() {
                         view.set_bounds(bounds);

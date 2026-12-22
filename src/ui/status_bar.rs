@@ -68,7 +68,7 @@ impl Render for StatusBar {
 
         h_flex()
             .w_full()
-            .h(px(26.))
+            .h(px(24.))
             .px_1p5()
             .gap_0p5()
             .items_center()
