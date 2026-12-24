@@ -811,7 +811,7 @@ impl DocumentSyncPort for DvcDocumentSync {
                     parse_search(&html, DocumentSource::ThueDienTu).map_err(RepositoryError)?;
                 if page == 1 {
                     if let Some(total) = parsed.total_records {
-                        progress.set_expected(total);
+                        progress.add_expected(total);
                     }
                     total_pages = parsed.total_pages.max(1);
                 }
@@ -889,7 +889,7 @@ impl DocumentSyncPort for DvcDocumentSync {
                     parse_search(&html, DocumentSource::DichVuCong).map_err(RepositoryError)?;
                 if page == 1 {
                     if let Some(total) = parsed.total_records {
-                        progress.set_expected(total);
+                        progress.add_expected(total);
                     }
                     total_pages = parsed.total_pages.max(1);
                 }

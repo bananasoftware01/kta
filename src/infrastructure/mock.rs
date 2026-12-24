@@ -41,7 +41,7 @@ pub fn invoices(
     std::thread::sleep(DEMO_CONNECT_PAUSE);
     let rows = rows_for(company_id, side, range);
     // The portal reports how many rows the range holds; so does the demo.
-    progress.set_expected(rows.len());
+    progress.add_expected(rows.len());
     for page in rows.chunks(DEMO_PAGE_ROWS) {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -101,7 +101,7 @@ pub fn documents(
 ) -> Vec<Document> {
     std::thread::sleep(DEMO_CONNECT_PAUSE);
     let rows = document_rows(company_id, range);
-    progress.set_expected(rows.len());
+    progress.add_expected(rows.len());
     for page in rows.chunks(DEMO_PAGE_ROWS) {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;

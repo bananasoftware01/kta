@@ -740,9 +740,6 @@ impl DataViewPanel {
             } => Some(if *expected == 0 {
                 ProgressState::Indeterminate
             } else {
-                // The counters cover the whole walk while `expected` is one
-                // month's total, so the ratio can pass 100%: a bar that reads
-                // 250% is worse than one that sits full.
                 ProgressState::Determinate(((*invoices as f32 / *expected as f32) * 100.).min(100.))
             }),
             _ if self.pdfing => Some(match self.pdf {

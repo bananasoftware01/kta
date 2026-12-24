@@ -237,6 +237,7 @@ impl GdtClient {
         let mut pace = Pace::new();
         let mut size = PAGE_SIZE;
         let mut retries = 0;
+        let mut expected_added = false;
 
         for page in 0..MAX_PAGES {
             if stop.load(Ordering::Relaxed) {
@@ -291,9 +292,13 @@ impl GdtClient {
                 return Err(GdtError(portal_message(&json, &text, status)));
             };
             // The portal's own count, for the progress bar. It is an estimate:
-            // paging follows `state`, never this number.
-            if let Some(total) = json["total"].as_u64() {
-                progress.set_expected(total as usize);
+            // paging follows `state`, never this number. Add it once per
+            // source/chunk call so multi-source and multi-month reads sum up.
+            if !expected_added
+                && let Some(total) = json["total"].as_u64()
+            {
+                progress.add_expected(total as usize);
+                expected_added = total > 0;
             }
             let mut page_rows = 0;
             invoices.extend(rows.iter().filter_map(|row| {

@@ -402,14 +402,18 @@ impl FetchProgress {
         self.invoices.fetch_add(invoices, Ordering::Relaxed);
     }
 
-    /// How many rows the range holds, as the portal reported it on its first
-    /// page. `0` while unknown. A progress estimate, never a paging decision.
+    /// How many rows the whole read expects, summed from each portal query
+    /// (sources, chunks and months). `0` while unknown. A progress estimate,
+    /// never a paging decision.
     pub fn expected(&self) -> usize {
         self.expected.load(Ordering::Relaxed)
     }
 
-    pub fn set_expected(&self, expected: usize) {
-        self.expected.fetch_max(expected, Ordering::Relaxed);
+    /// Adds one portal answer's total to the expected count. Each source,
+    /// chunk and month is its own answer, so the denominator covers the whole
+    /// walk instead of only the last page's total.
+    pub fn add_expected(&self, expected: usize) {
+        self.expected.fetch_add(expected, Ordering::Relaxed);
     }
 
     /// How much of the list has arrived, when a denominator is known.
@@ -961,6 +965,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["c2"]
         );
+    }
+
+    #[test]
+    fn progress_expected_sums_each_portal_answer() {
+        let progress = FetchProgress::default();
+        progress.add_expected(40);
+        progress.add_expected(60);
+        assert_eq!(progress.expected(), 100);
+        progress.add_page(40);
+        progress.add_page(60);
+        assert_eq!(progress.invoices(), 100);
+        assert_eq!(progress.list_fraction(), Some(1.0));
     }
 
     #[test]
