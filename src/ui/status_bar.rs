@@ -23,6 +23,9 @@ pub struct ToggleRightPanel;
 /// The update button was clicked.
 pub struct InstallUpdateRequested;
 
+/// The manual update-check icon was clicked.
+pub struct CheckUpdateRequested;
+
 /// Which docks are on screen, so their switches can look pressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PanelVisibility {
@@ -37,6 +40,8 @@ pub struct StatusBar {
     /// Version of the newer release found on startup, if any.
     update_version: Option<String>,
     update_installing: bool,
+    update_checking: bool,
+    update_status: Option<String>,
 }
 
 impl StatusBar {
@@ -49,6 +54,8 @@ impl StatusBar {
             },
             update_version: None,
             update_installing: false,
+            update_checking: false,
+            update_status: None,
         }
     }
 
@@ -71,6 +78,20 @@ impl StatusBar {
         if self.update_version != version || self.update_installing != installing {
             self.update_version = version;
             self.update_installing = installing;
+            cx.notify();
+        }
+    }
+
+    /// Shows the manual check in progress and its latest result message.
+    pub fn set_update_check(
+        &mut self,
+        checking: bool,
+        status: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_checking != checking || self.update_status != status {
+            self.update_checking = checking;
+            self.update_status = status;
             cx.notify();
         }
     }
@@ -121,6 +142,28 @@ impl Render for StatusBar {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleHistory))),
             )
             .child(div().flex_1())
+            .children(self.update_status.as_ref().map(|status| {
+                div()
+                    .max_w(px(240.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(status.clone())
+            }))
+            .child(
+                Button::new("check-update")
+                    .xsmall()
+                    .with_variant(ButtonVariant::Ghost)
+                    .icon(if self.update_checking {
+                        IconName::LoaderCircle
+                    } else {
+                        IconName::RefreshCw
+                    })
+                    .disabled(self.update_checking)
+                    .tooltip("Kiểm tra bản cập nhật")
+                    .accessibility_label("Kiểm tra bản cập nhật")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CheckUpdateRequested))),
+            )
             .children(self.update_version.as_ref().map(|version| {
                 let installing = self.update_installing;
                 let label = if installing {
@@ -191,3 +234,4 @@ impl EventEmitter<ToggleExplorer> for StatusBar {}
 impl EventEmitter<ToggleHistory> for StatusBar {}
 impl EventEmitter<ToggleRightPanel> for StatusBar {}
 impl EventEmitter<InstallUpdateRequested> for StatusBar {}
+impl EventEmitter<CheckUpdateRequested> for StatusBar {}

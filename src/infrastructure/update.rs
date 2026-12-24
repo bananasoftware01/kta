@@ -132,6 +132,7 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 /// Downloads the selected installer under `<temp>/kta-update/<version>/`.
 pub fn download_update(update: &AvailableUpdate) -> Result<PathBuf, String> {
+    const MAX_UPDATE_BYTES: u64 = 1024 * 1024 * 1024;
     let name = Path::new(&update.name)
         .file_name()
         .and_then(|name| name.to_str())
@@ -151,18 +152,23 @@ pub fn download_update(update: &AvailableUpdate) -> Result<PathBuf, String> {
     if !(200..300).contains(&status) {
         return Err(format!("Tải bản cập nhật thất bại (HTTP {status})"));
     }
-    let bytes = response
-        .body_mut()
-        .read_to_vec()
-        .map_err(|error| format!("Không đọc được tệp cập nhật: {error}"))?;
     let dir = std::env::temp_dir()
         .join("kta-update")
         .join(&update.version);
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("Không tạo được thư mục cập nhật: {error}"))?;
     let path = dir.join(name);
-    std::fs::write(&path, bytes)
-        .map_err(|error| format!("Không lưu được tệp cập nhật: {error}"))?;
+    let mut file = std::fs::File::create(&path)
+        .map_err(|error| format!("Không tạo được tệp cập nhật: {error}"))?;
+    // Default read_to_vec() caps at 10MB; the installer is ~45MB. Stream with
+    // an explicit generous limit instead of buffering under that default cap.
+    let mut reader = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_UPDATE_BYTES)
+        .reader();
+    std::io::copy(&mut reader, &mut file)
+        .map_err(|error| format!("Không tải được tệp cập nhật: {error}"))?;
     Ok(path)
 }
 

@@ -139,6 +139,8 @@ The app checks the latest release of `bananasoftware01/kta` on startup:
 - Asset names the app looks for:
   - Windows: `kta-setup.exe` (preferred; any `.exe` asset as fallback)
   - macOS: a `.dmg` asset
+- A refresh icon in the bottom bar manually checks for updates and shows
+  "Đã là bản mới nhất" or the error beside it.
 - `KTA_CHECK_UPDATE=0` disables the startup check.
 
 > **Important:** The GitHub API call is unauthenticated. The repository and the

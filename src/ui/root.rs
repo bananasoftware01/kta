@@ -47,7 +47,8 @@ use crate::ui::explorer::{
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
 use crate::ui::side_panel::EmptyDetailPanel;
 use crate::ui::status_bar::{
-    InstallUpdateRequested, StatusBar, ToggleExplorer, ToggleHistory, ToggleRightPanel,
+    CheckUpdateRequested, InstallUpdateRequested, StatusBar, ToggleExplorer, ToggleHistory,
+    ToggleRightPanel,
 };
 use crate::ui::sync_log::{
     LogAction, LogActionRequested, LogCloseRequested, LogEntry, LogState, SyncLogPanel,
@@ -546,6 +547,13 @@ impl Root {
         );
         root._subscriptions.push(sub_update);
 
+        let sub_check_update = cx.subscribe_in(
+            &status_bar,
+            window,
+            |root, _, _: &CheckUpdateRequested, _, cx| root.check_for_update(true, cx),
+        );
+        root._subscriptions.push(sub_check_update);
+
         let sub_log = cx.subscribe(
             &root.log_panel,
             |root, _, event: &LogActionRequested, cx| match &event.0 {
@@ -593,7 +601,7 @@ impl Root {
         root.refresh_due_companies(cx);
         root.sync_status_bar(cx);
         #[cfg(not(test))]
-        root.check_for_update(cx);
+        root.check_for_update(false, cx);
 
         root
     }
@@ -3218,18 +3226,44 @@ impl Root {
         }
     }
 
-    /// Checks GitHub releases once in the background; a newer version puts the
-    /// install button in the bottom bar. Offline/failed checks stay silent.
-    #[cfg(not(test))]
-    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+    /// Checks GitHub releases in the background; a newer version puts the
+    /// install button in the bottom bar. The startup check stays silent on
+    /// errors; a manual click reports its result next to the check icon.
+    fn check_for_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if manual {
+            self.status_bar.update(cx, |bar, cx| {
+                bar.set_update_check(true, Some("Đang kiểm tra cập nhật…".into()), cx)
+            });
+        }
         cx.spawn(async move |root, cx| {
             let result = cx
                 .background_spawn(async { crate::infrastructure::check_for_update() })
                 .await;
-            if let Ok(Some(update)) = result {
-                root.update(cx, |root, cx| root.set_available_update(update, cx))
-                    .ok();
-            }
+            root.update(cx, |root, cx| match result {
+                Ok(Some(update)) => {
+                    root.status_bar.update(cx, |bar, cx| {
+                        bar.set_update_check(false, None, cx)
+                    });
+                    root.set_available_update(update, cx);
+                }
+                Ok(None) if manual => {
+                    root.status_bar.update(cx, |bar, cx| {
+                        bar.set_update_check(false, Some("Đã là bản mới nhất".into()), cx)
+                    });
+                }
+                Ok(None) => {}
+                Err(error) if manual => {
+                    root.status_bar.update(cx, |bar, cx| {
+                        bar.set_update_check(
+                            false,
+                            Some(format!("Không kiểm tra được: {error}")),
+                            cx,
+                        )
+                    });
+                }
+                Err(_) => {}
+            })
+            .ok();
         })
         .detach();
     }
@@ -7778,6 +7812,10 @@ mod tests {
         assert!(
             drawn(&mut visual, "install-update").is_none(),
             "no update button until a newer release is found"
+        );
+        assert!(
+            drawn(&mut visual, "check-update").is_some(),
+            "the manual update-check icon is always in the bottom bar"
         );
 
         let window = cx.add_window(|window, cx| {
