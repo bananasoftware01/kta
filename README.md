@@ -126,6 +126,53 @@
 - [ ] direct thuedientu.gdt.gov.vn login/fallback for old declarations is not
       ported; old filings go through Cổng DVC's Thuế điện tử bridge.
 
+## Release and app updates
+
+The app checks the latest release of `bananasoftware01/kta` on startup:
+
+- Endpoint: `https://api.github.com/repos/bananasoftware01/kta/releases/latest`
+- A newer release is detected when its release tag (for example `v0.2.0`) has a
+  higher semantic version than `Cargo.toml`'s `version`.
+- The bottom status bar then shows **`Bản mới <version> · Cài đặt ngay`**.
+  Clicking it downloads the installer for the current OS, launches it, and quits
+  the app so the installer can replace it.
+- Asset names the app looks for:
+  - Windows: `kta-setup.exe` (preferred; any `.exe` asset as fallback)
+  - macOS: a `.dmg` asset
+- `KTA_CHECK_UPDATE=0` disables the startup check.
+
+> **Important:** The GitHub API call is unauthenticated. The repository and the
+> release must be public for installed apps to detect updates.
+
+### Publishing a release
+
+1. Bump `version` in `Cargo.toml` and update `MyAppVersion` in
+   `installer/kta.iss` to match. Commit and push to `main`.
+2. Create and push a version tag:
+
+   ```sh
+   git tag v0.2.0
+   git push origin main --tags
+   ```
+
+3. Build the installers:
+   - **Windows:** the `Windows build` workflow runs on tag pushes (or manually
+     from Actions → `Windows build` → Run workflow). It produces
+     `kta-setup.exe` in the `kta-windows-x64` artifact, along with `kta.exe`.
+   - **macOS:** run the `macOS build` workflow manually. It produces
+     `kta-<version>-macos-<arch>.dmg`.
+4. On GitHub, create a **Release** for the tag `v0.2.0` (tag format `v*`), mark
+   it as the latest release, and attach:
+   - `kta-setup.exe` from the Windows build artifact (for Windows testers)
+   - the macOS `.dmg` from the macOS build artifact (optional, for macOS)
+5. Verify with an older installed build: after restart, the bottom bar should
+   show `Bản mới 0.2.0 · Cài đặt ngay`. Publishing a release with the same or
+   lower version, or without an installer asset for that OS, shows no button.
+
+Note: the Windows workflow uploads build artifacts; it does not create the
+GitHub Release automatically — create the release and upload `kta-setup.exe`
+after the tag build finishes.
+
 ### Debugging the portal
 
 Every hoadondientu call is appended to `<user data dir>/kta/http.log`
