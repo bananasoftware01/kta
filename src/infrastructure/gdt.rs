@@ -91,6 +91,63 @@ impl std::fmt::Display for GdtError {
 
 type GdtResult<T> = Result<T, GdtError>;
 
+/// The two invoice API families the portal serves: regular e-invoices and
+/// cash-register (POS) invoices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdtSource {
+    Query,
+    ScoQuery,
+}
+
+impl GdtSource {
+    pub fn api(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::ScoQuery => "sco-query",
+        }
+    }
+
+    /// Cash-register invoices carry `M` at the type position of their ký hiệu
+    /// (after the optional leading mẫu số digit), the portal's own rule.
+    pub fn of_symbol(symbol: &str) -> Self {
+        let chars: Vec<char> = symbol.trim().chars().collect();
+        if chars.len() < 4 {
+            return Self::Query;
+        }
+        let position = if chars[0].is_ascii_digit() { 4 } else { 3 };
+        if chars
+            .get(position)
+            .is_some_and(|ch| ch.eq_ignore_ascii_case(&'M'))
+        {
+            Self::ScoQuery
+        } else {
+            Self::Query
+        }
+    }
+
+    /// Max 10 days inclusive per request for `sco-query`; regular queries take
+    /// the range as given (the caller already walks it month by month).
+    pub fn ranges(self, range: DateRange) -> Vec<DateRange> {
+        if self == Self::Query {
+            return vec![range];
+        }
+        const MAX_DAYS: i64 = 10;
+        let mut ranges = Vec::new();
+        for month in range.chunks_by_month() {
+            let mut from = month.from;
+            while from <= month.to {
+                let to = (from + chrono::Duration::days(MAX_DAYS - 1)).min(month.to);
+                ranges.push(DateRange::new(from, to));
+                let Some(next) = to.succ_opt() else {
+                    break;
+                };
+                from = next;
+            }
+        }
+        ranges
+    }
+}
+
 pub struct GdtClient {
     base: String,
     agent: ureq::Agent,
@@ -122,7 +179,7 @@ impl GdtClient {
     pub fn login(&self, username: &str, password: &str) -> GdtResult<String> {
         let mut last_error = GdtError("Đăng nhập không thành công".into());
         for attempt in 0..3 {
-            let (key, value) = self.solved_captcha()?;
+            let (key, value) = self.solved_captcha(None)?;
             let body = serde_json::json!({
                 "username": username.trim(),
                 "password": password,
@@ -150,17 +207,15 @@ impl GdtClient {
         Err(last_error)
     }
 
-    /// Every invoice of `side` issued between `from` and `to`, all pages.
-    /// Every invoice of `side` issued in `range`, all pages.
-    ///
-    /// The portal accepts any day range, so a single day is one request and a
-    /// quarter is simply a wider one; no month-sized chunking is needed here.
+    /// Every invoice of `side` issued in `range`, all pages, from one portal
+    /// source (`query` or `sco-query`). SCO ranges are split by the caller.
     pub fn invoices(
         &self,
         token: &str,
         company_id: &str,
         side: InvoiceSide,
         range: DateRange,
+        source: GdtSource,
         progress: &FetchProgress,
         stop: &AtomicBool,
     ) -> GdtResult<Vec<Invoice>> {
@@ -171,8 +226,9 @@ impl GdtClient {
         );
         let action = percent_encode(side.action());
         let base = format!(
-            "{}/query/invoices/{}?sort=tdlap:desc",
+            "{}/{}/invoices/{}?sort=tdlap:desc",
             self.base,
+            source.api(),
             side.path()
         );
 
@@ -186,10 +242,19 @@ impl GdtClient {
             if stop.load(Ordering::Relaxed) {
                 return Err(GdtError("Đã hủy".into()));
             }
-            let page_url = match &state {
+            let mut page_url = match &state {
                 Some(state) => format!("{base}&size={size}&search={search}&state={state}"),
                 None => format!("{base}&size={size}&search={search}"),
             };
+            // SCO list requests need a fresh search captcha on every page and retry.
+            if source == GdtSource::ScoQuery {
+                let (key, value) = self.solved_captcha(Some(token))?;
+                page_url.push_str(&format!(
+                    "&ckey={}&cvalue={}",
+                    percent_encode(&key),
+                    percent_encode(&value)
+                ));
+            }
             let headers = [
                 ("authorization", format!("Bearer {token}")),
                 ("end-point", "/tra-cuu/tra-cuu-hoa-don".to_string()),
@@ -208,8 +273,11 @@ impl GdtClient {
                     continue;
                 }
                 // A rate-limited or overloaded portal is worth waiting out: one
-                // 429 should not throw away a whole range.
-                if is_retryable(&message) && retries < MAX_RETRIES {
+                // 429 should not throw away a whole range. SCO answers 400 for a
+                // stale/incorrect search captcha too, so try with a fresh one.
+                let retryable = is_retryable(&message)
+                    || (source == GdtSource::ScoQuery && status == 400);
+                if retryable && retries < MAX_RETRIES {
                     retries += 1;
                     pace.back_off();
                     pace.rest();
@@ -255,10 +323,16 @@ impl GdtClient {
     ///
     /// The detail endpoint identifies an invoice by seller MST, symbol, number
     /// and mẫu số, which is why those four are stored with every row.
-    pub fn detail(&self, token: &str, invoice: &PendingDetail) -> GdtResult<String> {
+    pub fn detail(
+        &self,
+        token: &str,
+        source: GdtSource,
+        invoice: &PendingDetail,
+    ) -> GdtResult<String> {
         let url = format!(
-            "{}/query/invoices/detail?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
+            "{}/{}/invoices/detail?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
             self.base,
+            source.api(),
             percent_encode(&invoice.seller_tax_code),
             percent_encode(&invoice.symbol),
             percent_encode(&invoice.number),
@@ -287,10 +361,16 @@ impl GdtClient {
     /// Some invoices come back zipped (the portal ships attachments that way),
     /// and a missing original is reported as a JSON body, so both are unpacked
     /// here and the callers only ever see XML or an error.
-    pub fn export_xml(&self, token: &str, invoice: &PendingDetail) -> GdtResult<Vec<u8>> {
+    pub fn export_xml(
+        &self,
+        token: &str,
+        source: GdtSource,
+        invoice: &PendingDetail,
+    ) -> GdtResult<Vec<u8>> {
         let url = format!(
-            "{}/query/invoices/export-xml?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
+            "{}/{}/invoices/export-xml?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
             self.base,
+            source.api(),
             percent_encode(&invoice.seller_tax_code),
             percent_encode(&invoice.symbol),
             percent_encode(&invoice.number),
@@ -334,10 +414,14 @@ impl GdtClient {
         Ok((status, bytes))
     }
 
-    /// A captcha the bundled model can read, retried while it cannot.
-    fn solved_captcha(&self) -> GdtResult<(String, String)> {
+    /// A captcha the bundled model can read, retried while it cannot. Login
+    /// captchas are anonymous; SCO list captchas travel with the session token.
+    fn solved_captcha(&self, token: Option<&str>) -> GdtResult<(String, String)> {
         for attempt in 0..6 {
-            let (status, text) = self.get(&format!("{}/captcha", self.base), &[])?;
+            let headers: Vec<(&str, String)> = token
+                .map(|token| vec![("authorization", format!("Bearer {token}"))])
+                .unwrap_or_default();
+            let (status, text) = self.get(&format!("{}/captcha", self.base), &headers)?;
             if !(200..300).contains(&status) {
                 return Err(GdtError(format!("Lỗi khi tải mã xác nhận ({status})")));
             }
@@ -698,6 +782,51 @@ mod tests {
     }
 
     #[test]
+    fn pos_symbols_select_the_sco_query_source() {
+        for symbol in ["C25MAA", "1C25MAA", "k25maa"] {
+            assert_eq!(
+                GdtSource::of_symbol(symbol),
+                GdtSource::ScoQuery,
+                "{symbol}"
+            );
+        }
+        for symbol in ["K25THA", "1C25TAA", "K", ""] {
+            assert_eq!(GdtSource::of_symbol(symbol), GdtSource::Query, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn sco_ranges_stay_within_ten_days_and_month_boundaries() {
+        let may = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 5, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 5, 31).unwrap(),
+        );
+        let chunks = GdtSource::ScoQuery.ranges(may);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0].days(), 10);
+        assert_eq!(chunks[1].days(), 10);
+        assert_eq!(chunks[2].days(), 10);
+        assert_eq!(chunks[3].days(), 1);
+        assert!(chunks.iter().all(|chunk| chunk.days() <= 10));
+        assert_eq!(chunks.first().unwrap().from, may.from);
+        assert_eq!(chunks.last().unwrap().to, may.to);
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[1].from, pair[0].to.succ_opt().unwrap());
+        }
+        assert_eq!(GdtSource::Query.ranges(may), vec![may]);
+
+        // A cross-month choice keeps each month as its own group.
+        let cross = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 8, 30).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 9, 2).unwrap(),
+        );
+        let chunks = GdtSource::ScoQuery.ranges(cross);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].to, NaiveDate::from_ymd_opt(2025, 8, 31).unwrap());
+        assert_eq!(chunks[1].from, NaiveDate::from_ymd_opt(2025, 9, 1).unwrap());
+    }
+
+    #[test]
     fn a_utc_stamp_is_read_in_vietnam_time() {
         // 17:00Z is midnight of the next day in Vietnam, which is the date the
         // invoice itself carries (`NLap`); taking the first ten characters of
@@ -793,7 +922,9 @@ mod tests {
     #[test]
     #[ignore = "calls the live tax portal"]
     fn the_portal_answers_with_a_captcha_this_client_can_read() {
-        let (key, value) = GdtClient::default().solved_captcha().expect("captcha");
+        let (key, value) = GdtClient::default()
+            .solved_captcha(None)
+            .expect("captcha");
         assert_eq!(key.len(), 24);
         assert_eq!(value.len(), 6);
         assert!(!value.contains('.'));

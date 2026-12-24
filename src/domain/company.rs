@@ -48,6 +48,7 @@ pub struct Account {
 
 /// Which invoices to pull from hoadondientu, and how often.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct InvoiceSync {
     pub account: Account,
     /// Invoices the company issued.

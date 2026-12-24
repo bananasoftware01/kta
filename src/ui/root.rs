@@ -12,8 +12,8 @@ use crate::application::{
     XmlImport,
 };
 use crate::domain::{
-    Company, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail, InvoiceSide, KIND_HTML,
-    KIND_PDF, KIND_XML, Period,
+    Account, Company, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail, InvoiceSide,
+    KIND_HTML, KIND_PDF, KIND_XML, Period,
 };
 use chrono::Datelike as _;
 use gpui_kit::base::TestTextExt as _;
@@ -2660,6 +2660,48 @@ impl Root {
         }
     }
 
+    /// The company the intro's demo action creates: the portal's demo login
+    /// needs no password and serves deterministic sample invoices/documents.
+    fn demo_company() -> Company {
+        let mut company = Company::new("", "Công ty Demo");
+        company.settings.tax_code = "0101248141".into();
+        company.settings.invoices.account = Account {
+            username: "demo".into(),
+            password: String::new(),
+        };
+        company.settings.documents.account = Account {
+            username: "demo".into(),
+            password: String::new(),
+        };
+        company
+    }
+
+    /// Creates the demo company and immediately loads this month's sample
+    /// invoices and declarations, so every feature has data to show.
+    fn create_demo_company(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.workspace.save_company(Self::demo_company()) {
+            Ok(stored) => {
+                self.save_error = None;
+                self.refresh_explorer(Some(stored.id.as_str()), cx);
+                let tab = WorkspaceTab::new(
+                    stored.id.clone(),
+                    stored.name.clone(),
+                    CompanyItemKind::Invoices(InvoiceSide::Sold),
+                );
+                self.open_or_select_tab(tab, window, cx);
+                let range = Period::current(Local::now().date_naive()).range;
+                for side in InvoiceSide::ALL {
+                    self.fetch_range(stored.clone(), side, range, cx);
+                }
+                if self.document_sync.is_some() {
+                    self.fetch_documents_range(stored, range, cx);
+                }
+            }
+            Err(error) => self.save_error = Some(error),
+        }
+        cx.notify();
+    }
+
     /// Opens the company dialog for a brand-new company.
     fn add_company(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.open_company_settings(Company::new("", ""), true, cx);
@@ -4352,6 +4394,250 @@ impl Root {
     /// The app's own title bar: the window's traffic lights stay native, and
     /// the space beside them is the app's — the wordmark and a breadcrumb that
     /// says where you are and, from an invoice, the way back to its list.
+    /// First-launch screen shown while no company (and no open file/tab)
+    /// exists: a friendly guide with the add-company and demo actions.
+    fn intro_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+
+        let feature = |icon: IconName, title: &'static str, detail: &'static str| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(theme.sidebar)
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .child(
+                    Icon::new(icon)
+                        .small()
+                        .text_color(theme.primary),
+                )
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(muted).child(detail)),
+                )
+        };
+
+        let card = |id: &'static str| {
+            v_flex()
+                .id(id)
+                .flex_1()
+                .min_w(px(300.))
+                .gap_3()
+                .p_5()
+                .rounded(theme.radius_lg)
+                .bg(theme.group_box)
+                .border_1()
+                .border_color(theme.border)
+        };
+
+        v_flex()
+            .id("welcome-screen")
+            .size_full()
+            .bg(theme.background)
+            .items_center()
+            .justify_center()
+            .overflow_y_scroll()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(820.))
+                    .gap_6()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(76.))
+                            .rounded(px(22.))
+                            .bg(theme.primary.opacity(0.14))
+                            .border_1()
+                            .border_color(theme.primary.opacity(0.25))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .size(px(36.))
+                                    .text_color(theme.primary),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Chào mừng đến với KTA"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(560.))
+                                    .text_center()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(
+                                        "Quản lý hóa đơn điện tử và chứng từ thuế gọn trong một ứng dụng. \
+                                         Thêm công ty đầu tiên để bắt đầu, hoặc trải nghiệm ngay với dữ liệu mẫu.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .flex_wrap()
+                            .items_stretch()
+                            .child(
+                                card("welcome-add-card")
+                                    .child(
+                                        div()
+                                            .size(px(42.))
+                                            .rounded(px(12.))
+                                            .bg(theme.primary.opacity(0.12))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::Building2)
+                                                    .small()
+                                                    .text_color(theme.primary),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Thêm công ty của bạn"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(
+                                                "Kết nối tài khoản hoadondientu và dịch vụ công \
+                                                 để tải hóa đơn, chứng từ của công ty.",
+                                            ),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("welcome-add-company")
+                                            .with_variant(ButtonVariant::Primary)
+                                            .icon(IconName::Plus)
+                                            .label("Thêm công ty")
+                                            .accessibility_label("Thêm công ty đầu tiên")
+                                            .on_click(cx.listener(|root, _, window, cx| {
+                                                root.add_company(window, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                card("welcome-demo-card")
+                                    .child(
+                                        div()
+                                            .size(px(42.))
+                                            .rounded(px(12.))
+                                            .bg(theme.success.opacity(0.14))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::Star)
+                                                    .small()
+                                                    .text_color(theme.success),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Trải nghiệm với dữ liệu mẫu"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(
+                                                "Tạo sẵn một công ty dùng tài khoản demo và tự tải \
+                                                 hóa đơn, chứng từ mẫu của tháng này để xem mọi tính năng.",
+                                            ),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("welcome-try-demo")
+                                            .with_variant(ButtonVariant::Secondary)
+                                            .icon(IconName::Play)
+                                            .label("Dùng thử dữ liệu mẫu")
+                                            .accessibility_label("Tạo công ty demo với dữ liệu mẫu")
+                                            .on_click(cx.listener(|root, _, window, cx| {
+                                                root.create_demo_company(window, cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .flex_wrap()
+                            .justify_center()
+                            .child(feature(
+                                IconName::FileText,
+                                "Hóa đơn bán ra & mua vào",
+                                "Điện tử và máy tính tiền",
+                            ))
+                            .child(feature(
+                                IconName::FileText,
+                                "Chứng từ đã nộp",
+                                "Cổng DVC và Thuế điện tử",
+                            ))
+                            .child(feature(
+                                IconName::LayoutDashboard,
+                                "Xuất Excel & bản thuế",
+                                "Chi tiết sản phẩm, bảng kê VAT",
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("welcome-open-xml")
+                                    .xsmall()
+                                    .with_variant(ButtonVariant::Ghost)
+                                    .icon(IconName::FolderOpen)
+                                    .label("Mở tệp XML có sẵn…")
+                                    .tooltip("Mở một hóa đơn XML từ máy để xem hoặc nhập vào công ty")
+                                    .on_click(cx.listener(|root, _, window, cx| {
+                                        root.open_xml_standalone(window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(shortcut("O")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         // The parts of the bar that are not buttons double as the window's
@@ -4745,7 +5031,17 @@ impl Render for Root {
                     )
                     .into_any_element()
             }))
-            .child(div().flex_1().min_h_0().child(self.dock_area.clone()))
+            .child({
+                let first_launch = self.workspace.groups().is_empty()
+                    && self.open_panels.is_empty()
+                    && self.detail_tabs.is_empty()
+                    && self.document_detail_tabs.is_empty();
+                div().flex_1().min_h_0().child(if first_launch {
+                    self.intro_screen(cx)
+                } else {
+                    self.dock_area.clone().into_any_element()
+                })
+            })
             .child(self.status_bar.clone())
     }
 }
@@ -4853,6 +5149,34 @@ mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::component::dock::{DockPlacement, PanelId};
     use std::collections::VecDeque;
+
+    /// A repository with no companies yet, for first-launch and demo tests.
+    struct EmptyRepo;
+
+    impl CompanyRepository for EmptyRepo {
+        fn list(&self) -> RepositoryResult<Vec<Company>> {
+            Ok(Vec::new())
+        }
+
+        fn save(&self, mut company: Company) -> RepositoryResult<Company> {
+            if company.id.is_empty() {
+                company.id = "demo1".into();
+            }
+            Ok(company)
+        }
+
+        fn delete(&self, _: &str) -> RepositoryResult<()> {
+            Ok(())
+        }
+    }
+
+    fn empty_workspace() -> Workspace {
+        Workspace::new(
+            Box::new(EmptyRepo),
+            Box::new(TestRepo::new(Vec::new())),
+            Box::new(TestRepo::new(Vec::new())),
+        )
+    }
 
     /// A repository that answers everything with fixed data and counts reads.
     struct TestRepo {
@@ -5044,6 +5368,86 @@ mod tests {
 
     fn sync(fail: bool) -> Arc<dyn InvoiceSync + Send + Sync> {
         Arc::new(TestSync { fail })
+    }
+
+    #[gpui_kit::test]
+    fn first_launch_shows_the_intro_with_add_and_demo_actions(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(empty_workspace(), sync(false), window, cx)
+        });
+        cx.run_until_parked();
+
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let drawn = |visual: &mut gpui_kit::VisualTestContext, id: &str| {
+            let id = gpui_kit::ElementId::from(gpui_kit::SharedString::from(id));
+            visual.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id).map(|found| found.bounds())
+            })
+        };
+
+        assert!(
+            drawn(&mut visual, "welcome-add-company").is_some(),
+            "the intro offers adding the first company"
+        );
+        assert!(
+            drawn(&mut visual, "welcome-try-demo").is_some(),
+            "the intro offers the demo data action"
+        );
+        assert!(
+            drawn(&mut visual, "welcome-open-xml").is_some(),
+            "a ready XML can still be opened from the intro"
+        );
+        assert!(
+            drawn(&mut visual, "new-company").is_none(),
+            "the regular workspace is not drawn behind the intro"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_demo_action_creates_sample_data_and_starts_loading(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(empty_workspace(), sync(false), window, cx)
+        });
+
+        window
+            .update(cx, |root, window, cx| {
+                root.create_demo_company(window, cx);
+                let groups = root.workspace.groups();
+                assert_eq!(groups.len(), 1, "one demo company was saved");
+                let company = &groups[0].company;
+                assert_eq!(company.name, "Công ty Demo");
+                assert_eq!(company.settings.invoices.account.username, "demo");
+                assert_eq!(company.settings.documents.account.username, "demo");
+                assert_eq!(company.settings.tax_code, "0101248141");
+                assert!(
+                    root.open_panels.contains_key(&WorkspaceTab::new(
+                        company.id.clone(),
+                        company.name.clone(),
+                        CompanyItemKind::Invoices(InvoiceSide::Sold),
+                    )),
+                    "the demo opens on a populated-invoice list"
+                );
+                assert!(!root.log.is_empty(), "sample reads were started");
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |root, _, _| {
+                assert!(
+                    root.log
+                        .iter()
+                        .any(|entry| entry.kind == CompanyItemKind::Invoices(InvoiceSide::Sold))
+                );
+                assert!(
+                    root.log
+                        .iter()
+                        .any(|entry| entry.kind == CompanyItemKind::Invoices(InvoiceSide::Purchase))
+                );
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]

@@ -15,7 +15,7 @@ use crate::domain::{
 };
 
 use super::files::FileStore;
-use super::gdt::{GdtClient, is_auth_error, xml_missing};
+use super::gdt::{GdtClient, GdtSource, is_auth_error, xml_missing};
 use super::mock;
 use super::sqlite::{InvoiceFile, PendingDetail, SqliteRepository};
 
@@ -43,13 +43,21 @@ impl GdtInvoiceSync {
         }
     }
 
+    /// The invoice sources this company's settings ask for.
+    fn sources(settings: &InvoiceSettings) -> Vec<GdtSource> {
+        let mut sources = Vec::new();
+        if settings.e_invoice {
+            sources.push(GdtSource::Query);
+        }
+        if settings.pos_invoice {
+            sources.push(GdtSource::ScoQuery);
+        }
+        sources
+    }
+
     /// The sides this company's settings ask for.
-    ///
-    /// shortcut: cash-register (POS) invoices need the old app's Chrome
-    /// extension, so only e-invoices are read; add that bridge if users read
-    /// POS invoices.
     fn sides(settings: &InvoiceSettings) -> Vec<InvoiceSide> {
-        if !settings.e_invoice {
+        if !settings.e_invoice && !settings.pos_invoice {
             return Vec::new();
         }
         let mut sides = Vec::new();
@@ -127,15 +135,26 @@ impl InvoiceSync for GdtInvoiceSync {
             .clip_to(now.date())
             .expect("the range starts before today");
 
-        let read = |progress: &FetchProgress| self.read(company, side, range, demo, progress, stop);
-        let invoices = match read(progress) {
-            // A session can expire mid-read; one fresh login is enough to finish.
-            Err(error) if !demo && is_auth_error(&error.0) => {
-                self.forget_token();
-                read(progress)?
-            }
-            other => other?,
-        };
+        let sources = Self::sources(settings);
+        if sources.is_empty() {
+            return Err(RepositoryError(
+                "Chưa chọn nguồn hóa đơn cần tải".into(),
+            ));
+        }
+        let mut invoices = 0;
+        for source in sources {
+            let read = |progress: &FetchProgress| {
+                self.read(company, side, range, source, demo, progress, stop)
+            };
+            invoices += match read(progress) {
+                // A session can expire mid-read; one fresh login is enough to finish.
+                Err(error) if !demo && is_auth_error(&error.0) => {
+                    self.forget_token();
+                    read(progress)?
+                }
+                other => other?,
+            };
+        }
         self.repository
             .record_coverage(&company.id, side, range, now)?;
         Ok(RangeFetch {
@@ -193,13 +212,14 @@ impl InvoiceSync for GdtInvoiceSync {
             }
             // The JSON detail is the cache the table and the detail view read;
             // without it the XML has nothing to fall back to either.
+            let source = GdtSource::of_symbol(&invoice.symbol);
             let detail = match self.repository.detail_json(&invoice.invoice_id)? {
                 Some(detail) => detail,
                 None => {
                     let mut result = if demo {
                         Ok(mock::detail(&invoice.invoice_id))
                     } else {
-                        self.client.detail(&token, &invoice)
+                        self.client.detail(&token, source, &invoice)
                     };
                     // A session can expire mid-pass; one fresh login is enough.
                     if let Err(error) = &result
@@ -208,7 +228,7 @@ impl InvoiceSync for GdtInvoiceSync {
                     {
                         self.forget_token();
                         token = self.token(username, &account.password)?;
-                        result = self.client.detail(&token, &invoice);
+                        result = self.client.detail(&token, source, &invoice);
                     }
                     match result {
                         Ok(detail) => {
@@ -232,7 +252,7 @@ impl InvoiceSync for GdtInvoiceSync {
             let (kind, bytes) = if demo {
                 ("xml", mock::xml(&invoice.invoice_id))
             } else {
-                match self.client.export_xml(&token, &invoice) {
+                match self.client.export_xml(&token, source, &invoice) {
                     Ok(xml) => ("xml", xml),
                     Err(error) if xml_missing(&error.0) => ("json", detail.into_bytes()),
                     Err(error) if is_auth_error(&error.0) => {
@@ -299,11 +319,12 @@ impl InvoiceSync for GdtInvoiceSync {
             issued_on: invoice.issued_on,
             has_detail: true,
         };
+        let source = GdtSource::of_symbol(&row.symbol);
         let fetch = |token: &str| {
             if demo {
                 Ok(mock::detail(&invoice.id))
             } else {
-                self.client.detail(token, &row)
+                self.client.detail(token, source, &row)
             }
         };
         let token = if demo {
@@ -358,6 +379,7 @@ impl GdtInvoiceSync {
         company: &Company,
         side: InvoiceSide,
         range: DateRange,
+        source: GdtSource,
         demo: bool,
         progress: &FetchProgress,
         stop: &AtomicBool,
@@ -374,11 +396,21 @@ impl GdtInvoiceSync {
         // The demo account reads generated rows instead of the portal, then
         // everything after this point is the same code.
         let rows = if demo {
-            mock::invoices(&company.id, side, range, progress, stop)
+            if source == GdtSource::Query {
+                mock::invoices(&company.id, side, range, progress, stop)
+            } else {
+                Vec::new()
+            }
         } else {
-            self.client
-                .invoices(&token, &company.id, side, range, progress, stop)
-                .map_err(|error| RepositoryError(error.0))?
+            let mut rows = Vec::new();
+            for chunk in source.ranges(range) {
+                rows.extend(
+                    self.client
+                        .invoices(&token, &company.id, side, chunk, source, progress, stop)
+                        .map_err(|error| RepositoryError(error.0))?,
+                );
+            }
+            rows
         };
         self.repository.upsert_invoices(&company.id, &rows)
     }
@@ -450,6 +482,42 @@ mod tests {
             .unwrap()
             .and_hms_opt(hour, 0, 0)
             .unwrap()
+    }
+
+    #[test]
+    fn settings_choose_sources_and_sides() {
+        use super::GdtInvoiceSync;
+        use crate::domain::{InvoiceSide, InvoiceSync as InvoiceSettings};
+        use crate::infrastructure::gdt::GdtSource;
+
+        let defaults = InvoiceSettings::default();
+        assert_eq!(
+            GdtInvoiceSync::sources(&defaults),
+            vec![GdtSource::Query, GdtSource::ScoQuery],
+            "both invoice sources are downloaded by default"
+        );
+        assert_eq!(
+            GdtInvoiceSync::sides(&defaults),
+            InvoiceSide::ALL.to_vec()
+        );
+
+        let mut only_pos = defaults.clone();
+        only_pos.e_invoice = false;
+        assert_eq!(
+            GdtInvoiceSync::sources(&only_pos),
+            vec![GdtSource::ScoQuery]
+        );
+        assert_eq!(GdtInvoiceSync::sides(&only_pos), InvoiceSide::ALL.to_vec());
+
+        let mut only_e = defaults.clone();
+        only_e.pos_invoice = false;
+        assert_eq!(GdtInvoiceSync::sources(&only_e), vec![GdtSource::Query]);
+
+        let mut none = defaults;
+        none.e_invoice = false;
+        none.pos_invoice = false;
+        assert!(GdtInvoiceSync::sources(&none).is_empty());
+        assert!(GdtInvoiceSync::sides(&none).is_empty());
     }
 
     #[test]
