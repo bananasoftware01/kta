@@ -14,6 +14,7 @@ use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -1099,7 +1100,6 @@ impl DataViewPanel {
         let folder_panel = panel.clone();
         let import_panel = panel.clone();
         let pdf_panel = panel.clone();
-        let side = self.target.item_kind.side();
         let pdfing = self.pdfing;
         let invoices = self.is_invoices();
         Button::new("data-view-more")
@@ -1144,12 +1144,22 @@ impl DataViewPanel {
                 menu.item(
                     PopupMenuItem::new("Mở thư mục kỳ này").on_click(move |_, _, cx| {
                         folder_panel.update(cx, |panel, _| {
-                            let Some(side) = side else { return };
-                            let folder = crate::domain::range_folder(
-                                &panel.target.company_id,
-                                side,
-                                panel.filter.period.range,
-                            );
+                            let range = panel.filter.period.range;
+                            let folder = match panel.target.item_kind {
+                                CompanyItemKind::Invoices(side) => {
+                                    crate::domain::range_folder(
+                                        &panel.target.company_id,
+                                        side,
+                                        range,
+                                    )
+                                }
+                                CompanyItemKind::Documents => {
+                                    crate::domain::document_range_folder(
+                                        &panel.target.company_id,
+                                        range,
+                                    )
+                                }
+                            };
                             crate::ui::reveal::open_folder(&panel.target.company_id, &folder);
                         })
                     }),
@@ -1428,6 +1438,9 @@ impl Panel for DataViewPanel {
         };
         let panel = cx.entity();
         let close_panel = panel.clone();
+        let full_title = self.target.title();
+        let company = self.target.company_name.clone();
+        let kind = self.target.item_kind.to_string();
         // The progress rides in the title, so a tab you are not looking at still
         // says it is working, and the title is also what the tab bar draws (a
         // `tab_name` string would replace this element and lose the menu).
@@ -1435,12 +1448,36 @@ impl Panel for DataViewPanel {
             h_flex()
                 .gap_1p5()
                 .items_center()
+                .min_w_0()
                 .child(Icon::new(icon).small().text_color(theme.primary))
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(self.target.title()),
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .child({
+                            let tooltip = full_title.clone();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "tab-title-{:?}",
+                                    cx.entity_id()
+                                )))
+                                .min_w_0()
+                                .max_w(px(140.))
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                })
+                                .child(company)
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!(" · {kind}")),
+                        ),
                 )
                 .children(
                     self.running_progress()

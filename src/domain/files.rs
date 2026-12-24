@@ -133,6 +133,22 @@ pub fn range_folder(company_id: &str, side: InvoiceSide, range: DateRange) -> St
     }
 }
 
+/// The declarations folder for a whole range: the month when the range sits
+/// inside one, otherwise the declarations root, which is where its months live.
+pub fn document_range_folder(company_id: &str, range: DateRange) -> String {
+    let month_start = |date: NaiveDate| date.with_day(1).unwrap_or(date);
+    if month_start(range.from) == month_start(range.to) {
+        format!(
+            "{}/chungtu/{:04}/{:02}",
+            part(company_id),
+            range.from.year(),
+            range.from.month()
+        )
+    } else {
+        format!("{}/chungtu", part(company_id))
+    }
+}
+
 /// Another kind of file for the same invoice: `…/08/xml/x.xml` → `…/08/pdf/x.pdf`.
 ///
 /// A path from the older layout (`…/08/x.xml`, no kind folder) still resolves:
@@ -155,7 +171,9 @@ pub fn sibling_path(path: &str, kind: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{invoice_file_path, invoice_folder, range_folder, sibling_path};
+    use super::{
+        document_range_folder, invoice_file_path, invoice_folder, range_folder, sibling_path,
+    };
     use crate::domain::{DateRange, InvoiceSide};
     use chrono::NaiveDate;
 
@@ -234,5 +252,13 @@ mod tests {
         );
         let quarter = DateRange::new(date(1), NaiveDate::from_ymd_opt(2026, 10, 31).unwrap());
         assert_eq!(range_folder("c1", InvoiceSide::Sold, quarter), "c1/sold");
+    }
+
+    #[test]
+    fn a_document_range_opens_its_month_or_the_declarations_root() {
+        let month = DateRange::new(date(1), date(31));
+        assert_eq!(document_range_folder("c1", month), "c1/chungtu/2026/08");
+        let quarter = DateRange::new(date(1), NaiveDate::from_ymd_opt(2026, 10, 31).unwrap());
+        assert_eq!(document_range_folder("c1", quarter), "c1/chungtu");
     }
 }

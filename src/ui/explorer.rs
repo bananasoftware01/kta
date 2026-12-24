@@ -6,6 +6,7 @@ use gpui_kit::base::{TreeItem, TreeState, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent, TitleStyle};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::Tree;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::*;
@@ -283,8 +284,15 @@ impl Render for ExplorerPanel {
                                 .pl(px(6. + 16. * depth as f32))
                                 .child(chevron)
                                 .child(icon)
-                                .child(
+                                .child({
+                                    let full_label = entry.item().label.to_string();
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "tree-label-{}",
+                                            entry.item().id
+                                        )))
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_sm()
                                         .text_color(if selected || depth == 0 {
                                             theme.foreground
@@ -297,13 +305,16 @@ impl Render for ExplorerPanel {
                                             FontWeight::NORMAL
                                         })
                                         .truncate()
-                                        .child(entry.item().label.clone()),
-                                )
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(full_label.clone()).build(window, cx)
+                                        })
+                                        .child(entry.item().label.clone())
+                                })
                                 .when_some(company, |row, company| {
                                     let panel = panel.clone();
                                     let label = format!("Sửa thông tin {}", company.name);
                                     let company_clicked = company.clone();
-                                    row.child(div().flex_1()).child(
+                                    row.child(
                                     Button::new(format!("edit-company-{}", company.id))
                                         .xsmall()
                                         .with_variant(ButtonVariant::Ghost)

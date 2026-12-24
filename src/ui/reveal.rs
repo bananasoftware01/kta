@@ -160,6 +160,7 @@ pub fn reveal_path(path: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
+        let path = native_path(path);
         let _ = std::process::Command::new("explorer.exe")
             .arg(format!("/select,{}", path.display()))
             .spawn();
@@ -174,6 +175,7 @@ pub fn reveal_path(path: &Path) {
 
 #[cfg(target_os = "windows")]
 fn open_windows(path: &Path) {
+    let path = native_path(path);
     if path.is_dir() {
         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
     } else {
@@ -184,6 +186,13 @@ fn open_windows(path: &Path) {
             .arg(path)
             .spawn();
     }
+}
+
+/// Store paths use `/`; Explorer.exe can misread mixed separators and fall back
+/// to the user's Documents folder, so hand Windows a native-separator path.
+#[cfg(target_os = "windows")]
+fn native_path(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().replace('/', "\\"))
 }
 
 fn sibling(invoice: &Invoice, kind: &str) -> Option<PathBuf> {

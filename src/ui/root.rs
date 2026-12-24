@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::application::{
     CaptchaChallenge, DocumentSync as DocumentSyncPort, ExcelExport, ExportSheet, FetchProgress,
@@ -109,9 +109,15 @@ pub struct Root {
     sync_error: Option<String>,
     /// Stop flags of the reads in flight, so the user can cancel one.
     stops: HashMap<Job, Arc<AtomicBool>>,
-    /// Ranges waiting behind the read in flight, across every company and book,
-    /// in the order they were asked for, with the log line that announced them.
-    queue: VecDeque<(Job, DateRange, u64)>,
+    /// Ranges waiting behind a read in flight, per company (different
+    /// companies run in parallel), in the order they were asked for.
+    queue: HashMap<String, VecDeque<QueuedRead>>,
+    /// The range each running list read is working on, so pressing its download
+    /// button again does not queue the same work a second time.
+    active_ranges: HashMap<Job, DateRange>,
+    /// Detail passes asked for while that company still has list reads running
+    /// or queued; they start once the company's list queue is empty.
+    pending_details: HashMap<String, Vec<PendingDetailPass>>,
     /// The log line of each book's detail pass.
     detail_logs: HashMap<Job, u64>,
     /// What has been asked for, newest first, mirrored into the bottom dock.
@@ -183,6 +189,42 @@ struct DocumentDetail {
 
 /// How many log lines the dock keeps; older ones fall off the end.
 const LOG_LINES: usize = 200;
+
+/// Cooldown before a list read stopped by repeated 429s is tried again.
+#[cfg(test)]
+const RATE_LIMIT_RETRY_DELAY: Duration = Duration::from_secs(1);
+#[cfg(not(test))]
+const RATE_LIMIT_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// One range waiting in its company's queue, with the log line that announced
+/// it and the earliest time a rate-limited retry may start.
+#[derive(Clone, Debug)]
+struct QueuedRead {
+    job: Job,
+    range: DateRange,
+    log_id: u64,
+    ready_at: Instant,
+}
+
+impl QueuedRead {
+    fn now(job: Job, range: DateRange, log_id: u64) -> Self {
+        Self {
+            job,
+            range,
+            log_id,
+            ready_at: Instant::now(),
+        }
+    }
+
+    fn delayed(job: Job, range: DateRange, log_id: u64, delay: Duration) -> Self {
+        Self {
+            job,
+            range,
+            log_id,
+            ready_at: Instant::now() + delay,
+        }
+    }
+}
 
 /// A shortcut as the user's platform writes it: `⌘K` on macOS, `Ctrl+K` on
 /// Windows/Linux.
@@ -292,6 +334,15 @@ fn pdf_note_for(kind: PdfPassKind, done: usize, total: usize) -> String {
 
 /// What runs when a detail pass ends cleanly: the export that waited for it.
 type AfterDetails = Box<dyn FnOnce(&mut Root, &mut Context<Root>)>;
+
+/// A detail pass waiting for queued list reads to finish first.
+type PendingDetailPass = (
+    Company,
+    InvoiceSide,
+    DateRange,
+    Option<String>,
+    Option<AfterDetails>,
+);
 
 /// One tab of one company: the unit a read, a queue and a log line belong to.
 /// It is either one invoice book or the submitted declarations ("Chứng từ").
@@ -414,7 +465,9 @@ impl Root {
             save_error: None,
             sync_error: None,
             stops: HashMap::new(),
-            queue: VecDeque::new(),
+            queue: HashMap::new(),
+            active_ranges: HashMap::new(),
+            pending_details: HashMap::new(),
             detail_logs: HashMap::new(),
             log: Vec::new(),
             log_panel,
@@ -691,12 +744,9 @@ impl Root {
         }
     }
 
-    /// Asks for one book of `range` to be read: now if nothing else is reading,
-    /// otherwise queued behind whatever is reading, even in another company.
-    ///
-    /// One list read runs at a time across the whole app, so clicking download
-    /// for several companies cannot fire parallel requests at the rate-limited
-    /// portal. Each click keeps its place in the shared queue.
+    /// Asks for one book of `range` to be read: now if its company is idle,
+    /// otherwise queued behind that company's running read. Different companies
+    /// run in parallel.
     fn fetch_range(
         &mut self,
         company: Company,
@@ -718,13 +768,26 @@ impl Root {
             return;
         };
 
-        if !self.reading.borrow().is_empty() {
-            let already_queued = self
-                .queue
+        if self.active_ranges.get(&job).is_some_and(|running| *running == range) {
+            return;
+        }
+        let company_busy = self
+            .queue
+            .get(&company.id)
+            .is_some_and(|queue| !queue.is_empty())
+            || self
+                .reading
+                .borrow()
                 .iter()
-                .any(|(queued_job, queued_range, _)| queued_job == &job && *queued_range == range);
+                .any(|running| running.company_id == company.id && running.kind.side().is_some());
+        if company_busy {
+            let already_queued = self.queue.get(&company.id).is_some_and(|queue| {
+                queue
+                    .iter()
+                    .any(|entry| entry.job == job && entry.range == range)
+            });
             if !already_queued {
-                let behind = self.queue.len();
+                let behind = self.queue.get(&company.id).map_or(0, VecDeque::len);
                 let note = if behind == 0 {
                     "chờ khoảng đang tải".to_string()
                 } else {
@@ -734,7 +797,10 @@ impl Root {
                     self.log_entry(&company, side, range, LogState::Queued, note, cx),
                     cx,
                 );
-                self.queue.push_back((job.clone(), range, log_id));
+                self.queue
+                    .entry(company.id.clone())
+                    .or_default()
+                    .push_back(QueuedRead::now(job.clone(), range, log_id));
             }
             let waiting = self.queued_for(&job);
             self.set_queued(&job, waiting, cx);
@@ -744,12 +810,11 @@ impl Root {
         self.start_read(company, side, range, cx);
     }
 
-    /// How many ranges of one book are waiting in the shared queue.
+    /// How many ranges of one book are waiting in its company's queue.
     fn queued_for(&self, job: &Job) -> usize {
-        self.queue
-            .iter()
-            .filter(|(queued_job, _, _)| queued_job == job)
-            .count()
+        self.queue.get(&job.company_id).map_or(0, |queue| {
+            queue.iter().filter(|entry| entry.job == *job).count()
+        })
     }
 
     /// A log line for one book and range, with the note filled in separately.
@@ -791,8 +856,20 @@ impl Root {
         range: DateRange,
         cx: &mut Context<Self>,
     ) {
+        self.start_read_with_log(company, side, range, None, cx);
+    }
+
+    fn start_read_with_log(
+        &mut self,
+        company: Company,
+        side: InvoiceSide,
+        range: DateRange,
+        reuse_log_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let job = Job::new(company.id.clone(), side);
         self.reading.borrow_mut().insert(job.clone());
+        self.active_ranges.insert(job.clone(), range);
         let guard = PresenceGuard {
             set: self.reading.clone(),
             job: job.clone(),
@@ -807,10 +884,16 @@ impl Root {
         let finished = Arc::new(AtomicBool::new(false));
         // Set when any chunk failed, so the phase can keep its message on screen.
         let any_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let log_id = self.push_log(
-            self.log_entry(&company, side, range, LogState::Running, String::new(), cx),
-            cx,
-        );
+        let log_id = match reuse_log_id {
+            Some(log_id) => {
+                self.update_log(log_id, LogState::Running, "đang tải".into(), None, cx);
+                log_id
+            }
+            None => self.push_log(
+                self.log_entry(&company, side, range, LogState::Running, String::new(), cx),
+                cx,
+            ),
+        };
         self.set_queued(&job, 0, cx);
 
         // The read is on another thread; these counters are how it says it is
@@ -852,6 +935,7 @@ impl Root {
             let stop = stop.clone();
             // The failure's own words, for the queue line the user reads later.
             let mut failure: Option<String> = None;
+            let mut rate_limited = false;
             for (done, chunk) in chunks.iter().copied().enumerate() {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -889,6 +973,12 @@ impl Root {
                 let failed = result.is_err();
                 if failed {
                     any_failed.store(true, Ordering::Relaxed);
+                    rate_limited = result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| {
+                            crate::infrastructure::is_rate_limit_error(&error.0)
+                        });
                 }
                 let message = root
                     .update(cx, |root, cx| {
@@ -909,11 +999,40 @@ impl Root {
             let invoices = progress.invoices();
             root.update(cx, |root, cx| {
                 root.stops.remove(&job);
+                root.active_ranges.remove(&job);
                 if cancelled {
                     root.progress.remove(&job);
                     root.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);
                     root.set_fetch_state(&job, FetchState::Idle, cx);
                     root.refresh_invoice_panel(&company.id, cx);
+                    root.start_next(&job, cx);
+                    return;
+                }
+                if failed && rate_limited {
+                    // The portal kept rate-limiting this read: stop for a while
+                    // and put the same range back at the back of this company's
+                    // queue instead of marking it failed.
+                    root.progress.remove(&job);
+                    root.set_fetch_state(&job, FetchState::Idle, cx);
+                    root.queue
+                        .entry(company.id.clone())
+                        .or_default()
+                        .push_back(QueuedRead::delayed(
+                            job.clone(),
+                            range,
+                            log_id,
+                            RATE_LIMIT_RETRY_DELAY,
+                        ));
+                    root.update_log(
+                        log_id,
+                        LogState::Queued,
+                        "429 · đã đưa lại vào hàng chờ".into(),
+                        None,
+                        cx,
+                    );
+                    root.refresh_invoice_panel(&company.id, cx);
+                    root.refresh_explorer(Some(&company.id), cx);
+                    root.set_queued(&job, root.queued_for(&job), cx);
                     root.start_next(&job, cx);
                     return;
                 }
@@ -984,6 +1103,46 @@ impl Root {
             }
             return;
         }
+        // List reads come first within this company: while one of its list
+        // reads is queued or running, hold details back and start them once the
+        // company's list queue drains. Other companies run independently.
+        let list_busy = self
+            .queue
+            .get(&company.id)
+            .is_some_and(|queue| !queue.is_empty())
+            || self
+                .reading
+                .borrow()
+                .iter()
+                .any(|running| {
+                    running != &job
+                        && running.company_id == company.id
+                        && running.kind.side().is_some()
+                });
+        if list_busy {
+            let pending = self
+                .pending_details
+                .entry(company.id.clone())
+                .or_default();
+            pending.retain(|(queued_company, queued_side, ..)| {
+                !(queued_company.id == company.id && *queued_side == side)
+            });
+            pending.push((company, side, range, only, then));
+            return;
+        }
+        self.start_detail_pass_now(company, side, range, only, then, cx);
+    }
+
+    fn start_detail_pass_now(
+        &mut self,
+        company: Company,
+        side: InvoiceSide,
+        range: DateRange,
+        only: Option<String>,
+        then: Option<AfterDetails>,
+        cx: &mut Context<Self>,
+    ) {
+        let job = Job::new(company.id.clone(), side);
         self.detailing.borrow_mut().insert(job.clone());
         let guard = PresenceGuard {
             set: self.detailing.clone(),
@@ -1710,8 +1869,14 @@ impl Root {
 
     /// Drops one queued range without touching what is running.
     fn drop_queued(&mut self, job: &Job, log_id: u64, cx: &mut Context<Self>) {
-        self.queue
-            .retain(|(queued_job, _, id)| queued_job != job || *id != log_id);
+        let mut empty = false;
+        if let Some(queue) = self.queue.get_mut(&job.company_id) {
+            queue.retain(|entry| !(entry.job == *job && entry.log_id == log_id));
+            empty = queue.is_empty();
+        }
+        if empty {
+            self.queue.remove(&job.company_id);
+        }
         let waiting = self.queued_for(job);
         self.set_queued(job, waiting, cx);
         self.update_log(log_id, LogState::Cancelled, "đã bỏ".into(), None, cx);
@@ -1724,15 +1889,49 @@ impl Root {
         self.repaint_tab_titles(cx);
     }
 
-    /// Starts the next queued range in the shared queue, if any. Called when a
-    /// read ends, whatever the outcome.
-    fn start_next(&mut self, _finished: &Job, cx: &mut Context<Self>) {
-        while let Some((job, range, log_id)) = self.queue.pop_front() {
-            let waiting = self.queued_for(&job);
-            self.set_queued(&job, waiting, cx);
-            let Some(company) = self.workspace.company(&job.company_id).cloned() else {
+    /// Starts the next queued range for the finished read's company, if any.
+    /// The queued line is reused as the running one. A rate-limited entry waits
+    /// for its cooldown, then this runs again from a timer.
+    fn start_next(&mut self, finished: &Job, cx: &mut Context<Self>) {
+        if self.reading.borrow().iter().any(|job| {
+            job != finished && job.company_id == finished.company_id && job.kind.side().is_some()
+        }) {
+            return;
+        }
+        let company_id = finished.company_id.clone();
+        loop {
+            let Some(front) = self
+                .queue
+                .get(&company_id)
+                .and_then(|queue| queue.front().cloned())
+            else {
+                self.queue.remove(&company_id);
+                break;
+            };
+            let wait = front.ready_at.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                let finished = finished.clone();
+                cx.spawn(async move |root, cx| {
+                    cx.background_executor().timer(wait).await;
+                    root.update(cx, |root, cx| root.start_next(&finished, cx))
+                        .ok();
+                })
+                .detach();
+                return;
+            }
+            let entry = self
+                .queue
+                .get_mut(&company_id)
+                .and_then(VecDeque::pop_front)
+                .expect("the front entry was just read");
+            if self.queue.get(&company_id).is_some_and(VecDeque::is_empty) {
+                self.queue.remove(&company_id);
+            }
+            let waiting = self.queued_for(&entry.job);
+            self.set_queued(&entry.job, waiting, cx);
+            let Some(company) = self.workspace.company(&company_id).cloned() else {
                 self.update_log(
-                    log_id,
+                    entry.log_id,
                     LogState::Cancelled,
                     "công ty đã bị xóa".into(),
                     None,
@@ -1740,14 +1939,20 @@ impl Root {
                 );
                 continue;
             };
-            let Some(side) = job.kind.side() else {
-                self.update_log(log_id, LogState::Cancelled, "đã bỏ".into(), None, cx);
+            let Some(side) = entry.job.kind.side() else {
+                self.update_log(entry.log_id, LogState::Cancelled, "đã bỏ".into(), None, cx);
                 continue;
             };
-            // The queued line becomes the running one.
-            self.update_log(log_id, LogState::Queued, String::new(), None, cx);
-            self.start_read(company, side, range, cx);
+            self.start_read_with_log(company, side, entry.range, Some(entry.log_id), cx);
             return;
+        }
+        // No list reads left for this company: run its deferred detail passes.
+        let pending = self
+            .pending_details
+            .remove(&company_id)
+            .unwrap_or_default();
+        for (company, side, range, only, then) in pending {
+            self.start_detail_pass_now(company, side, range, only, then, cx);
         }
     }
 
@@ -1755,6 +1960,7 @@ impl Root {
     /// and its detail pass. Days already written stay; a partly read month is
     /// simply not recorded, so it still looks unread.
     fn cancel_read(&mut self, job: &Job, cx: &mut Context<Self>) {
+        self.active_ranges.remove(job);
         if let Some(stop) = self.stops.get(job) {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1768,14 +1974,26 @@ impl Root {
             self.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);
         }
         let mut queued = Vec::new();
-        self.queue.retain(|(queued_job, _, log_id)| {
-            if queued_job == job {
-                queued.push(*log_id);
-                false
-            } else {
-                true
-            }
-        });
+        let mut empty = false;
+        if let Some(queue) = self.queue.get_mut(&job.company_id) {
+            queue.retain(|entry| {
+                if entry.job == *job {
+                    queued.push(entry.log_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            empty = queue.is_empty();
+        }
+        if empty {
+            self.queue.remove(&job.company_id);
+        }
+        if let Some(pending) = self.pending_details.get_mut(&job.company_id) {
+            pending.retain(|(company, side, ..)| {
+                !(company.id == job.company_id && Some(*side) == job.kind.side())
+            });
+        }
         for log_id in queued {
             self.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);
         }
@@ -6713,6 +6931,97 @@ mod tests {
             .unwrap();
     }
 
+    /// Queued list reads of one company finish before its detail passes start.
+    #[gpui_kit::test]
+    fn queued_list_reads_run_before_invoice_details(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        struct OrderSync(Arc<std::sync::Mutex<Vec<String>>>);
+        impl InvoiceSync for OrderSync {
+            fn fetch(
+                &self,
+                company: &Company,
+                _: InvoiceSide,
+                range: DateRange,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<RangeFetch> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push(format!("list:{}:{}", company.id, range.from.day()));
+                Ok(RangeFetch {
+                    rows: 1,
+                    at: NaiveDate::from_ymd_opt(2025, 3, 5)
+                        .unwrap()
+                        .and_hms_opt(9, 0, 0)
+                        .unwrap(),
+                })
+            }
+            fn fetch_details(
+                &self,
+                company: &Company,
+                _: InvoiceSide,
+                _: DateRange,
+                _: Option<&str>,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<usize> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push(format!("detail:{}", company.id));
+                Ok(0)
+            }
+            fn due(&self, _: &Company, _: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>> {
+                Ok(Vec::new())
+            }
+        }
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sync: Arc<dyn InvoiceSync + Send + Sync> = Arc::new(OrderSync(events.clone()));
+        let window = cx.add_window(move |window, cx| {
+            Root::new(
+                workspace(TestRepo::new(Vec::new())),
+                sync,
+                window,
+                cx,
+            )
+        });
+        let june = DateRange::new(
+            NaiveDate::from_ymd_opt(2024, 6, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 6, 30).unwrap(),
+        );
+        let july = DateRange::new(
+            NaiveDate::from_ymd_opt(2024, 7, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 7, 31).unwrap(),
+        );
+        window
+            .update(cx, |root, _, cx| {
+                let company = root.workspace.company("c1").cloned().expect("company");
+                root.fetch_range(company.clone(), InvoiceSide::Purchase, june, cx);
+                root.fetch_range(company, InvoiceSide::Purchase, july, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let events = events.lock().expect("lock").clone();
+        let last_list = events
+            .iter()
+            .rposition(|event| event.starts_with("list:"))
+            .expect("both list reads ran");
+        let first_detail = events
+            .iter()
+            .position(|event| event.starts_with("detail:"))
+            .expect("details ran after the lists");
+        assert_eq!(
+            events.iter().filter(|event| event.starts_with("list:")).count(),
+            2
+        );
+        assert!(
+            last_list < first_detail,
+            "both list reads must run before any detail pass: {events:?}"
+        );
+    }
+
     /// A click that lands while the company is reading is queued, not dropped.
     #[gpui_kit::test]
     fn a_range_asked_for_during_a_read_is_queued_and_then_run(cx: &mut TestAppContext) {
@@ -6785,10 +7094,57 @@ mod tests {
             .unwrap();
     }
 
-    /// Reads in different companies share one queue: the second waits for the
-    /// first to finish instead of hitting the portal at the same time.
+    /// Pressing download again for the same book and range while that range is
+    /// already running must not queue a second identical read.
     #[gpui_kit::test]
-    fn a_read_in_another_company_waits_in_the_same_queue(cx: &mut TestAppContext) {
+    fn pressing_download_twice_for_the_running_range_queues_it_once(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let sync = Arc::new(RecordingSync::default());
+        let sync_for_root = sync.clone();
+        let window = cx.add_window(move |window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync_for_root,
+                window,
+                cx,
+            )
+        });
+        let july = DateRange::new(
+            NaiveDate::from_ymd_opt(2024, 7, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 7, 31).unwrap(),
+        );
+
+        window
+            .update(cx, |root, _, cx| {
+                let company = root.workspace.company("c1").cloned().expect("company");
+                root.fetch_range(company.clone(), InvoiceSide::Purchase, july, cx);
+                let job = Job::new("c1", InvoiceSide::Purchase);
+                assert!(
+                    root.reading.borrow().contains(&job),
+                    "the first click starts the read"
+                );
+                root.fetch_range(company, InvoiceSide::Purchase, july, cx);
+                assert_eq!(
+                    root.queued_for(&job),
+                    0,
+                    "the second click is dropped, not queued"
+                );
+                assert_eq!(root.log.len(), 1, "only one queue line was added");
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            sync.ranges.lock().expect("lock").as_slice(),
+            &[july],
+            "the same range was read only once"
+        );
+    }
+
+    /// Different companies can read in parallel; only another request for the
+    /// same company waits in that company's queue.
+    #[gpui_kit::test]
+    fn another_company_reads_in_parallel_while_the_same_company_queues(cx: &mut TestAppContext) {
         cx.skip_drawing();
         struct TwoCompanies;
         impl CompanyRepository for TwoCompanies {
@@ -6802,15 +7158,13 @@ mod tests {
                 Ok(())
             }
         }
-        let sync = Arc::new(RecordingSync::default());
-        let sync_for_root = sync.clone();
         let window = cx.add_window(move |window, cx| {
             let workspace = Workspace::new(
                 Box::new(TwoCompanies),
                 Box::new(TestRepo::new(Vec::new())),
                 Box::new(TestRepo::new(Vec::new())),
             );
-            Root::new(workspace, sync_for_root, window, cx)
+            Root::new(workspace, sync(false), window, cx)
         });
         let july = DateRange::new(
             NaiveDate::from_ymd_opt(2024, 7, 1).unwrap(),
@@ -6821,45 +7175,122 @@ mod tests {
             .update(cx, |root, _, cx| {
                 let first = root.workspace.company("c1").cloned().expect("first");
                 let second = root.workspace.company("c2").cloned().expect("second");
-                // Company c1's read is in flight; c2 asks for a range.
-                root.reading
-                    .borrow_mut()
-                    .insert(Job::new(first.id.clone(), InvoiceSide::Purchase));
+                let first_job = Job::new("c1", InvoiceSide::Purchase);
+                root.reading.borrow_mut().insert(first_job.clone());
+                root.active_ranges.insert(first_job.clone(), july);
+                // Another company starts immediately, in parallel.
                 root.fetch_range(second, InvoiceSide::Purchase, july, cx);
-
-                assert_eq!(root.queue.len(), 1, "c2 waits in the shared queue");
-                assert_eq!(root.queued_for(&Job::new("c2", InvoiceSide::Purchase)), 1);
+                assert!(
+                    root.reading
+                        .borrow()
+                        .contains(&Job::new("c2", InvoiceSide::Purchase)),
+                    "c2 did not wait for c1"
+                );
+                assert_eq!(root.queued_for(&Job::new("c2", InvoiceSide::Purchase)), 0);
+                // The same company's other book waits in that company's queue.
+                root.fetch_range(first, InvoiceSide::Sold, july, cx);
+                assert_eq!(root.queued_for(&Job::new("c1", InvoiceSide::Sold)), 1);
                 assert!(
                     !root
                         .reading
                         .borrow()
-                        .contains(&Job::new("c2", InvoiceSide::Purchase)),
-                    "c2 did not start while c1 was reading"
+                        .contains(&Job::new("c1", InvoiceSide::Sold)),
+                    "c1's other book queued"
                 );
             })
             .unwrap();
         cx.run_until_parked();
-        assert!(sync.ranges.lock().expect("lock").is_empty());
 
         window
             .update(cx, |root, _, cx| {
-                root.reading
-                    .borrow_mut()
-                    .remove(&Job::new("c1", InvoiceSide::Purchase));
-                root.start_next(&Job::new("c1", InvoiceSide::Purchase), cx);
+                let first_job = Job::new("c1", InvoiceSide::Purchase);
+                assert!(
+                    root.reading.borrow().contains(&first_job),
+                    "c2 finished while c1's simulated read is still in flight"
+                );
+                root.reading.borrow_mut().remove(&first_job);
+                root.start_next(&first_job, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |root, _, _| {
+                assert!(root.reading.borrow().is_empty(), "the queue is empty");
+                assert!(root.queue.is_empty());
+            })
+            .unwrap();
+    }
+
+    /// A list read that keeps getting 429 stops and goes back to its company's
+    /// queue for a later retry instead of being marked failed for good.
+    #[gpui_kit::test]
+    fn a_rate_limited_list_read_is_requeued_instead_of_failing(cx: &mut TestAppContext) {
+        use std::collections::VecDeque;
+        use std::time::Instant;
+        cx.skip_drawing();
+        struct RateLimited;
+        impl InvoiceSync for RateLimited {
+            fn fetch(
+                &self,
+                _: &Company,
+                _: InvoiceSide,
+                _: DateRange,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<RangeFetch> {
+                Err(RepositoryError("429 Too Many Requests".into()))
+            }
+            fn fetch_details(
+                &self,
+                _: &Company,
+                _: InvoiceSide,
+                _: DateRange,
+                _: Option<&str>,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<usize> {
+                Ok(0)
+            }
+            fn due(&self, _: &Company, _: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>> {
+                Ok(Vec::new())
+            }
+        }
+        let sync: Arc<dyn InvoiceSync + Send + Sync> = Arc::new(RateLimited);
+        let window = cx.add_window(move |window, cx| {
+            Root::new(
+                workspace(TestRepo::new(Vec::new())),
+                sync,
+                window,
+                cx,
+            )
+        });
+        let july = DateRange::new(
+            NaiveDate::from_ymd_opt(2024, 7, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 7, 31).unwrap(),
+        );
+        window
+            .update(cx, |root, _, cx| {
+                let company = root.workspace.company("c1").cloned().expect("company");
+                root.fetch_range(company, InvoiceSide::Purchase, july, cx);
             })
             .unwrap();
         cx.run_until_parked();
 
-        assert_eq!(
-            sync.ranges.lock().expect("lock").as_slice(),
-            &[july],
-            "c2 ran after c1 finished"
-        );
         window
             .update(cx, |root, _, _| {
-                assert!(root.reading.borrow().is_empty(), "the queue is empty");
-                assert_eq!(root.queue.len(), 0);
+                let job = Job::new("c1", InvoiceSide::Purchase);
+                assert_eq!(
+                    root.queue.get("c1").map_or(0, VecDeque::len),
+                    1,
+                    "the failed range went back to the queue"
+                );
+                assert_eq!(root.queue["c1"][0].range, july);
+                assert!(root.queue["c1"][0].ready_at > Instant::now());
+                let line = root.log.first().expect("a log line");
+                assert_eq!(line.state, LogState::Queued);
+                assert!(line.note.contains("429"), "{}", line.note);
+                assert!(root.reading.borrow().is_empty());
+                assert_eq!(root.queued_for(&job), 1);
             })
             .unwrap();
     }
@@ -7636,8 +8067,9 @@ mod tests {
                 root.stops.insert(job(), stop.clone());
                 let june_log = root.push_log_for_tests("c1", "Acme", june, LogState::Queued, cx);
                 let july_log = root.push_log_for_tests("c1", "Acme", july, LogState::Queued, cx);
-                root.queue.push_back((job(), june, june_log));
-                root.queue.push_back((job(), july, july_log));
+                let queue = root.queue.entry("c1".to_string()).or_default();
+                queue.push_back(super::QueuedRead::now(job(), june, june_log));
+                queue.push_back(super::QueuedRead::now(job(), july, july_log));
                 (june_log, july_log)
             })
             .unwrap();
@@ -7661,10 +8093,15 @@ mod tests {
             .update(cx, |root, _, _| {
                 let queued: Vec<DateRange> = root
                     .queue
-                    .iter()
-                    .filter(|(queued_job, _, _)| queued_job == &job())
-                    .map(|(_, range, _)| *range)
-                    .collect();
+                    .get("c1")
+                    .map(|queue| {
+                        queue
+                            .iter()
+                            .filter(|entry| entry.job == job())
+                            .map(|entry| entry.range)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 assert_eq!(queued, vec![june], "only July was dropped");
                 let dropped = root
                     .log

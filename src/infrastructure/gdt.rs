@@ -630,15 +630,52 @@ pub fn is_auth_error(message: &str) -> bool {
 }
 
 /// Captcha and overload failures are worth another try; credentials are not.
-fn is_retryable(message: &str) -> bool {
+pub fn is_retryable(message: &str) -> bool {
+    is_rate_limit(message)
+        || {
+            let message = message.to_lowercase();
+            [
+                "captcha",
+                "mã xác thực",
+                "mã xác nhận",
+                "service unavailable",
+                "bad gateway",
+                "gateway timeout",
+                "temporarily unavailable",
+            ]
+            .iter()
+            .any(|needle| message.contains(needle))
+        }
+}
+
+/// The portal is rate-limiting this IP/account; the read should be requeued
+/// later instead of hammering it.
+pub fn is_rate_limit(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["429", "quá tải", "too many requests"]
+        .iter()
+        .any(|needle| message.contains(needle))
+}
+
+/// Transient failures worth retrying for a long time: rate limits, captcha
+/// hiccups, temporary gateway errors and network problems.
+pub fn is_transient(message: &str) -> bool {
+    if is_retryable(message) {
+        return true;
+    }
     let message = message.to_lowercase();
     [
-        "captcha",
-        "mã xác thực",
-        "mã xác nhận",
-        "429",
-        "quá tải",
-        "too many requests",
+        "không kết nối được",
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "temporarily unavailable",
+        "tạm thời không",
     ]
     .iter()
     .any(|needle| message.contains(needle))

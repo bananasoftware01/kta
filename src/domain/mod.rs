@@ -17,7 +17,7 @@ pub use detail::{
 pub use document::{Document, DocumentSource};
 pub use files::{
     KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, document_file_path, document_folder,
-    invoice_file_path, invoice_folder, part, range_folder, sibling_path,
+    document_range_folder, invoice_file_path, invoice_folder, part, range_folder, sibling_path,
 };
 pub use grouping::{CompanyItem, CompanyItemKind};
 pub use invoice::{Invoice, InvoiceSide, InvoiceStatus, format_vnd};

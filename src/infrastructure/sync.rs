@@ -15,13 +15,23 @@ use crate::domain::{
 };
 
 use super::files::FileStore;
-use super::gdt::{GdtClient, GdtSource, is_auth_error, xml_missing};
+use super::gdt::{
+    GdtClient, GdtError, GdtSource, is_auth_error, is_transient, xml_missing,
+};
 use super::mock;
 use super::sqlite::{InvoiceFile, PendingDetail, SqliteRepository};
 
 /// Pause between details. The detail endpoint is the portal's slowest, and the
 /// old app paced it at roughly one request every 1.7s.
 const DETAIL_PAUSE: std::time::Duration = std::time::Duration::from_millis(700);
+/// Detail/XML passes can run overnight: keep retrying transient failures for
+/// roughly 8 hours (100 tries with a 5-minute cap) before giving up.
+const MAX_DETAIL_RETRIES: u32 = 100;
+const DETAIL_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg(test)]
+const DETAIL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
+#[cfg(not(test))]
+const DETAIL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct GdtInvoiceSync {
     client: GdtClient,
@@ -100,6 +110,58 @@ impl GdtInvoiceSync {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = None;
     }
+
+    /// Runs one detail/XML call, retrying rate-limit/overload answers with
+    /// backoff and refreshing the session once on an auth error.
+    fn call_with_retry<T>(
+        &self,
+        token: &mut String,
+        username: &str,
+        password: &str,
+        stop: &AtomicBool,
+        mut call: impl FnMut(&str) -> Result<T, GdtError>,
+    ) -> Result<T, GdtError> {
+        let mut auth_retries = 0u32;
+        let mut retries = 0u32;
+        let mut wait = DETAIL_RETRY_DELAY;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(GdtError("Đã hủy".into()));
+            }
+            match call(token) {
+                Ok(value) => return Ok(value),
+                Err(error) if is_auth_error(&error.0) && auth_retries < 3 => {
+                    auth_retries += 1;
+                    self.forget_token();
+                    *token = self
+                        .token(username, password)
+                        .map_err(|error| GdtError(error.0))?;
+                }
+                Err(error) if is_transient(&error.0) && retries < MAX_DETAIL_RETRIES => {
+                    retries += 1;
+                    if !wait_unless_stopped(stop, wait) {
+                        return Err(GdtError("Đã hủy".into()));
+                    }
+                    wait = (wait * 2).min(DETAIL_RETRY_MAX_DELAY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Sleeps in short slices so cancel is noticed during a long retry backoff.
+fn wait_unless_stopped(stop: &AtomicBool, duration: std::time::Duration) -> bool {
+    let mut left = duration;
+    while !left.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let step = left.min(std::time::Duration::from_millis(50));
+        std::thread::sleep(step);
+        left = left.saturating_sub(step);
+    }
+    !stop.load(Ordering::Relaxed)
 }
 
 impl InvoiceSync for GdtInvoiceSync {
@@ -188,7 +250,8 @@ impl InvoiceSync for GdtInvoiceSync {
         if let Some(only) = only {
             pending.retain(|row| row.invoice_id == only);
         }
-        progress.set_details_total(pending.len());
+        let total = pending.len();
+        progress.set_details_total(total);
         if pending.is_empty() {
             return Ok(0);
         }
@@ -205,8 +268,9 @@ impl InvoiceSync for GdtInvoiceSync {
             DETAIL_PAUSE
         };
         let mut stored = 0;
-        let mut last_error = None;
-        for invoice in pending {
+        let mut failed = 0usize;
+        let mut last_error: Option<GdtError> = None;
+        'pending: for invoice in pending {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -216,20 +280,17 @@ impl InvoiceSync for GdtInvoiceSync {
             let detail = match self.repository.detail_json(&invoice.invoice_id)? {
                 Some(detail) => detail,
                 None => {
-                    let mut result = if demo {
+                    let result = if demo {
                         Ok(mock::detail(&invoice.invoice_id))
                     } else {
-                        self.client.detail(&token, source, &invoice)
+                        self.call_with_retry(
+                            &mut token,
+                            username,
+                            &account.password,
+                            stop,
+                            |token| self.client.detail(token, source, &invoice),
+                        )
                     };
-                    // A session can expire mid-pass; one fresh login is enough.
-                    if let Err(error) = &result
-                        && !demo
-                        && is_auth_error(&error.0)
-                    {
-                        self.forget_token();
-                        token = self.token(username, &account.password)?;
-                        result = self.client.detail(&token, source, &invoice);
-                    }
                     match result {
                         Ok(detail) => {
                             self.repository
@@ -239,6 +300,10 @@ impl InvoiceSync for GdtInvoiceSync {
                         // One invoice the portal will not answer must not end the
                         // pass: skip it and retry it on the next one.
                         Err(error) => {
+                            if stop.load(Ordering::Relaxed) {
+                                break 'pending;
+                            }
+                            failed += 1;
                             last_error = Some(error);
                             continue;
                         }
@@ -252,19 +317,23 @@ impl InvoiceSync for GdtInvoiceSync {
             let (kind, bytes) = if demo {
                 ("xml", mock::xml(&invoice.invoice_id))
             } else {
-                match self.client.export_xml(&token, source, &invoice) {
+                let result = self.call_with_retry(
+                    &mut token,
+                    username,
+                    &account.password,
+                    stop,
+                    |token| self.client.export_xml(token, source, &invoice),
+                );
+                match result {
                     Ok(xml) => ("xml", xml),
                     Err(error) if xml_missing(&error.0) => ("json", detail.into_bytes()),
-                    Err(error) if is_auth_error(&error.0) => {
-                        // The session is gone; the next pass logs in again and
-                        // picks this invoice up where this one stopped.
-                        self.forget_token();
-                        last_error = Some(error);
-                        break;
-                    }
                     // A portal that merely stalled is retried, not recorded as
                     // "no original": no file row is written for this invoice.
                     Err(error) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break 'pending;
+                        }
+                        failed += 1;
                         last_error = Some(error);
                         continue;
                     }
@@ -291,6 +360,12 @@ impl InvoiceSync for GdtInvoiceSync {
         match last_error {
             // Nothing stored at all and the portal kept refusing: say so.
             Some(error) if stored == 0 => Err(RepositoryError(error.0)),
+            // A partial pass is a failure, not "done": say how far it got and
+            // the last reason so the rest can be retried.
+            Some(error) if failed > 0 => Err(RepositoryError(format!(
+                "Đã tải {stored}/{total} chi tiết; {failed} lỗi, lỗi cuối: {}",
+                error.0
+            ))),
             _ => Ok(stored),
         }
     }
@@ -419,10 +494,12 @@ impl GdtInvoiceSync {
 #[cfg(test)]
 mod tests {
     use super::GdtInvoiceSync;
+    use super::GdtError;
     use crate::application::{
         FetchProgress, InvoiceQuery, InvoiceRepository, InvoiceSync as _, RangeFetch,
     };
     use crate::domain::{Account, Company, DateRange, InvoiceSide, RangeCoverage, month_start};
+    use std::sync::atomic::AtomicBool;
     use crate::infrastructure::SqliteRepository;
     use chrono::{NaiveDate, NaiveDateTime};
 
@@ -518,6 +595,31 @@ mod tests {
         none.pos_invoice = false;
         assert!(GdtInvoiceSync::sources(&none).is_empty());
         assert!(GdtInvoiceSync::sides(&none).is_empty());
+    }
+
+    #[test]
+    fn a_detail_request_retries_overload_before_giving_up() {
+        let db = TempDb::new("retry-detail");
+        let sync = GdtInvoiceSync::new(db.repository.clone(), db.files.clone());
+        let stop = AtomicBool::new(false);
+        let mut token = "token".to_string();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result: Result<(), GdtError> = sync.call_with_retry(
+            &mut token,
+            "u",
+            "p",
+            &stop,
+            |_| {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if attempt < 6 {
+                    Err(GdtError("429 Too Many Requests".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_ok(), "the seventh attempt succeeds: {result:?}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 7);
     }
 
     #[test]

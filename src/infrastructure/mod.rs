@@ -16,7 +16,7 @@ mod xml;
 pub use dvc::DvcDocumentSync;
 pub use excel::ExcelExporter;
 pub use files::FileStore;
-pub use gdt::{GdtClient, GdtError, http_log_path};
+pub use gdt::{GdtClient, GdtError, http_log_path, is_rate_limit as is_rate_limit_error};
 pub use mock::is_demo_account;
 pub use pdf::InvoicePdfSync;
 pub use settings::{
