@@ -5,7 +5,7 @@
 use gpui_kit::base::h_flex;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme, IconName, Selectable as _, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable as _, IconName, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -20,6 +20,9 @@ pub struct ToggleHistory;
 /// The right-hand invoice detail dock was asked for.
 pub struct ToggleRightPanel;
 
+/// The update button was clicked.
+pub struct InstallUpdateRequested;
+
 /// Which docks are on screen, so their switches can look pressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PanelVisibility {
@@ -31,6 +34,9 @@ pub struct PanelVisibility {
 #[derive(Default)]
 pub struct StatusBar {
     panels: PanelVisibility,
+    /// Version of the newer release found on startup, if any.
+    update_version: Option<String>,
+    update_installing: bool,
 }
 
 impl StatusBar {
@@ -41,6 +47,8 @@ impl StatusBar {
                 explorer: true,
                 ..PanelVisibility::default()
             },
+            update_version: None,
+            update_installing: false,
         }
     }
 
@@ -49,6 +57,20 @@ impl StatusBar {
     pub fn set_panels(&mut self, panels: PanelVisibility, cx: &mut Context<Self>) {
         if self.panels != panels {
             self.panels = panels;
+            cx.notify();
+        }
+    }
+
+    /// Shows (or hides) the update button and whether its download is running.
+    pub fn set_update(
+        &mut self,
+        version: Option<String>,
+        installing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_version != version || self.update_installing != installing {
+            self.update_version = version;
+            self.update_installing = installing;
             cx.notify();
         }
     }
@@ -99,6 +121,23 @@ impl Render for StatusBar {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleHistory))),
             )
             .child(div().flex_1())
+            .children(self.update_version.as_ref().map(|version| {
+                let installing = self.update_installing;
+                let label = if installing {
+                    "Đang tải bản cập nhật…".to_string()
+                } else {
+                    format!("Bản mới {version} · Cài đặt ngay")
+                };
+                Button::new("install-update")
+                    .xsmall()
+                    .with_variant(ButtonVariant::Primary)
+                    .icon(IconName::ArrowDown)
+                    .label(label.clone())
+                    .disabled(installing)
+                    .tooltip("Tải bản cập nhật mới và mở bộ cài đặt")
+                    .accessibility_label(label)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(InstallUpdateRequested)))
+            }))
             .child(
                 Button::new("theme-picker")
                     .xsmall()
@@ -151,3 +190,4 @@ impl Render for StatusBar {
 impl EventEmitter<ToggleExplorer> for StatusBar {}
 impl EventEmitter<ToggleHistory> for StatusBar {}
 impl EventEmitter<ToggleRightPanel> for StatusBar {}
+impl EventEmitter<InstallUpdateRequested> for StatusBar {}

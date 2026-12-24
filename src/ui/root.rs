@@ -46,7 +46,9 @@ use crate::ui::explorer::{
 };
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
 use crate::ui::side_panel::EmptyDetailPanel;
-use crate::ui::status_bar::{StatusBar, ToggleExplorer, ToggleHistory, ToggleRightPanel};
+use crate::ui::status_bar::{
+    InstallUpdateRequested, StatusBar, ToggleExplorer, ToggleHistory, ToggleRightPanel,
+};
 use crate::ui::sync_log::{
     LogAction, LogActionRequested, LogCloseRequested, LogEntry, LogState, SyncLogPanel,
 };
@@ -54,7 +56,16 @@ use crate::ui::sync_log::{
 // The app's first key binding: opening a file is a window action, the way an
 // editor's ⌘O is, and it is reachable with no company open.
 use gpui_kit as gpui;
-gpui::actions!(kta, [OpenXmlFile, FocusSearch, OpenCommandPalette, OpenSettings, Quit]);
+gpui::actions!(
+    kta,
+    [
+        OpenXmlFile,
+        FocusSearch,
+        OpenCommandPalette,
+        OpenSettings,
+        Quit
+    ]
+);
 
 pub struct Root {
     dock_area: Entity<DockArea>,
@@ -98,9 +109,9 @@ pub struct Root {
     sync_error: Option<String>,
     /// Stop flags of the reads in flight, so the user can cancel one.
     stops: HashMap<Job, Arc<AtomicBool>>,
-    /// Ranges waiting behind the read in flight, per book, in order, with the log
-    /// line that announced them.
-    queue: HashMap<Job, VecDeque<(DateRange, u64)>>,
+    /// Ranges waiting behind the read in flight, across every company and book,
+    /// in the order they were asked for, with the log line that announced them.
+    queue: VecDeque<(Job, DateRange, u64)>,
     /// The log line of each book's detail pass.
     detail_logs: HashMap<Job, u64>,
     /// What has been asked for, newest first, mirrored into the bottom dock.
@@ -108,6 +119,9 @@ pub struct Root {
     log_panel: Entity<SyncLogPanel>,
     /// The always-visible bar along the bottom: dock switches and the theme.
     status_bar: Entity<StatusBar>,
+    /// A newer release found by the background update check.
+    available_update: Option<crate::infrastructure::AvailableUpdate>,
+    update_installing: bool,
     /// What is in front, for the title bar's breadcrumb: a list, or an invoice
     /// opened from one.
     in_front: Option<InFront>,
@@ -400,11 +414,13 @@ impl Root {
             save_error: None,
             sync_error: None,
             stops: HashMap::new(),
-            queue: HashMap::new(),
+            queue: VecDeque::new(),
             detail_logs: HashMap::new(),
             log: Vec::new(),
             log_panel,
             status_bar: status_bar.clone(),
+            available_update: None,
+            update_installing: false,
             in_front: None,
             tab_history: Vec::new(),
             next_log_id: 1,
@@ -470,6 +486,13 @@ impl Root {
         );
         root._subscriptions.push(sub_right);
 
+        let sub_update = cx.subscribe_in(
+            &status_bar,
+            window,
+            |root, _, _: &InstallUpdateRequested, _, cx| root.install_update(cx),
+        );
+        root._subscriptions.push(sub_update);
+
         let sub_log = cx.subscribe(
             &root.log_panel,
             |root, _, event: &LogActionRequested, cx| match &event.0 {
@@ -516,6 +539,8 @@ impl Root {
         // at startup, so the app keeps itself current without being asked.
         root.refresh_due_companies(cx);
         root.sync_status_bar(cx);
+        #[cfg(not(test))]
+        root.check_for_update(cx);
 
         root
     }
@@ -666,12 +691,12 @@ impl Root {
         }
     }
 
-    /// Asks for one book of `range` to be read: now if that book is idle,
-    /// otherwise queued behind whatever it is reading.
+    /// Asks for one book of `range` to be read: now if nothing else is reading,
+    /// otherwise queued behind whatever is reading, even in another company.
     ///
-    /// The unit of work is one book and one range, so a user who changes the
-    /// period while a read runs gets that range read next instead of losing the
-    /// click, and a user who only needs sales does not pay for purchases.
+    /// One list read runs at a time across the whole app, so clicking download
+    /// for several companies cannot fire parallel requests at the rate-limited
+    /// portal. Each click keeps its place in the shared queue.
     fn fetch_range(
         &mut self,
         company: Company,
@@ -693,13 +718,13 @@ impl Root {
             return;
         };
 
-        if self.reading.borrow().contains(&job) {
+        if !self.reading.borrow().is_empty() {
             let already_queued = self
                 .queue
-                .get(&job)
-                .is_some_and(|queue| queue.iter().any(|(queued, _)| *queued == range));
+                .iter()
+                .any(|(queued_job, queued_range, _)| queued_job == &job && *queued_range == range);
             if !already_queued {
-                let behind = self.queue.get(&job).map_or(0, VecDeque::len);
+                let behind = self.queue.len();
                 let note = if behind == 0 {
                     "chờ khoảng đang tải".to_string()
                 } else {
@@ -709,17 +734,22 @@ impl Root {
                     self.log_entry(&company, side, range, LogState::Queued, note, cx),
                     cx,
                 );
-                self.queue
-                    .entry(job.clone())
-                    .or_default()
-                    .push_back((range, log_id));
+                self.queue.push_back((job.clone(), range, log_id));
             }
-            let waiting = self.queue.get(&job).map(VecDeque::len).unwrap_or(0);
+            let waiting = self.queued_for(&job);
             self.set_queued(&job, waiting, cx);
             return;
         }
 
         self.start_read(company, side, range, cx);
+    }
+
+    /// How many ranges of one book are waiting in the shared queue.
+    fn queued_for(&self, job: &Job) -> usize {
+        self.queue
+            .iter()
+            .filter(|(queued_job, _, _)| queued_job == job)
+            .count()
     }
 
     /// A log line for one book and range, with the note filled in separately.
@@ -1278,9 +1308,8 @@ impl Root {
                             Ok(_) => {
                                 let invoice = panel.read(cx).invoice().clone();
                                 match crate::ui::reveal::pdf_path(&invoice) {
-                                    Some(path) => panel.update(cx, |panel, cx| {
-                                        panel.set_original_ready(path, cx)
-                                    }),
+                                    Some(path) => panel
+                                        .update(cx, |panel, cx| panel.set_original_ready(path, cx)),
                                     None => panel.update(cx, |panel, cx| {
                                         panel.set_original_error(
                                             "Không tìm thấy PDF gốc trong Gmail cho hóa đơn này"
@@ -1292,9 +1321,7 @@ impl Root {
                             }
                             Err(error) => {
                                 let message = error.to_string();
-                                panel.update(cx, |panel, cx| {
-                                    panel.set_original_error(message, cx)
-                                });
+                                panel.update(cx, |panel, cx| panel.set_original_error(message, cx));
                             }
                         }
                     }
@@ -1446,7 +1473,9 @@ impl Root {
     ) {
         let Some(sync) = self.pdf_sync.clone() else {
             let message = "Chưa cấu hình tải PDF gốc".to_string();
-            panel.update(cx, |panel, cx| panel.set_original_error(message.clone(), cx));
+            panel.update(cx, |panel, cx| {
+                panel.set_original_error(message.clone(), cx)
+            });
             self.sync_error = Some(message);
             cx.notify();
             return;
@@ -1543,12 +1572,7 @@ impl Root {
                 continue;
             };
             let invoice = panel.read(cx).invoice().clone();
-            let stored = self
-                .workspace
-                .invoice_detail(&id)
-                .ok()
-                .flatten()
-                .is_some();
+            let stored = self.workspace.invoice_detail(&id).ok().flatten().is_some();
             if stored {
                 self.pending_pdfs.remove(&id);
                 self.download_pdf(invoice, panel, cx);
@@ -1558,9 +1582,7 @@ impl Root {
                 Some(failure) => {
                     self.pending_pdfs.remove(&id);
                     let message = format!("Không tải được chi tiết để lấy PDF gốc: {failure}");
-                    panel.update(cx, |panel, cx| {
-                        panel.set_original_error(message, cx)
-                    });
+                    panel.update(cx, |panel, cx| panel.set_original_error(message, cx));
                 }
                 None => {
                     self.pending_pdfs.remove(&id);
@@ -1688,10 +1710,9 @@ impl Root {
 
     /// Drops one queued range without touching what is running.
     fn drop_queued(&mut self, job: &Job, log_id: u64, cx: &mut Context<Self>) {
-        if let Some(queue) = self.queue.get_mut(job) {
-            queue.retain(|(_, id)| *id != log_id);
-        }
-        let waiting = self.queue.get(job).map(VecDeque::len).unwrap_or(0);
+        self.queue
+            .retain(|(queued_job, _, id)| queued_job != job || *id != log_id);
+        let waiting = self.queued_for(job);
         self.set_queued(job, waiting, cx);
         self.update_log(log_id, LogState::Cancelled, "đã bỏ".into(), None, cx);
     }
@@ -1703,19 +1724,30 @@ impl Root {
         self.repaint_tab_titles(cx);
     }
 
-    /// Starts the next queued range of a book, if any. Called when a read ends,
-    /// whatever the outcome.
-    fn start_next(&mut self, job: &Job, cx: &mut Context<Self>) {
-        let next = self.queue.get_mut(job).and_then(VecDeque::pop_front);
-        let waiting = self.queue.get(job).map(VecDeque::len).unwrap_or(0);
-        self.set_queued(job, waiting, cx);
-        if let Some((range, log_id)) = next
-            && let Some(company) = self.workspace.company(&job.company_id).cloned()
-            && let Some(side) = job.kind.side()
-        {
+    /// Starts the next queued range in the shared queue, if any. Called when a
+    /// read ends, whatever the outcome.
+    fn start_next(&mut self, _finished: &Job, cx: &mut Context<Self>) {
+        while let Some((job, range, log_id)) = self.queue.pop_front() {
+            let waiting = self.queued_for(&job);
+            self.set_queued(&job, waiting, cx);
+            let Some(company) = self.workspace.company(&job.company_id).cloned() else {
+                self.update_log(
+                    log_id,
+                    LogState::Cancelled,
+                    "công ty đã bị xóa".into(),
+                    None,
+                    cx,
+                );
+                continue;
+            };
+            let Some(side) = job.kind.side() else {
+                self.update_log(log_id, LogState::Cancelled, "đã bỏ".into(), None, cx);
+                continue;
+            };
             // The queued line becomes the running one.
             self.update_log(log_id, LogState::Queued, String::new(), None, cx);
             self.start_read(company, side, range, cx);
+            return;
         }
     }
 
@@ -1735,11 +1767,15 @@ impl Root {
         if let Some(log_id) = self.detail_logs.get(job).copied() {
             self.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);
         }
-        let queued: Vec<u64> = self
-            .queue
-            .remove(job)
-            .map(|queue| queue.into_iter().map(|(_, log_id)| log_id).collect())
-            .unwrap_or_default();
+        let mut queued = Vec::new();
+        self.queue.retain(|(queued_job, _, log_id)| {
+            if queued_job == job {
+                queued.push(*log_id);
+                false
+            } else {
+                true
+            }
+        });
         for log_id in queued {
             self.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);
         }
@@ -2962,6 +2998,72 @@ impl Root {
             self.sync_error = Some(format!("Không mở được cửa sổ cài đặt: {error}"));
             cx.notify();
         }
+    }
+
+    /// Checks GitHub releases once in the background; a newer version puts the
+    /// install button in the bottom bar. Offline/failed checks stay silent.
+    #[cfg(not(test))]
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |root, cx| {
+            let result = cx
+                .background_spawn(async { crate::infrastructure::check_for_update() })
+                .await;
+            if let Ok(Some(update)) = result {
+                root.update(cx, |root, cx| root.set_available_update(update, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn set_available_update(
+        &mut self,
+        update: crate::infrastructure::AvailableUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        self.available_update = Some(update);
+        self.sync_update_button(cx);
+    }
+
+    fn sync_update_button(&mut self, cx: &mut Context<Self>) {
+        let version = self.available_update.as_ref().map(|u| u.version.clone());
+        let installing = self.update_installing;
+        self.status_bar
+            .update(cx, |bar, cx| bar.set_update(version, installing, cx));
+    }
+
+    /// Downloads the newer release's installer, opens it, and quits so it can
+    /// replace the running app.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = self.available_update.clone() else {
+            return;
+        };
+        if self.update_installing {
+            return;
+        }
+        self.update_installing = true;
+        self.sync_update_button(cx);
+        cx.spawn(async move |root, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let path = crate::infrastructure::download_update(&update)?;
+                    crate::infrastructure::run_installer(&path)
+                })
+                .await;
+            root.update(cx, |root, cx| {
+                root.update_installing = false;
+                match result {
+                    Ok(()) => cx.quit(),
+                    Err(error) => {
+                        root.sync_update_button(cx);
+                        root.sync_error = Some(format!("Không cài được bản cập nhật: {error}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// ⌘, opens the app-wide settings (theme, captcha solver keys). Saving
@@ -4410,11 +4512,7 @@ impl Root {
                 .bg(theme.sidebar)
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
-                .child(
-                    Icon::new(icon)
-                        .small()
-                        .text_color(theme.primary),
-                )
+                .child(Icon::new(icon).small().text_color(theme.primary))
                 .child(
                     v_flex()
                         .gap_0p5()
@@ -4906,9 +5004,11 @@ impl Render for Root {
             .on_action(cx.listener(|root, _: &OpenCommandPalette, window, cx| {
                 root.open_command_palette(window, cx)
             }))
-            .on_action(cx.listener(|root, _: &OpenSettings, window, cx| {
-                root.open_app_settings(window, cx)
-            }))
+            .on_action(
+                cx.listener(|root, _: &OpenSettings, window, cx| {
+                    root.open_app_settings(window, cx)
+                }),
+            )
             // Browser-style tab keys: ⌘1…⌘9, ⌘W, and Ctrl-Tab / Ctrl-Shift-Tab
             // to walk the bar. Handled on the root because a text input has no
             // use for a platform-number or platform-W chord.
@@ -5148,7 +5248,6 @@ mod tests {
     use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
     use gpui_kit::TestAppContext;
     use gpui_kit::component::dock::{DockPlacement, PanelId};
-    use std::collections::VecDeque;
 
     /// A repository with no companies yet, for first-launch and demo tests.
     struct EmptyRepo;
@@ -5373,9 +5472,8 @@ mod tests {
     #[gpui_kit::test]
     fn first_launch_shows_the_intro_with_add_and_demo_actions(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let window = cx.add_window(|window, cx| {
-            Root::new(empty_workspace(), sync(false), window, cx)
-        });
+        let window =
+            cx.add_window(|window, cx| Root::new(empty_workspace(), sync(false), window, cx));
         cx.run_until_parked();
 
         let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
@@ -5407,9 +5505,8 @@ mod tests {
     #[gpui_kit::test]
     fn the_demo_action_creates_sample_data_and_starts_loading(cx: &mut TestAppContext) {
         cx.skip_drawing();
-        let window = cx.add_window(|window, cx| {
-            Root::new(empty_workspace(), sync(false), window, cx)
-        });
+        let window =
+            cx.add_window(|window, cx| Root::new(empty_workspace(), sync(false), window, cx));
 
         window
             .update(cx, |root, window, cx| {
@@ -6648,7 +6745,7 @@ mod tests {
                 root.reading.borrow_mut().insert(job());
                 root.fetch_range(company, InvoiceSide::Purchase, july, cx);
 
-                assert_eq!(root.queue.get(&job()).map(VecDeque::len), Some(1));
+                assert_eq!(root.queued_for(&job()), 1);
                 let queued = root.log.first().expect("a log line");
                 assert_eq!(queued.state, LogState::Queued);
                 assert!(queued.what.contains("07/2024"), "{}", queued.what);
@@ -6677,13 +6774,92 @@ mod tests {
 
         window
             .update(cx, |root, _, _| {
-                assert!(root.queue.get(&job()).is_none_or(VecDeque::is_empty));
+                assert_eq!(root.queued_for(&job()), 0);
                 let done = root
                     .log
                     .iter()
                     .filter(|entry| entry.state == LogState::Done)
                     .count();
                 assert!(done >= 1, "the run is logged: {:?}", root.log);
+            })
+            .unwrap();
+    }
+
+    /// Reads in different companies share one queue: the second waits for the
+    /// first to finish instead of hitting the portal at the same time.
+    #[gpui_kit::test]
+    fn a_read_in_another_company_waits_in_the_same_queue(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        struct TwoCompanies;
+        impl CompanyRepository for TwoCompanies {
+            fn list(&self) -> RepositoryResult<Vec<Company>> {
+                Ok(vec![Company::new("c1", "Acme"), Company::new("c2", "Beta")])
+            }
+            fn save(&self, company: Company) -> RepositoryResult<Company> {
+                Ok(company)
+            }
+            fn delete(&self, _: &str) -> RepositoryResult<()> {
+                Ok(())
+            }
+        }
+        let sync = Arc::new(RecordingSync::default());
+        let sync_for_root = sync.clone();
+        let window = cx.add_window(move |window, cx| {
+            let workspace = Workspace::new(
+                Box::new(TwoCompanies),
+                Box::new(TestRepo::new(Vec::new())),
+                Box::new(TestRepo::new(Vec::new())),
+            );
+            Root::new(workspace, sync_for_root, window, cx)
+        });
+        let july = DateRange::new(
+            NaiveDate::from_ymd_opt(2024, 7, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 7, 31).unwrap(),
+        );
+
+        window
+            .update(cx, |root, _, cx| {
+                let first = root.workspace.company("c1").cloned().expect("first");
+                let second = root.workspace.company("c2").cloned().expect("second");
+                // Company c1's read is in flight; c2 asks for a range.
+                root.reading
+                    .borrow_mut()
+                    .insert(Job::new(first.id.clone(), InvoiceSide::Purchase));
+                root.fetch_range(second, InvoiceSide::Purchase, july, cx);
+
+                assert_eq!(root.queue.len(), 1, "c2 waits in the shared queue");
+                assert_eq!(root.queued_for(&Job::new("c2", InvoiceSide::Purchase)), 1);
+                assert!(
+                    !root
+                        .reading
+                        .borrow()
+                        .contains(&Job::new("c2", InvoiceSide::Purchase)),
+                    "c2 did not start while c1 was reading"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(sync.ranges.lock().expect("lock").is_empty());
+
+        window
+            .update(cx, |root, _, cx| {
+                root.reading
+                    .borrow_mut()
+                    .remove(&Job::new("c1", InvoiceSide::Purchase));
+                root.start_next(&Job::new("c1", InvoiceSide::Purchase), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            sync.ranges.lock().expect("lock").as_slice(),
+            &[july],
+            "c2 ran after c1 finished"
+        );
+        window
+            .update(cx, |root, _, _| {
+                assert!(root.reading.borrow().is_empty(), "the queue is empty");
+                assert_eq!(root.queue.len(), 0);
             })
             .unwrap();
     }
@@ -6838,17 +7014,14 @@ mod tests {
                     cx,
                 );
                 assert_eq!(
-                    root.queue
-                        .get(&Job::new(stored_id.clone(), InvoiceSide::Purchase))
-                        .map(VecDeque::len),
-                    Some(1)
+                    root.queued_for(&Job::new(stored_id.clone(), InvoiceSide::Purchase)),
+                    1
                 );
 
                 root.cancel_read(&Job::new(stored_id.clone(), InvoiceSide::Purchase), cx);
-                assert!(
-                    root.queue
-                        .get(&Job::new(stored_id.clone(), InvoiceSide::Purchase))
-                        .is_none_or(VecDeque::is_empty)
+                assert_eq!(
+                    root.queued_for(&Job::new(stored_id.clone(), InvoiceSide::Purchase)),
+                    0
                 );
                 assert!(
                     root.log
@@ -7152,6 +7325,58 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn an_available_update_shows_its_install_button_in_the_status_bar(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let drawn = |visual: &mut gpui_kit::VisualTestContext, id: &str| {
+            let id = gpui_kit::ElementId::from(gpui_kit::SharedString::from(id));
+            visual.update(|window, _| {
+                gpui_kit::base::test_support::find(window, &[], &id).map(|found| found.bounds())
+            })
+        };
+        assert!(
+            drawn(&mut visual, "install-update").is_none(),
+            "no update button until a newer release is found"
+        );
+
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(vec![invoice()])),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        window
+            .update(cx, |root, _, cx| {
+                root.set_available_update(
+                    crate::infrastructure::AvailableUpdate {
+                        version: "9.9.9".into(),
+                        name: "kta-setup.exe".into(),
+                        url: "https://example.test/kta-setup.exe".into(),
+                    },
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        assert!(
+            drawn(&mut visual, "install-update").is_some(),
+            "a newer version adds the install button to the bottom bar"
+        );
+    }
+
     /// The footer switches say which docks are on, not just what a click does.
     #[gpui_kit::test]
     fn the_status_bar_switches_show_which_docks_are_open(cx: &mut TestAppContext) {
@@ -7411,9 +7636,8 @@ mod tests {
                 root.stops.insert(job(), stop.clone());
                 let june_log = root.push_log_for_tests("c1", "Acme", june, LogState::Queued, cx);
                 let july_log = root.push_log_for_tests("c1", "Acme", july, LogState::Queued, cx);
-                let queue = root.queue.entry(job()).or_default();
-                queue.push_back((june, june_log));
-                queue.push_back((july, july_log));
+                root.queue.push_back((job(), june, june_log));
+                root.queue.push_back((job(), july, july_log));
                 (june_log, july_log)
             })
             .unwrap();
@@ -7437,9 +7661,10 @@ mod tests {
             .update(cx, |root, _, _| {
                 let queued: Vec<DateRange> = root
                     .queue
-                    .get(&job())
-                    .map(|queue| queue.iter().map(|(range, _)| *range).collect())
-                    .unwrap_or_default();
+                    .iter()
+                    .filter(|(queued_job, _, _)| queued_job == &job())
+                    .map(|(_, range, _)| *range)
+                    .collect();
                 assert_eq!(queued, vec![june], "only July was dropped");
                 let dropped = root
                     .log
@@ -7471,7 +7696,7 @@ mod tests {
         window
             .update(cx, |root, _, _| {
                 assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
-                assert!(root.queue.get(&job()).is_none_or(VecDeque::is_empty));
+                assert_eq!(root.queued_for(&job()), 0);
                 let june_row = root
                     .log
                     .iter()
@@ -7831,8 +8056,7 @@ mod tests {
             }
         }
 
-        let path =
-            std::env::temp_dir().join(format!("kta-pdf-root-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("kta-pdf-root-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let _ = kta_files(&path);
         let repository = SqliteRepository::open(&path).expect("open database");
@@ -7933,8 +8157,7 @@ mod tests {
             }
         }
 
-        let path =
-            std::env::temp_dir().join(format!("kta-pdf-bulk-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("kta-pdf-bulk-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let _ = kta_files(&path);
         let repository = SqliteRepository::open(&path).expect("open database");
@@ -8032,8 +8255,7 @@ mod tests {
             }
         }
 
-        let path =
-            std::env::temp_dir().join(format!("kta-gmail-root-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("kta-gmail-root-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let _ = kta_files(&path);
         let repository = SqliteRepository::open(&path).expect("open database");
