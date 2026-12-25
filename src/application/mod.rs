@@ -193,6 +193,19 @@ pub trait InvoiceRepository {
     fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage>;
     /// One invoice's stored detail JSON, or `None` when it has not been read.
     fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>>;
+
+    /// The stored invoice a replacement/adjustment points at, by its identity
+    /// in one book.
+    fn find_related(
+        &self,
+        _company_id: &str,
+        _side: InvoiceSide,
+        _seller_tax_code: &str,
+        _symbol: &str,
+        _number: &str,
+    ) -> RepositoryResult<Option<Invoice>> {
+        Ok(None)
+    }
     /// How many of one book's invoices in a range have no detail yet — the
     /// question a detail pass asks before it makes a log line for itself.
     fn detail_missing(
@@ -748,6 +761,19 @@ impl Workspace {
     /// One invoice's stored detail, for the detail view.
     pub fn invoice_detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
         self.invoice_repo.detail(invoice_id)
+    }
+
+    /// The stored invoice a replacement/adjustment points at.
+    pub fn find_related(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        seller_tax_code: &str,
+        symbol: &str,
+        number: &str,
+    ) -> RepositoryResult<Option<Invoice>> {
+        self.invoice_repo
+            .find_related(company_id, side, seller_tax_code, symbol, number)
     }
 
     /// Every row one filter matches, for an export.

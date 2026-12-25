@@ -546,6 +546,7 @@ mod tests {
             issued_on: NaiveDate::from_ymd_opt(2025, 3, 10).unwrap(),
             partner_name: "Bên bán".into(),
             partner_tax_code: "0101248141".into(),
+            related: Default::default(),
             status: InvoiceStatus::New,
             total_vnd: 110,
             detail_loaded: true,

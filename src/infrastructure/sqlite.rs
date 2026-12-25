@@ -18,14 +18,14 @@ use crate::application::{
 };
 use crate::domain::{
     Company, DateRange, Document, DocumentSource, Invoice, InvoiceSide, InvoiceStatus,
-    RangeCoverage,
+    RangeCoverage, RelatedInvoice,
 };
 
 use super::files::FileStore;
 
 /// Schema version. `PRAGMA user_version` tracks it, and `migrate` upgrades
 /// what an older install left behind.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS companies (
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     issued_on        TEXT NOT NULL,
     partner_name     TEXT NOT NULL,
     partner_tax_code TEXT NOT NULL,
+    related          TEXT NOT NULL DEFAULT '',
     status           TEXT NOT NULL,
     total_vnd        INTEGER NOT NULL,
     search_text      TEXT NOT NULL
@@ -209,9 +210,9 @@ impl SqliteRepository {
                 .prepare(
                     "INSERT INTO invoices (
                         id, company_id, side, number, symbol, symbol_template,
-                        seller_tax_code, issued_on, partner_name, partner_tax_code, status,
+                        seller_tax_code, issued_on, partner_name, partner_tax_code, related, status,
                         total_vnd, search_text
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                      ON CONFLICT(id) DO UPDATE SET
                         side = excluded.side,
                         number = excluded.number,
@@ -221,6 +222,7 @@ impl SqliteRepository {
                         issued_on = excluded.issued_on,
                         partner_name = excluded.partner_name,
                         partner_tax_code = excluded.partner_tax_code,
+                        related = excluded.related,
                         status = excluded.status,
                         total_vnd = excluded.total_vnd,
                         search_text = excluded.search_text",
@@ -239,6 +241,7 @@ impl SqliteRepository {
                         invoice.issued_on.format("%Y-%m-%d").to_string(),
                         invoice.partner_name,
                         invoice.partner_tax_code,
+                        invoice.related.to_storage(),
                         invoice.status.as_str(),
                         invoice.total_vnd as i64,
                         search_text(invoice),
@@ -678,6 +681,13 @@ impl SqliteRepository {
                 )
                 .map_err(sql_error)?;
         }
+        if version < 10 && self.has_table(connection, "invoices")? {
+            // Version 10 keeps the related/original invoice fields on the row so
+            // the list and the export can show them without loading details.
+            connection
+                .execute_batch("ALTER TABLE invoices ADD COLUMN related TEXT NOT NULL DEFAULT '';")
+                .map_err(sql_error)?;
+        }
         if version < 9 && self.has_table(connection, "invoice_files")? {
             // Version 9 lets one invoice keep both its XML/JSON record and its
             // original PDF: the old table keyed a row by invoice id alone.
@@ -744,7 +754,7 @@ impl SqliteRepository {
         let mut statement = connection
             .prepare(&format!(
                 "SELECT i.id, i.side, i.number, i.symbol, i.symbol_template, i.seller_tax_code,
-                        i.issued_on, i.partner_name, i.partner_tax_code, i.status, i.total_vnd,
+                        i.issued_on, i.partner_name, i.partner_tax_code, i.related, i.status, i.total_vnd,
                         EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id),
                         f.path
                  FROM invoices i
@@ -767,10 +777,11 @@ impl SqliteRepository {
                     issued_on: row.get(6)?,
                     partner_name: row.get(7)?,
                     partner_tax_code: row.get(8)?,
-                    status: row.get(9)?,
-                    total_vnd: row.get(10)?,
-                    detail_loaded: row.get(11)?,
-                    file_path: row.get(12)?,
+                    related: row.get(9)?,
+                    status: row.get(10)?,
+                    total_vnd: row.get(11)?,
+                    detail_loaded: row.get(12)?,
+                    file_path: row.get(13)?,
                 })
             })
             .map_err(sql_error)?;
@@ -791,6 +802,7 @@ impl SqliteRepository {
                 )?,
                 partner_name: row.partner_name,
                 partner_tax_code: row.partner_tax_code,
+                related: RelatedInvoice::from_storage(&row.related),
                 status: InvoiceStatus::parse(&row.status).unwrap_or(InvoiceStatus::New),
                 total_vnd: row.total_vnd.max(0) as u64,
                 detail_loaded: row.detail_loaded,
@@ -1276,6 +1288,32 @@ impl InvoiceRepository for SqliteRepository {
         self.detail_json(invoice_id)
     }
 
+    fn find_related(
+        &self,
+        company_id: &str,
+        side: InvoiceSide,
+        seller_tax_code: &str,
+        symbol: &str,
+        number: &str,
+    ) -> RepositoryResult<Option<Invoice>> {
+        let filter = "i.company_id = ? AND i.side = ? AND i.seller_tax_code = ? \
+                      AND (? = '' OR i.symbol = ?) \
+                      AND (i.number = ? OR ltrim(i.number, '0') = ltrim(?, '0'))";
+        let values = vec![
+            Value::Text(company_id.to_string()),
+            Value::Text(side.as_str().to_string()),
+            Value::Text(seller_tax_code.to_string()),
+            Value::Text(symbol.to_string()),
+            Value::Text(symbol.to_string()),
+            Value::Text(number.to_string()),
+            Value::Text(number.to_string()),
+        ];
+        Ok(self
+            .select(filter, values, company_id, InvoiceSort::default(), None)?
+            .into_iter()
+            .next())
+    }
+
     fn all(&self, query: &InvoiceQuery) -> RepositoryResult<Vec<Invoice>> {
         let (filter, values) = invoice_filter(query);
         self.select(
@@ -1474,8 +1512,12 @@ fn placeholders(count: usize) -> String {
 /// column when search needs it.
 fn search_text(invoice: &Invoice) -> String {
     format!(
-        "{} {} {} {}",
-        invoice.number, invoice.symbol, invoice.partner_name, invoice.partner_tax_code
+        "{} {} {} {} {}",
+        invoice.number,
+        invoice.symbol,
+        invoice.partner_name,
+        invoice.partner_tax_code,
+        invoice.related.display()
     )
     .to_lowercase()
 }
@@ -1495,6 +1537,7 @@ struct RawInvoice {
     issued_on: String,
     partner_name: String,
     partner_tax_code: String,
+    related: String,
     status: String,
     total_vnd: i64,
     detail_loaded: bool,
@@ -1570,6 +1613,7 @@ mod tests {
             issued_on: date(day),
             partner_name: "CÔNG TY BÁN".into(),
             partner_tax_code: "0101248141".into(),
+            related: Default::default(),
             status,
             total_vnd: total,
         }
@@ -1645,6 +1689,43 @@ mod tests {
             InvoiceRepository::count(&db.repository, "other").unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn a_related_invoice_round_trips_and_is_found_by_identity() {
+        let db = TempDb::new("related");
+        let mut original = invoice("orig", 10, InvoiceSide::Purchase, InvoiceStatus::Replaced, 100);
+        original.number = "0100".into();
+        let mut replacement = invoice("rep", 11, InvoiceSide::Purchase, InvoiceStatus::Replacement, 200);
+        replacement.number = "0200".into();
+        replacement.related = crate::domain::RelatedInvoice {
+            template: "1".into(),
+            symbol: "K25THA".into(),
+            number: "100".into(),
+            ..Default::default()
+        };
+        db.repository
+            .upsert_invoices("c1", &[original, replacement.clone()])
+            .expect("seed");
+
+        let page = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .expect("query");
+        let stored = page
+            .rows
+            .iter()
+            .find(|row| row.id == "rep")
+            .expect("replacement row");
+        assert_eq!(stored.related.number, "100");
+        assert_eq!(stored.related.symbol, "K25THA");
+
+        let found = db
+            .repository
+            .find_related("c1", InvoiceSide::Purchase, "0109744141", "K25THA", "100")
+            .expect("lookup")
+            .expect("original found despite the leading zero");
+        assert_eq!(found.id, "orig");
     }
 
     #[test]

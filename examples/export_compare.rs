@@ -49,6 +49,7 @@ fn main() {
                         .unwrap(),
                     partner_name: text("partner_name"),
                     partner_tax_code: text("partner_tax_code"),
+                    related: Default::default(),
                     status: InvoiceStatus::parse(&text("status")).unwrap(),
                     total_vnd: kta["total_vnd"].as_u64().unwrap_or_default(),
                     detail_loaded: !kta["detail"].is_null(),

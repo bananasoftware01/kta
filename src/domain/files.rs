@@ -13,7 +13,7 @@
 
 use chrono::{Datelike, NaiveDate};
 
-use super::{DateRange, InvoiceSide};
+use super::{Company, DateRange, InvoiceSide};
 
 /// The kinds of file an invoice has, and the folder each one lives in.
 pub const KIND_XML: &str = "xml";
@@ -169,12 +169,190 @@ pub fn sibling_path(path: &str, kind: &str) -> String {
     }
 }
 
+/// Legal-form wording dropped from the start of an exported company prefix,
+/// longest first (the old app's `LEGAL_FORM_PREFIXES`).
+const LEGAL_FORM_PREFIXES: [&str; 27] = [
+    "cong_ty_tnhh_mtv",
+    "cong_ty_co_phan",
+    "cong_ty_hop_danh",
+    "cong_ty_tnhh",
+    "cong_ty_mtv",
+    "cong_ty_cp",
+    "cong_ty",
+    "cty_tnhh",
+    "cty_co_phan",
+    "cty_cp",
+    "cty_mtv",
+    "cty",
+    "tnhh_mtv",
+    "tnhh",
+    "co_phan",
+    "doanh_nghiep_tu_nhan",
+    "doanh_nghiep",
+    "tong_cong_ty",
+    "to_hop_tac_xa",
+    "hop_tac_xa",
+    "ho_kinh_doanh",
+    "tap_doan",
+    "chi_nhanh",
+    "dntn",
+    "hkd",
+    "cp",
+    "mtv",
+];
+
+/// The old app's `getCompanyFilePrefix`: readable ASCII company name without
+/// legal-form wording, falling back to the base tax code in the login.
+pub fn company_file_prefix(company: &Company) -> String {
+    let slug = company_slug(&company.name);
+    if !slug.is_empty() {
+        return truncate_middle(&slug, 40);
+    }
+    let username = extract_base_tax_code(&company.settings.invoices.account.username);
+    let tax_code: String = username
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if tax_code.is_empty() {
+        "tai-hoa-don".into()
+    } else {
+        tax_code
+    }
+}
+
+/// The old app's standalone Excel file name:
+/// `<company>_<muaVao|banRa>_<dd-MM-yyyy>_<dd-MM-yyyy>.xlsx`.
+pub fn excel_file_name(company: &Company, side: InvoiceSide, range: DateRange) -> String {
+    let kind = match side {
+        InvoiceSide::Purchase => "muaVao",
+        InvoiceSide::Sold => "banRa",
+    };
+    format!(
+        "{}_{}_{}_{}.xlsx",
+        company_file_prefix(company),
+        kind,
+        range.from.format("%d-%m-%Y"),
+        range.to.format("%d-%m-%Y"),
+    )
+}
+
+fn company_slug(name: &str) -> String {
+    let mut folded = String::new();
+    for ch in name.trim().chars() {
+        // A decomposed Vietnamese name carries combining marks; drop them so
+        // the letter underneath survives.
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let folded_char = match lower {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' => 'o',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        if !folded_char.is_ascii_alphanumeric() {
+            folded.push('_');
+        } else if ch.is_uppercase() {
+            folded.push(folded_char.to_ascii_uppercase());
+        } else {
+            folded.push(folded_char);
+        }
+    }
+    let collapsed = collapse_underscores(&folded);
+    let trimmed = collapsed.trim_matches('_').to_string();
+    strip_legal_form_prefix(&trimmed)
+}
+
+fn strip_legal_form_prefix(slug: &str) -> String {
+    let mut out = slug.to_string();
+    for _ in 0..4 {
+        let lower = out.to_lowercase();
+        let hit = LEGAL_FORM_PREFIXES.iter().find(|prefix| {
+            lower.starts_with(&format!("{prefix}_")) && out.len() > prefix.len() + 1
+        });
+        let Some(prefix) = hit else { break };
+        out = out[prefix.len() + 1..].to_string();
+    }
+    out
+}
+
+fn collapse_underscores(value: &str) -> String {
+    let mut out = String::new();
+    let mut previous = false;
+    for ch in value.chars() {
+        if ch == '_' {
+            if !previous {
+                out.push('_');
+            }
+            previous = true;
+        } else {
+            out.push(ch);
+            previous = false;
+        }
+    }
+    out
+}
+
+fn truncate_middle(value: &str, max_length: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= max_length {
+        return value.to_string();
+    }
+    let available = max_length - 1;
+    let head_length = available.div_ceil(2);
+    let tail_length = available / 2;
+    let head: String = chars[..head_length].iter().collect();
+    let tail: String = chars[chars.len() - tail_length..].iter().collect();
+    let joined = collapse_underscores(&format!("{head}_{tail}"));
+    joined.trim_matches('_').to_string()
+}
+
+/// The old app's `extractBaseTaxCode`: strips employee sub-account suffixes
+/// while keeping real branch codes such as `0101234567-001`.
+fn extract_base_tax_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let is_digits = |value: &str, len: usize| {
+        value.len() == len && value.chars().all(|c| c.is_ascii_digit())
+    };
+    let is_alnum = |value: &str| !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric());
+    if let Some((head, rest)) = trimmed.split_once('-')
+        && is_digits(head, 10)
+        && let Some((branch, tail)) = rest.split_once('-')
+        && is_digits(branch, 3)
+        && is_alnum(tail)
+    {
+        return format!("{head}-{branch}");
+    }
+    if let Some((head, rest)) = trimmed.split_once('-')
+        && is_digits(head, 10)
+        && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && is_alnum(rest)
+    {
+        return head.to_string();
+    }
+    if let Some((head, rest)) = trimmed.split_once('-')
+        && is_digits(head, 12)
+        && is_alnum(rest)
+    {
+        return head.to_string();
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        document_range_folder, invoice_file_path, invoice_folder, range_folder, sibling_path,
+        company_file_prefix, document_range_folder, excel_file_name, invoice_file_path,
+        invoice_folder, range_folder, sibling_path,
     };
-    use crate::domain::{DateRange, InvoiceSide};
+    use crate::domain::{Company, DateRange, InvoiceSide};
     use chrono::NaiveDate;
 
     fn date(day: u32) -> NaiveDate {
@@ -261,4 +439,47 @@ mod tests {
         let quarter = DateRange::new(date(1), NaiveDate::from_ymd_opt(2026, 10, 31).unwrap());
         assert_eq!(document_range_folder("c1", quarter), "c1/chungtu");
     }
+    #[test]
+    fn excel_file_name_follows_the_old_projects_rule() {
+        let mut company = Company::new("c1", "Công ty ABC");
+        company.settings.invoices.account.username = "2803238388-U001".into();
+        let range = DateRange::new(
+            chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+        );
+        assert_eq!(
+            excel_file_name(&company, InvoiceSide::Purchase, range),
+            "ABC_muaVao_01-01-2025_31-12-2025.xlsx"
+        );
+        assert_eq!(
+            excel_file_name(&company, InvoiceSide::Sold, range),
+            "ABC_banRa_01-01-2025_31-12-2025.xlsx"
+        );
+        company.name = "CÔNG TY TNHH Đầu Tư (Việt Nam)".into();
+        assert_eq!(company_file_prefix(&company), "Dau_Tu_Viet_Nam");
+        company.name = "Hộ kinh doanh Nguyễn Văn A".into();
+        assert_eq!(company_file_prefix(&company), "Nguyen_Van_A");
+        company.name = "CÔNG TY TNHH".into();
+        assert_eq!(company_file_prefix(&company), "TNHH");
+        company.name.clear();
+        assert_eq!(company_file_prefix(&company), "2803238388");
+        company.settings.invoices.account.username.clear();
+        assert_eq!(company_file_prefix(&company), "tai-hoa-don");
+    }
+
+    #[test]
+    fn long_company_prefixes_are_truncated_in_the_middle() {
+        let mut company = Company::new(
+            "c1",
+            "CÔNG TY TNHH Thương Mại Dịch Vụ Xuất Nhập Khẩu Rất Dài Và Nhiều Ký Tự Cuối",
+        );
+        let prefix = company_file_prefix(&company);
+        assert!(prefix.chars().count() <= 40, "{prefix}");
+        assert!(prefix.starts_with("Thuong_Mai_Dich_Vu"), "{prefix}");
+        assert!(prefix.ends_with("_Tu_Cuoi"), "{prefix}");
+        assert!(!prefix.contains("__") && !prefix.ends_with('_'), "{prefix}");
+        company.name = "Công ty TNHH".into();
+        assert_eq!(company_file_prefix(&company), "TNHH");
+    }
+
 }

@@ -3,7 +3,7 @@
 
 #define MyAppName "Kta"
 #define MyAppExeName "kta.exe"
-#define MyAppVersion "0.2.1"
+#define MyAppVersion "0.2.2"
 
 [Setup]
 AppId={{8E4B1C92-3D6A-4F57-9B2E-71C4A05D9E36}

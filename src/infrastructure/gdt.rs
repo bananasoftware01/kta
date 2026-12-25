@@ -14,7 +14,7 @@ use chrono::NaiveDate;
 use serde_json::Value;
 
 use crate::application::FetchProgress;
-use crate::domain::{DateRange, Invoice, InvoiceSide, InvoiceStatus};
+use crate::domain::{DateRange, Invoice, InvoiceSide, InvoiceStatus, RelatedInvoice};
 
 use super::captcha;
 use super::sqlite::PendingDetail;
@@ -715,6 +715,10 @@ fn invoice_from_row(company_id: &str, row: &Value, side: InvoiceSide) -> Option<
         issued_on,
         partner_name,
         partner_tax_code,
+        related: row
+            .as_object()
+            .map(RelatedInvoice::from_object)
+            .unwrap_or_default(),
         status: status(row["tthai"].as_i64().unwrap_or(1)),
         total_vnd: row["tgtttbso"].as_f64().unwrap_or(0.0).max(0.0).round() as u64,
         detail_loaded: false,
@@ -897,6 +901,25 @@ mod tests {
         assert_eq!(invoice.partner_tax_code, "0101248141");
         assert_eq!(invoice.status, InvoiceStatus::Adjustment);
         assert_eq!(invoice.total_vnd, 1_100_000);
+    }
+
+    #[test]
+    fn a_row_carries_its_related_invoice_fields() {
+        let mut row = row();
+        row["khmshdgoc"] = json!("1");
+        row["khhdgoc"] = json!("1C24TAA");
+        row["shdgoc"] = json!("99");
+        row["tdlhdgoc"] = json!("2025-01-30");
+        row["gchdgoc"] = json!("Điều chỉnh giá");
+        let invoice = invoice_from_row("c1", &row, InvoiceSide::Purchase).expect("mapped");
+        assert_eq!(invoice.related.template, "1");
+        assert_eq!(invoice.related.symbol, "1C24TAA");
+        assert_eq!(invoice.related.number, "99");
+        assert_eq!(
+            invoice.related.issued_on,
+            NaiveDate::from_ymd_opt(2025, 1, 30)
+        );
+        assert_eq!(invoice.related.reason, "Điều chỉnh giá");
     }
 
     #[test]

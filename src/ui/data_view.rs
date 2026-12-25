@@ -29,8 +29,8 @@ use crate::domain::{
 };
 
 use crate::ui::document_table::DocumentTableDelegate;
-use crate::ui::detail_panel::PdfRequested;
-use crate::ui::invoice_table::{InvoiceTableDelegate, PdfCallback, SortCallback};
+use crate::ui::detail_panel::{PdfRequested, RelatedInvoiceRequested};
+use crate::ui::invoice_table::{InvoiceTableDelegate, PdfCallback, RelatedCallback, SortCallback};
 
 pub struct PanelClosed(pub WorkspaceTab);
 pub struct PanelActivated(pub WorkspaceTab);
@@ -273,6 +273,8 @@ pub struct DataViewPanel {
     on_sort: SortCallback,
     /// A row menu click: asks for this invoice's original PDF.
     on_pdf: PdfCallback,
+    /// A row menu click: opens the invoice this one refers to.
+    on_related: RelatedCallback,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -340,6 +342,17 @@ impl DataViewPanel {
             })
         };
 
+        let on_related: RelatedCallback = {
+            let panel = cx.weak_entity();
+            Rc::new(move |invoice, related, cx| {
+                panel
+                    .update(cx, |_, cx| {
+                        cx.emit(RelatedInvoiceRequested { invoice, related })
+                    })
+                    .ok();
+            })
+        };
+
         let mut panel = Self {
             target,
             focus_handle: cx.focus_handle(),
@@ -358,6 +371,7 @@ impl DataViewPanel {
             custom_range: custom_range.clone(),
             on_sort: on_sort.clone(),
             on_pdf: on_pdf.clone(),
+            on_related: on_related.clone(),
             _subscriptions: Vec::new(),
         };
 
@@ -368,6 +382,7 @@ impl DataViewPanel {
             table.update(cx, |state, _| {
                 state.delegate_mut().set_on_sort(Some(on_sort.clone()));
                 state.delegate_mut().set_on_pdf(Some(on_pdf.clone()));
+                state.delegate_mut().set_on_related(Some(on_related.clone()));
             });
         }
 
@@ -518,11 +533,13 @@ impl DataViewPanel {
                     let side = self.side();
                     let on_sort = self.on_sort.clone();
                     let on_pdf = self.on_pdf.clone();
+                    let on_related = self.on_related.clone();
                     let sort = self.filter.sort;
                     state.update(cx, |state, cx| {
                         let mut delegate =
                             InvoiceTableDelegate::with_sort(page, side, sort, Some(on_sort));
                         delegate.set_on_pdf(Some(on_pdf));
+                        delegate.set_on_related(Some(on_related));
                         *state.delegate_mut() = delegate;
                         state.refresh(cx);
                     });
@@ -1679,6 +1696,7 @@ impl EventEmitter<DetailPassRequested> for DataViewPanel {}
 impl EventEmitter<PdfPassRequested> for DataViewPanel {}
 impl EventEmitter<GmailPassRequested> for DataViewPanel {}
 impl EventEmitter<PdfRequested> for DataViewPanel {}
+impl EventEmitter<RelatedInvoiceRequested> for DataViewPanel {}
 impl EventEmitter<ImportXmlRequested> for DataViewPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseTabRequested> for DataViewPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseOtherTabsRequested> for DataViewPanel {}

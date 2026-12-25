@@ -64,6 +64,7 @@ impl XmlImporter {
             issued_on: parsed.issued_on,
             partner_name: parsed.buyer_name.clone(),
             partner_tax_code: parsed.buyer_tax_code.clone(),
+            related: Default::default(),
             status: InvoiceStatus::New,
             total_vnd: parsed.total_vnd,
             detail_loaded: false,

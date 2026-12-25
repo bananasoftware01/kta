@@ -16,11 +16,12 @@ pub use detail::{
 };
 pub use document::{Document, DocumentSource};
 pub use files::{
-    KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, document_file_path, document_folder,
-    document_range_folder, invoice_file_path, invoice_folder, part, range_folder, sibling_path,
+    KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, company_file_prefix, document_file_path,
+    document_folder, document_range_folder, excel_file_name, invoice_file_path, invoice_folder,
+    part, range_folder, sibling_path,
 };
 pub use grouping::{CompanyItem, CompanyItemKind};
-pub use invoice::{Invoice, InvoiceSide, InvoiceStatus, format_vnd};
+pub use invoice::{Invoice, InvoiceSide, InvoiceStatus, RelatedInvoice, format_vnd};
 pub use range::{
     DateRange, Period, PeriodKind, RangeCoverage, month_end, month_start, shift_months,
 };

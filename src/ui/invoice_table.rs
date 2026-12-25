@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use crate::application::{InvoicePage, InvoiceSort, InvoiceSortKey};
-use crate::domain::{Invoice, InvoiceSide, format_vnd};
+use crate::domain::{Invoice, InvoiceSide, RelatedInvoice, format_vnd};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::hover_card::HoverCard;
@@ -16,6 +16,10 @@ pub type SortCallback = Rc<dyn Fn(InvoiceSort, &mut App)>;
 /// The callback the table calls when the row menu asks to view/download the
 /// invoice's original PDF.
 pub type PdfCallback = Rc<dyn Fn(Invoice, &mut App)>;
+
+/// The callback the table calls when the row menu opens an invoice's related
+/// (original) invoice.
+pub type RelatedCallback = Rc<dyn Fn(Invoice, RelatedInvoice, &mut App)>;
 
 pub struct InvoiceTableDelegate {
     data: Rc<[Invoice]>,
@@ -32,6 +36,8 @@ pub struct InvoiceTableDelegate {
     on_sort: Option<SortCallback>,
     /// The panel's handler for the row menu's original-PDF action.
     on_pdf: Option<PdfCallback>,
+    /// The panel's handler for opening the related invoice.
+    on_related: Option<RelatedCallback>,
 }
 
 /// The column key the store can sort by, if it sorts at all.
@@ -141,6 +147,9 @@ impl InvoiceTableDelegate {
                     .text_right()
                     .sortable()
                     .paddings(column_gap()),
+                Column::new("related", "HĐ liên quan")
+                    .width(190.)
+                    .paddings(column_gap()),
                 Column::new("status", "Trạng thái")
                     .width(120.)
                     .text_right()
@@ -150,6 +159,7 @@ impl InvoiceTableDelegate {
             sort,
             on_sort,
             on_pdf: None,
+            on_related: None,
         };
         delegate.show_sort();
         delegate
@@ -180,6 +190,11 @@ impl InvoiceTableDelegate {
     /// Lets the panel hear the row menu's PDF action.
     pub fn set_on_pdf(&mut self, on_pdf: Option<PdfCallback>) {
         self.on_pdf = on_pdf;
+    }
+
+    /// Lets the panel hear the row menu's related-invoice action.
+    pub fn set_on_related(&mut self, on_related: Option<RelatedCallback>) {
+        self.on_related = on_related;
     }
 
     /// Orders the rows by `sort` from the next read on.
@@ -241,6 +256,23 @@ impl TableDelegate for InvoiceTableDelegate {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()))
             }),
         );
+        let menu = if !invoice.related.is_empty() && invoice.related.has_invoice() {
+            match self.on_related.clone() {
+                Some(on_related) => {
+                    let open_invoice = invoice.clone();
+                    let related = invoice.related.clone();
+                    menu.item(
+                        PopupMenuItem::new(format!("Mở hóa đơn liên quan ({})", related.short()))
+                            .on_click(move |_, _, cx| {
+                                on_related(open_invoice.clone(), related.clone(), cx)
+                            }),
+                    )
+                }
+                None => menu,
+            }
+        } else {
+            menu
+        };
         let folder_invoice = invoice.clone();
         let menu = menu.item(
             PopupMenuItem::new("Mở thư mục")
@@ -397,6 +429,17 @@ impl TableDelegate for InvoiceTableDelegate {
                     })
                     .into_any_element()
             }
+            "related" => {
+                if row.related.is_empty() {
+                    div().into_any_element()
+                } else {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(row.related.short())
+                        .into_any_element()
+                }
+            }
             // The status is plain coloured text, right-aligned with the
             // amount: a scan down the column still reads the mix of new,
             // replaced and cancelled invoices, without a heavy tinted band.
@@ -495,6 +538,7 @@ mod tests {
                 "Ngày lập",
                 "Người bán",
                 "Tổng tiền",
+                "HĐ liên quan",
                 "Trạng thái",
             ]
         );

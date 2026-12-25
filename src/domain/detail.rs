@@ -10,7 +10,7 @@
 use chrono::{NaiveDate, TimeDelta};
 use serde_json::{Map, Value};
 
-use super::invoice::format_vnd;
+use super::invoice::{RelatedInvoice, format_vnd};
 
 /// Vietnam is UTC+7 and the portal stamps `tdlap` as UTC midnight, so a date
 /// read straight off the stamp can be a day early.
@@ -97,9 +97,19 @@ pub struct DetailExport {
     pub branch_name: String,
     pub branch_address: String,
     pub branch_tax_code: String,
-    /// `Mẫu số: 1, Ký hiệu: C26TAA, Số: 00000179, Ngày: 01/12/2026` for the
-    /// invoice this one replaces or adjusts.
-    pub related: String,
+    /// The invoice this one replaces or adjusts.
+    pub related: RelatedInvoice,
+    /// `thtttoan`, else the payment method name for `htttoan`.
+    pub payment: String,
+    /// `SoPhuongTien` from the invoice's extra fields.
+    pub license_plate: String,
+    /// Root `ttkhac` as one line, with the amount fields dropped.
+    pub other: String,
+    /// Explicit lookup URL found on the record, when it carries one.
+    pub lookup_url: String,
+    /// Lookup code from explicit fields / `mhdon`, like the old app's
+    /// `Mã tra cứu` column.
+    pub lookup_code: String,
 }
 
 #[derive(Clone)]
@@ -301,7 +311,12 @@ impl InvoiceDetail {
                 branch_name: branch(object).0,
                 branch_address: branch(object).1,
                 branch_tax_code: branch(object).2,
-                related: related(object),
+                related: RelatedInvoice::from_object(object),
+                payment: payment_method(object),
+                license_plate: license_plate(object),
+                other: other_info(object.get("ttkhac")),
+                lookup_url: lookup_url(object),
+                lookup_code: lookup_code(object),
             },
         })
     }
@@ -869,45 +884,6 @@ fn is_branch_tax_code(value: &str) -> bool {
     digits.len() == 13 && (shape.contains('-') || shape.len() == 13)
 }
 
-/// The invoice this one replaces or adjusts, as one line.
-fn related(object: &Map<String, Value>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let template = raw(object.get("khmshdgoc"));
-    if !template.is_empty() {
-        parts.push(format!("Mẫu số: {template}"));
-    }
-    let symbol = raw(object.get("khhdgoc"));
-    if !symbol.is_empty() {
-        parts.push(format!("Ký hiệu: {symbol}"));
-    }
-    // A number is padded to the eight digits an invoice number allows; text is
-    // the number as printed and is kept.
-    match object.get("shdgoc") {
-        Some(Value::Number(_)) => parts.push(format!(
-            "Số: {}",
-            printed_number(&raw(object.get("shdgoc")))
-        )),
-        value => {
-            let printed = raw(value);
-            if !printed.is_empty() {
-                parts.push(format!("Số: {printed}"));
-            }
-        }
-    }
-    let day = raw(object.get("tdlhdgoc"));
-    if !day.is_empty() {
-        let printed = date(&day)
-            .map(|day| day.format("%d/%m/%Y").to_string())
-            .unwrap_or(day.clone());
-        parts.push(format!("Ngày: {printed}"));
-    }
-    let reason = raw(object.get("gchdgoc"));
-    if !reason.is_empty() {
-        parts.push(format!("Lý do: {reason}"));
-    }
-    parts.join(", ")
-}
-
 /// `ttkhac` on one line, skipping the fields that only repeat the amounts.
 fn other_info(value: Option<&Value>) -> String {
     let Some(rows) = value.and_then(Value::as_array) else {
@@ -930,6 +906,189 @@ fn other_info(value: Option<&Value>) -> String {
         parts.push(format!("{field}: {content}"));
     }
     parts.join(", ")
+}
+
+/// `thtttoan`, else the payment method name for the portal's `htttoan` code.
+fn payment_method(object: &Map<String, Value>) -> String {
+    let printed = text(object.get("thtttoan"));
+    if !printed.is_empty() {
+        return printed;
+    }
+    let code = text(object.get("htttoan"));
+    match code.as_str() {
+        "1" => "Tiền mặt".to_string(),
+        "2" => "Chuyển khoản".to_string(),
+        "3" => "Tiền mặt/Chuyển khoản".to_string(),
+        "9" => "TM/CK/Thẻ".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// `SoPhuongTien` from the invoice's extra fields, when the record has one.
+fn license_plate(object: &Map<String, Value>) -> String {
+    for field in ["nbttkhac", "ttkhac", "nmttkhac", "ttttkhac"] {
+        for row in object
+            .get(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if text(row.get("ttruong")) == "SoPhuongTien" {
+                let value = text(row.get("dlieu"));
+                if !value.is_empty() {
+                    return value;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// An explicit lookup URL carried by the record (`lookupUrl`,
+/// `providerLookupUrl`, `providerInfo.lookup`, or an `mhdon` that is a URL).
+fn lookup_url(object: &Map<String, Value>) -> String {
+    for field in ["lookupUrl", "lookup_url", "providerLookupUrl", "provider_lookup_url"] {
+        let value = text(object.get(field));
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    for field in ["providerInfo", "provider_info"] {
+        if let Some(info) = object.get(field)
+            && let Some(value) = info.get("lookup")
+            && !text(Some(value)).is_empty()
+        {
+            return text(Some(value));
+        }
+    }
+    let mhdon = text(object.get("mhdon"));
+    if mhdon.to_lowercase().starts_with("http://") || mhdon.to_lowercase().starts_with("https://") {
+        return mhdon;
+    }
+    String::new()
+}
+
+fn valid_lookup_code(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed.to_lowercase().as_str(),
+        "null" | "undefined" | "[]" | "{}" | "\"\"" | "none" | "n/a"
+    ) {
+        return false;
+    }
+    !trimmed.to_lowercase().starts_with("http://")
+        && !trimmed.to_lowercase().starts_with("https://")
+}
+
+fn clean_lookup_code(value: &str) -> String {
+    let trimmed = value.trim().trim_matches('"').trim_matches('\'').trim();
+    let lower = trimmed.to_lowercase();
+    for prefix in [
+        "mã tra cứu",
+        "mã số bí mật",
+        "ma tra cuu",
+        "ma_tra_cuu",
+        "ma_tracuu",
+        "matracuu",
+        "ma_so_bi_mat",
+        "masobimat",
+        "fkey",
+        "searchkey",
+    ] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed.get(prefix.len()..).unwrap_or("");
+            return rest
+                .trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace())
+                .trim()
+                .to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalized_key(value: &str) -> String {
+    value
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// The old app's `Mã tra cứu`: explicit fields first, then the prioritized
+/// extra-field keys, then the standard GDT `mhdon`.
+fn lookup_code(object: &Map<String, Value>) -> String {
+    for field in ["lookupCode", "lookup_code", "providerLookupInfo", "provider_lookup_info"] {
+        let value = text(object.get(field));
+        if valid_lookup_code(&value) {
+            let code = clean_lookup_code(&value);
+            if !code.is_empty() {
+                return code;
+            }
+        }
+    }
+
+    let priority = [
+        "matracuu",
+        "matracuuhdon",
+        "tracuu",
+        "mtcuu",
+        "fkey",
+        "searchkey",
+        "hilosearchkey",
+        "manhanhdon",
+        "sobaomat",
+        "sbmat",
+        "mabaomat",
+        "masobimat",
+        "invoicecode",
+        "transactionid",
+        "invoiceguid",
+        "guid",
+        "key",
+    ];
+    let mut items: Vec<(String, String)> = Vec::new();
+    for field in ["cttkhac", "ttkhac", "ttttkhac", "nmttkhac"] {
+        for row in object
+            .get(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let key = text(row.get("ttruong"));
+            let value = text(row.get("dlieu"));
+            if !key.is_empty() && !value.is_empty() {
+                items.push((normalized_key(&key), value));
+            }
+        }
+    }
+    for wanted in priority {
+        if let Some((_, value)) = items
+            .iter()
+            .find(|(key, value)| key == wanted && valid_lookup_code(value))
+        {
+            let code = clean_lookup_code(value);
+            if !code.is_empty() {
+                return code;
+            }
+        }
+    }
+    if let Some((_, value)) = items
+        .iter()
+        .find(|(key, value)| key.contains("tracuu") && valid_lookup_code(value))
+    {
+        let code = clean_lookup_code(value);
+        if !code.is_empty() {
+            return code;
+        }
+    }
+    let mhdon = text(object.get("mhdon"));
+    if valid_lookup_code(&mhdon) {
+        return clean_lookup_code(&mhdon);
+    }
+    String::new()
 }
 
 /// `tthhdtrung` on one line: what kind of transport the invoice is for, then the

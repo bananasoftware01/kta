@@ -239,6 +239,7 @@ fn rows_for(company_id: &str, side: InvoiceSide, range: DateRange) -> Vec<Invoic
                 issued_on: day,
                 partner_name: partner_name.into(),
                 partner_tax_code: partner_tax_code.into(),
+                related: Default::default(),
                 status: InvoiceStatus::New,
                 total_vnd: 1_100_000,
                 detail_loaded: false,

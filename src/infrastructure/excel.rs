@@ -1,4 +1,4 @@
-//! Excel export: one workbook, four sheets, straight from the store.
+//! Excel export: one workbook, straight from the store.
 //!
 //! The sheets are the old app's, column for column, so a file exported here
 //! reads the same as one exported there: the same rows, the same figures, the
@@ -6,6 +6,8 @@
 //!
 //! - `Hoa don Chi tiet SP` — one row per invoice line, the invoice written on
 //!   its first line only.
+//! - `DS hoa don` — one row per invoice with every list field, including the
+//!   related invoice and lookup columns.
 //! - `Tong Hop HD` — one row per invoice, with its first line as the note.
 //! - `DS san pham` — one row per line, invoice identity repeated.
 //! - `Bảng kê vat` — one row per invoice and tax rate.
@@ -251,8 +253,44 @@ impl<'a> Facts<'a> {
     }
 
     fn related(&self) -> String {
+        let from_detail = self
+            .export()
+            .map(|export| export.related.display())
+            .unwrap_or_default();
+        if from_detail.is_empty() {
+            self.invoice.related.display()
+        } else {
+            from_detail
+        }
+    }
+
+    fn payment(&self) -> String {
         self.export()
-            .map(|export| export.related.clone())
+            .map(|export| export.payment.clone())
+            .unwrap_or_default()
+    }
+
+    fn license_plate(&self) -> String {
+        self.export()
+            .map(|export| export.license_plate.clone())
+            .unwrap_or_default()
+    }
+
+    fn other_info(&self) -> String {
+        self.export()
+            .map(|export| export.other.clone())
+            .unwrap_or_default()
+    }
+
+    fn lookup_url(&self) -> String {
+        self.export()
+            .map(|export| export.lookup_url.clone())
+            .unwrap_or_default()
+    }
+
+    fn lookup_code(&self) -> String {
+        self.export()
+            .map(|export| export.lookup_code.clone())
             .unwrap_or_default()
     }
 
@@ -286,6 +324,118 @@ fn product_name(item: &DetailItem) -> String {
     } else {
         format!("{} {}", item.name, item.note)
     }
+}
+
+// ----------------------------------------------------------------- list sheet
+
+const LIST_TITLE: &str = "DANH SÁCH HÓA ĐƠN";
+const LIST_HEADER: [&str; 32] = [
+    "LOẠI HÓA ĐƠN",
+    "STT",
+    "MẪU SỐ",
+    "KÝ HIỆU",
+    "SỐ",
+    "NGÀY LẬP",
+    "NGÀY KÝ",
+    "MST NGƯỜI BÁN",
+    "TÊN NGƯỜI BÁN",
+    "ĐỊA CHỈ NGƯỜI BÁN",
+    "MST NGƯỜI MUA",
+    "TÊN NGƯỜI MUA",
+    "ĐỊA CHỈ NGƯỜI MUA",
+    "TỔNG TIỀN CHƯA THUẾ",
+    "TỔNG TIỀN THUẾ",
+    "TỔNG CKTM",
+    "TỔNG PHÍ",
+    "TỔNG THANH TOÁN",
+    "TIỀN TỆ",
+    "TỶ GIÁ",
+    "TRẠNG THÁI",
+    "KQ KIỂM TRA",
+    "Hình thức thanh toán",
+    "Có XML",
+    "Hóa đơn liên quan",
+    "Biển số",
+    "THÔNG TIN KHÁC",
+    "Link tra cứu",
+    "Mã tra cứu",
+    "Tên chi nhánh",
+    "Địa chỉ chi nhánh",
+    "MST chi nhánh",
+];
+const LIST_MONEY: [usize; 5] = [13, 14, 15, 16, 17];
+const LIST_CENTERED: [usize; 8] = [1, 2, 3, 4, 5, 6, 19, 23];
+
+/// The old app's `DS hoa don` sheet: one row per invoice, every list field
+/// from the portal, with the related invoice and lookup columns it carries.
+pub fn list_rows(
+    invoices: &[(Invoice, Option<InvoiceDetail>)],
+    company: &Company,
+) -> Vec<Vec<Cell>> {
+    invoices
+        .iter()
+        .enumerate()
+        .map(|(index, (invoice, detail))| {
+            let facts = Facts::new(invoice, detail.as_ref(), company);
+            let kind = if is_cash_register_symbol(&facts.symbol()) {
+                "HĐ từ máy tính tiền"
+            } else {
+                "HĐ điện tử"
+            };
+            vec![
+                text(kind),
+                Cell::Number((index + 1) as f64),
+                number_or_blank(&facts.template()),
+                text(&facts.symbol()),
+                text(&facts.number()),
+                Cell::Date(facts.date()),
+                Cell::Date(facts.date()),
+                text(&facts.seller_tax_code()),
+                text(&facts.seller_name()),
+                text(&facts.seller_address()),
+                text(&facts.buyer_tax_code()),
+                text(&facts.buyer_name()),
+                text(&facts.buyer_address()),
+                money(facts.before_tax()),
+                Cell::Money(facts.tax()),
+                money(facts.discount()),
+                money(facts.fee()),
+                Cell::Money(facts.total()),
+                text(&facts.currency()),
+                Cell::Number(facts.exchange_rate()),
+                text(&facts.status()),
+                text(&facts.check_result()),
+                text(&facts.payment()),
+                text(if invoice.file_path.is_some() {
+                    "Có"
+                } else {
+                    "Không"
+                }),
+                text(&facts.related()),
+                text(&facts.license_plate()),
+                text(&facts.other_info()),
+                text(&facts.lookup_url()),
+                text(&facts.lookup_code()),
+                text(&facts.branch().0),
+                text(&facts.branch().1),
+                text(&facts.branch().2),
+            ]
+        })
+        .collect()
+}
+
+/// Cash-register invoices have `M` at the type position of their symbol, the
+/// same rule the portal query uses to choose its `sco-query` source.
+fn is_cash_register_symbol(symbol: &str) -> bool {
+    let chars: Vec<char> = symbol.trim().chars().collect();
+    let position = if chars.first().is_some_and(|ch| ch.is_ascii_digit()) {
+        4
+    } else {
+        3
+    };
+    chars
+        .get(position)
+        .is_some_and(|ch| ch.eq_ignore_ascii_case(&'M'))
 }
 
 // ---------------------------------------------------------------- detail sheet
@@ -920,6 +1070,15 @@ pub fn tables(
         });
     }
     if wanted(ExportSheet::InvoiceList) {
+        tables.push(Table {
+            name: "DS hoa don",
+            title: LIST_TITLE,
+            header: &LIST_HEADER,
+            rows: list_rows(invoices, company),
+            money: &LIST_MONEY,
+            totals: &LIST_MONEY,
+            centered: &LIST_CENTERED,
+        });
         // The party columns are named after the side being exported.
         let purchased = invoices
             .first()
@@ -1134,7 +1293,8 @@ fn signed(kind: u32, value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cell, DETAIL_HEADER, build, detail_rows, product_rows, summary_rows, tables, vat_rows,
+        Cell, DETAIL_HEADER, build, detail_rows, list_rows, product_rows, summary_rows, tables,
+        vat_rows,
     };
     use crate::application::ExportSheet;
     use crate::domain::{Company, DateRange, Invoice, InvoiceDetail, InvoiceSide, InvoiceStatus};
@@ -1159,6 +1319,7 @@ mod tests {
             issued_on: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
             partner_name: "Bên bán".into(),
             partner_tax_code: "0106180909".into(),
+            related: Default::default(),
             status: InvoiceStatus::New,
             total_vnd: 1_200_000,
             detail_loaded: false,
@@ -1240,23 +1401,43 @@ mod tests {
     }
 
     #[test]
-    fn only_the_chosen_sheets_are_built() {
-        let pairs = [(invoice("783"), Some(detail()))];
-        assert_eq!(tables(&pairs, &ExportSheet::ALL, &company()).len(), 4);
-        assert_eq!(
-            tables(&pairs, &[ExportSheet::InvoiceList], &company()).len(),
-            1
-        );
-        assert_eq!(
-            tables(&pairs, &[ExportSheet::InvoiceList], &company())[0].name,
-            "Tong Hop HD"
-        );
-        // Nothing chosen means the invoice list, never an empty workbook.
-        assert_eq!(tables(&pairs, &[], &company()).len(), 4);
+    fn the_list_sheet_has_the_old_columns_and_the_related_invoice() {
+        let rows = list_rows(&[(invoice("783"), Some(detail()))], &company());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 32);
+        assert_eq!(rows[0][0], Cell::Text("HĐ điện tử".into()));
+        assert_eq!(rows[0][3], Cell::Text("C26TLV".into()));
+        assert_eq!(rows[0][4], Cell::Text("00000783".into()));
+        assert_eq!(rows[0][5], Cell::Date(invoice("783").issued_on));
+        assert_eq!(rows[0][13], Cell::Money(1_111_111.));
+        assert_eq!(rows[0][17], Cell::Money(1_200_000.));
+        assert_eq!(rows[0][24], Cell::Empty);
+
+        let mut linked = invoice("784");
+        linked.related = crate::domain::RelatedInvoice {
+            template: "1".into(),
+            symbol: "C26TLV".into(),
+            number: "783".into(),
+            ..Default::default()
+        };
+        let rows = list_rows(&[(linked, None)], &company());
+        assert_eq!(rows[0][24], Cell::Text("Mẫu số: 1, Ký hiệu: C26TLV, Số: 783".into()));
     }
 
     #[test]
-    fn the_workbook_holds_four_sheets() {
+    fn only_the_chosen_sheets_are_built() {
+        let pairs = [(invoice("783"), Some(detail()))];
+        assert_eq!(tables(&pairs, &ExportSheet::ALL, &company()).len(), 5);
+        let list_only = tables(&pairs, &[ExportSheet::InvoiceList], &company());
+        assert_eq!(list_only.len(), 2);
+        assert_eq!(list_only[0].name, "DS hoa don");
+        assert_eq!(list_only[1].name, "Tong Hop HD");
+        // Nothing chosen means the invoice list, never an empty workbook.
+        assert_eq!(tables(&pairs, &[], &company()).len(), 5);
+    }
+
+    #[test]
+    fn the_workbook_holds_five_sheets() {
         let range = DateRange::new(
             NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
             NaiveDate::from_ymd_opt(2026, 8, 31).unwrap(),
@@ -1269,7 +1450,7 @@ mod tests {
         )
         .expect("workbook");
         assert!(bytes.starts_with(b"PK"), "xlsx is a zip");
-        assert!(bytes.len() > 8_000, "four sheets, not one empty file");
+        assert!(bytes.len() > 8_000, "five sheets, not one empty file");
     }
 
     /// A cell a row leaves empty must still be written, or it has no border and

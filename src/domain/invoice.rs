@@ -1,4 +1,5 @@
-use chrono::NaiveDate;
+use chrono::{NaiveDate, TimeDelta};
+use serde_json::{Map, Value};
 
 /// Which side of the tax account an invoice sits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -33,6 +34,142 @@ impl std::fmt::Display for InvoiceSide {
     }
 }
 
+/// The invoice a replacement or adjustment refers to (`khmshdgoc`, `khhdgoc`,
+/// `shdgoc`, `tdlhdgoc`, `gchdgoc`). Kept with the row so the list and the
+/// export can show it without opening the detail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelatedInvoice {
+    pub template: String,
+    pub symbol: String,
+    pub number: String,
+    pub issued_on: Option<NaiveDate>,
+    pub reason: String,
+}
+
+impl RelatedInvoice {
+    pub fn is_empty(&self) -> bool {
+        self.template.is_empty()
+            && self.symbol.is_empty()
+            && self.number.is_empty()
+            && self.issued_on.is_none()
+            && self.reason.is_empty()
+    }
+
+    /// Reads the related fields from a portal list row or detail JSON.
+    pub fn from_object(object: &Map<String, Value>) -> Self {
+        let field = |key: &str| match object.get(key) {
+            Some(Value::String(value)) => value.trim().to_string(),
+            Some(Value::Number(value)) => value.to_string(),
+            _ => String::new(),
+        };
+        let raw_date = field("tdlhdgoc");
+        Self {
+            template: field("khmshdgoc"),
+            symbol: field("khhdgoc"),
+            number: field("shdgoc"),
+            issued_on: portal_date(&raw_date),
+            reason: field("gchdgoc"),
+        }
+    }
+
+    /// The old app's `Hóa đơn liên quan` cell text, in the same order.
+    pub fn display(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.template.is_empty() {
+            parts.push(format!("Mẫu số: {}", self.template));
+        }
+        if !self.symbol.is_empty() {
+            parts.push(format!("Ký hiệu: {}", self.symbol));
+        }
+        if !self.number.is_empty() {
+            parts.push(format!("Số: {}", self.number));
+        }
+        if let Some(day) = self.issued_on {
+            parts.push(format!("Ngày: {}", day.format("%d/%m/%Y")));
+        }
+        if !self.reason.is_empty() {
+            parts.push(format!("Lý do: {}", self.reason));
+        }
+        parts.join(", ")
+    }
+
+    /// Whether this row names an invoice the app can look up (number or
+    /// symbol present), rather than only a reason.
+    pub fn has_invoice(&self) -> bool {
+        !self.number.is_empty() || !self.symbol.is_empty()
+    }
+
+    /// The short form for a table cell.
+    pub fn short(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.number.is_empty() {
+            parts.push(format!("Số {}", self.number));
+        }
+        if !self.symbol.is_empty() {
+            parts.push(self.symbol.clone());
+        }
+        if let Some(day) = self.issued_on {
+            parts.push(day.format("%d/%m/%Y").to_string());
+        }
+        if parts.is_empty() {
+            self.display()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// JSON for the invoices table's `related` column.
+    pub fn to_storage(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut map = Map::new();
+        if !self.template.is_empty() {
+            map.insert("khmshdgoc".into(), Value::String(self.template.clone()));
+        }
+        if !self.symbol.is_empty() {
+            map.insert("khhdgoc".into(), Value::String(self.symbol.clone()));
+        }
+        if !self.number.is_empty() {
+            map.insert("shdgoc".into(), Value::String(self.number.clone()));
+        }
+        if let Some(day) = self.issued_on {
+            map.insert(
+                "tdlhdgoc".into(),
+                Value::String(day.format("%Y-%m-%d").to_string()),
+            );
+        }
+        if !self.reason.is_empty() {
+            map.insert("gchdgoc".into(), Value::String(self.reason.clone()));
+        }
+        Value::Object(map).to_string()
+    }
+
+    pub fn from_storage(value: &str) -> Self {
+        if value.trim().is_empty() {
+            return Self::default();
+        }
+        serde_json::from_str::<Value>(value)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .map(|object| Self::from_object(&object))
+            .unwrap_or_default()
+    }
+}
+
+fn portal_date(value: &str) -> Option<NaiveDate> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some((stamp.naive_utc() + TimeDelta::hours(7)).date());
+    }
+    let head: String = value.trim().chars().take(10).collect();
+    NaiveDate::parse_from_str(&head, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(&head, "%d/%m/%Y"))
+        .ok()
+}
+
 /// A Vietnamese electronic invoice as displayed in the result preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invoice {
@@ -50,6 +187,8 @@ pub struct Invoice {
     pub issued_on: NaiveDate,
     pub partner_name: String,
     pub partner_tax_code: String,
+    /// The original invoice this replacement/adjustment refers to, when any.
+    pub related: RelatedInvoice,
     pub status: InvoiceStatus,
     /// Total payable in whole Vietnamese đồng, never floating point.
     pub total_vnd: u64,
@@ -246,6 +385,7 @@ mod tests {
             issued_on: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
             partner_name: String::new(),
             partner_tax_code: String::new(),
+            related: Default::default(),
             status: InvoiceStatus::New,
             total_vnd: 1_100_000,
             detail_loaded: false,
@@ -259,5 +399,31 @@ mod tests {
         invoice.partner_name.clear();
         invoice.side = InvoiceSide::Purchase;
         assert_eq!(invoice.partner_label(), "");
+    }
+
+    #[test]
+    fn related_invoice_reads_displays_and_round_trips_through_storage() {
+        let object: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "khmshdgoc": "1",
+            "khhdgoc": "1C24TAA",
+            "shdgoc": 100,
+            "tdlhdgoc": "2025-06-30T17:00:00Z",
+            "gchdgoc": "Sai thông tin"
+        }))
+        .unwrap();
+        let related = RelatedInvoice::from_object(&object);
+        assert_eq!(related.template, "1");
+        assert_eq!(related.symbol, "1C24TAA");
+        assert_eq!(related.number, "100");
+        assert_eq!(
+            related.issued_on,
+            NaiveDate::from_ymd_opt(2025, 7, 1)
+        );
+        assert_eq!(
+            related.display(),
+            "Mẫu số: 1, Ký hiệu: 1C24TAA, Số: 100, Ngày: 01/07/2025, Lý do: Sai thông tin"
+        );
+        assert_eq!(RelatedInvoice::from_storage(&related.to_storage()), related);
+        assert!(RelatedInvoice::default().is_empty());
     }
 }

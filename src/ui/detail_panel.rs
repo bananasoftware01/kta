@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::application::{WorkspaceTab, XmlImport};
-use crate::domain::{Invoice, InvoiceDetail, InvoiceSide, Party, format_vnd};
+use crate::domain::{Invoice, InvoiceDetail, InvoiceSide, Party, RelatedInvoice, format_vnd};
 
 use crate::ui::detail_items_table::DetailItemsDelegate;
 use crate::ui::webview::EmbeddedWebView;
@@ -134,6 +134,13 @@ pub struct PdfRequested(pub Invoice);
 
 /// The user asked to find this invoice's original PDF in the company's Gmail.
 pub struct GmailPdfRequested(pub Invoice);
+
+/// The user asked to open the original invoice a replacement/adjustment
+/// refers to.
+pub struct RelatedInvoiceRequested {
+    pub invoice: Invoice,
+    pub related: RelatedInvoice,
+}
 
 /// This invoice's tab came to the front, with the list it was opened from, so
 /// the title bar can point back there.
@@ -1086,6 +1093,66 @@ impl InvoiceDetailPanel {
         }
     }
 
+    /// The related/original invoice, from the detail when it has one and from
+    /// the list row otherwise.
+    fn related(&self) -> Option<&RelatedInvoice> {
+        if let Some(detail) = &self.detail
+            && !detail.export.related.is_empty()
+        {
+            return Some(&detail.export.related);
+        }
+        (!self.invoice.related.is_empty()).then_some(&self.invoice.related)
+    }
+
+    fn related_block(&self, related: &RelatedInvoice, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let mut list = DescriptionList::horizontal()
+            .columns(1)
+            .bordered(false)
+            .label_width(px(110.));
+        if !related.template.is_empty() {
+            list = list.item("Mẫu số", related.template.clone(), 1);
+        }
+        if !related.symbol.is_empty() {
+            list = list.item("Ký hiệu", related.symbol.clone(), 1);
+        }
+        if !related.number.is_empty() {
+            list = list.item("Số", related.number.clone(), 1);
+        }
+        if let Some(day) = related.issued_on {
+            list = list.item("Ngày", day.format("%d/%m/%Y").to_string(), 1);
+        }
+        if !related.reason.is_empty() {
+            list = list.item("Lý do", related.reason.clone(), 1);
+        }
+        let related_click = related.clone();
+        let mut block = v_flex()
+            .w_full()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(theme.muted.opacity(0.25))
+            .child(self.caption("Hóa đơn liên quan", cx))
+            .child(list);
+        if related.has_invoice() {
+            block = block.child(
+                Button::new("detail-related-open")
+                    .xsmall()
+                    .with_variant(ButtonVariant::Secondary)
+                    .icon(IconName::ChevronRight)
+                    .label(format!("Mở hóa đơn liên quan ({})", related.short()))
+                    .tooltip("Mở hóa đơn gốc mà hóa đơn này thay thế hoặc điều chỉnh")
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        cx.emit(RelatedInvoiceRequested {
+                            invoice: panel.invoice.clone(),
+                            related: related_click.clone(),
+                        })
+                    })),
+            );
+        }
+        block.into_any_element()
+    }
+
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
 
@@ -1123,6 +1190,7 @@ impl InvoiceDetailPanel {
         // The table takes the height its rows need, so a one-line invoice does
         // not leave a scrolling hole and a long one still scrolls in place.
         let table_height = (detail.items.len() as f32 * 32.0 + 40.0).clamp(80.0, 420.0);
+        let related = self.related().cloned();
 
         v_flex()
             .id("invoice-detail")
@@ -1139,6 +1207,9 @@ impl InvoiceDetailPanel {
                     .child(self.party("Người bán", &detail.seller, cx))
                     .child(self.party("Người mua", &detail.buyer, cx)),
             )
+            .when_some(related, |panel, related| {
+                panel.child(self.related_block(&related, cx))
+            })
             .child(
                 v_flex()
                     .w_full()
@@ -1290,6 +1361,7 @@ impl EventEmitter<DetailClosed> for InvoiceDetailPanel {}
 impl EventEmitter<DetailReloadRequested> for InvoiceDetailPanel {}
 impl EventEmitter<PdfRequested> for InvoiceDetailPanel {}
 impl EventEmitter<GmailPdfRequested> for InvoiceDetailPanel {}
+impl EventEmitter<RelatedInvoiceRequested> for InvoiceDetailPanel {}
 impl EventEmitter<XmlImported> for InvoiceDetailPanel {}
 impl EventEmitter<DetailActivated> for InvoiceDetailPanel {}
 impl EventEmitter<crate::ui::tab_menu::CloseTabRequested> for InvoiceDetailPanel {}
@@ -1335,6 +1407,7 @@ mod tests {
             issued_on: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
             partner_name: "CÔNG TY TNHH TƯ VẤN THUẾ LONG VIỆT".into(),
             partner_tax_code: "0106180909".into(),
+            related: Default::default(),
             status: InvoiceStatus::New,
             total_vnd: 1_200_000,
             detail_loaded: true,

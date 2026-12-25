@@ -13,7 +13,7 @@ use crate::application::{
 };
 use crate::domain::{
     Account, Company, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail, InvoiceSide,
-    KIND_HTML, KIND_PDF, KIND_XML, Period,
+    KIND_HTML, KIND_PDF, KIND_XML, Period, RelatedInvoice, excel_file_name,
 };
 use chrono::Datelike as _;
 use gpui_kit::base::TestTextExt as _;
@@ -36,7 +36,7 @@ use crate::ui::data_view::{
 };
 use crate::ui::detail_panel::{
     DetailActivated, DetailClosed, DetailReloadRequested, DetailState, GmailPdfRequested,
-    InvoiceDetailPanel, PdfRequested, PendingImport, XmlImported,
+    InvoiceDetailPanel, PdfRequested, PendingImport, RelatedInvoiceRequested, XmlImported,
 };
 use crate::ui::document_detail_panel::{
     DocumentDetailActivated, DocumentDetailClosed, DocumentDetailPanel,
@@ -3659,13 +3659,7 @@ impl Root {
             .unwrap_or_else(|| {
                 crate::domain::Company::new(tab.company_id.clone(), tab.company_name.clone())
             });
-        let name = format!(
-            "{}-{}-{}_den_{}.xlsx",
-            slug(&tab.company_name),
-            side.as_str().to_lowercase(),
-            query.range.from.format("%Y%m%d"),
-            query.range.to.format("%Y%m%d"),
-        );
+        let name = excel_file_name(&company, side, query.range);
         let range = query.range;
 
         cx.spawn(async move |root, cx| {
@@ -3896,6 +3890,62 @@ impl Root {
         detail.zip(detail_json)
     }
 
+    /// Opens the original invoice a replacement/adjustment refers to. The row
+    /// has to be in the store already; if it is not, say which period to read.
+    fn open_related_invoice(
+        &mut self,
+        invoice: Invoice,
+        related: RelatedInvoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !related.has_invoice() {
+            return;
+        }
+        let Some(company) = self.workspace.company(&invoice.company_id).cloned() else {
+            self.sync_error = Some("Không tìm thấy công ty của hóa đơn này".into());
+            cx.notify();
+            return;
+        };
+        let symbol = if related.symbol.trim().is_empty() {
+            invoice.symbol.clone()
+        } else {
+            related.symbol.clone()
+        };
+        match self.workspace.find_related(
+            &invoice.company_id,
+            invoice.side,
+            &invoice.seller_tax_code,
+            &symbol,
+            &related.number,
+        ) {
+            Ok(Some(original)) => {
+                let target = WorkspaceTab::new(
+                    company.id,
+                    company.name,
+                    CompanyItemKind::Invoices(invoice.side),
+                );
+                self.show_detail(target, original, window, cx);
+            }
+            Ok(None) => {
+                let hint = match related.issued_on {
+                    Some(day) => format!("hãy tải kỳ {} trước", day.format("%m/%Y")),
+                    None => "hãy tải kỳ chứa hóa đơn này trước".to_string(),
+                };
+                self.sync_error = Some(format!(
+                    "Chưa có hóa đơn liên quan {} trong dữ liệu đã tải — {}.",
+                    related.short(),
+                    hint
+                ));
+                cx.notify();
+            }
+            Err(error) => {
+                self.sync_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     /// Opens one declaration in its own center tab: its metadata and the
     /// rendered original XML, reused when the same declaration is clicked again.
     fn show_document_detail(
@@ -4070,6 +4120,13 @@ impl Root {
                 root.open_pdf_for_invoice(event.0.clone(), window, cx);
             },
         );
+        let sub_related = cx.subscribe_in(
+            &panel,
+            window,
+            |root, _, event: &RelatedInvoiceRequested, window, cx| {
+                root.open_related_invoice(event.invoice.clone(), event.related.clone(), window, cx);
+            },
+        );
         let sub_gmail_pdf = cx.subscribe_in(
             &panel,
             window,
@@ -4175,6 +4232,7 @@ impl Root {
         self._subscriptions.push(sub_activated);
         self._subscriptions.push(sub_reload);
         self._subscriptions.push(sub_pdf);
+        self._subscriptions.push(sub_related);
         self._subscriptions.push(sub_gmail_pdf);
         self._subscriptions.push(sub_imported);
 
@@ -4416,6 +4474,14 @@ impl Root {
             },
         );
         self._subscriptions.push(sub_pdf);
+        let sub_related = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &RelatedInvoiceRequested, window, cx| {
+                root.open_related_invoice(event.invoice.clone(), event.related.clone(), window, cx);
+            },
+        );
+        self._subscriptions.push(sub_related);
         let sub_fetch = cx.subscribe_in(
             panel,
             window,
@@ -4712,7 +4778,6 @@ fn files_to_export(
     plan
 }
 
-/// A file-name-safe form of a company name.
 /// The parent folder a batch file export writes into. Kept short (kind + two
 /// dates) so a deep destination path stays under Windows' path limit.
 fn export_folder_name(range: DateRange, kind: &str) -> String {
@@ -4722,26 +4787,6 @@ fn export_folder_name(range: DateRange, kind: &str) -> String {
         range.from.format("%Y%m%d"),
         range.to.format("%Y%m%d"),
     )
-}
-
-fn slug(name: &str) -> String {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim_matches('-').to_string();
-    if cleaned.is_empty() {
-        "kta".into()
-    } else {
-        cleaned
-    }
 }
 
 impl Root {
@@ -5696,6 +5741,7 @@ mod tests {
             issued_on: month_start(Local::now().date_naive()),
             partner_name: "CÔNG TY MOCK A".into(),
             partner_tax_code: "0109744141".into(),
+            related: Default::default(),
             status: InvoiceStatus::New,
             total_vnd: 1_100_000,
         }
@@ -8454,6 +8500,7 @@ mod tests {
             issued_on: NaiveDate::from_ymd_opt(2024, 5, 2).unwrap(),
             partner_name: "Bên bán".into(),
             partner_tax_code: "0106180909".into(),
+            related: Default::default(),
             status: InvoiceStatus::New,
             total_vnd: 1_200_000,
             detail_loaded: true,
