@@ -361,17 +361,8 @@ impl Panel for ExplorerPanel {
         })
     }
 
-    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        h_flex()
-            .gap_1p5()
-            .items_center()
-            .child(
-                Icon::new(IconName::Building2)
-                    .small()
-                    .text_color(theme.primary),
-            )
-            .child("Công ty")
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        h_flex().gap_1p5().items_center().child("Công ty")
     }
 
     /// The one action this panel has: adding a company. It sits in the title

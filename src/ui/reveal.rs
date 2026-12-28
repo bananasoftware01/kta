@@ -160,9 +160,13 @@ pub fn reveal_path(path: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let path = native_path(path);
+        use std::os::windows::process::CommandExt as _;
+        // `Command::arg` quotes the whole argument when the path has a space,
+        // turning `/select,C:\...` into `"/select,C:\..."`; Explorer then
+        // cannot parse the switch and opens Documents instead. Pass the
+        // Explorer command line raw, quoting only the path.
         let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(explorer_select_argument(path))
             .spawn();
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -193,6 +197,13 @@ fn open_windows(path: &Path) {
 #[cfg(target_os = "windows")]
 fn native_path(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+}
+
+/// The `/select` command line Explorer expects: the switch and path stay one
+/// token, with only the path quoted so spaces survive.
+#[cfg(any(target_os = "windows", test))]
+fn explorer_select_argument(path: &Path) -> String {
+    format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\"))
 }
 
 fn sibling(invoice: &Invoice, kind: &str) -> Option<PathBuf> {
@@ -245,5 +256,15 @@ mod tests {
     fn a_file_knows_its_month_folder() {
         let xml = "c1/purchase/2026/08/xml/2026-08-14_0106180909-C26TLV-783.xml";
         assert_eq!(parent_of(xml), "c1/purchase/2026/08/xml");
+    }
+
+    #[test]
+    fn windows_select_quotes_only_the_path() {
+        assert_eq!(
+            super::explorer_select_argument(std::path::Path::new(
+                r"C:\Users\Nguyen Van A\Downloads\bao-cao.xlsx"
+            )),
+            r#"/select,"C:\Users\Nguyen Van A\Downloads\bao-cao.xlsx""#
+        );
     }
 }

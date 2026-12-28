@@ -300,12 +300,9 @@ impl GdtClient {
                 progress.add_expected(total as usize);
                 expected_added = total > 0;
             }
-            let mut page_rows = 0;
-            invoices.extend(rows.iter().filter_map(|row| {
-                page_rows += 1;
-                invoice_from_row(company_id, row, side)
-            }));
-            progress.add_page(page_rows);
+            let page_invoices = invoices_from_rows(company_id, &rows, side);
+            progress.add_invoices(&page_invoices);
+            invoices.extend(page_invoices);
             state = json["state"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -681,12 +678,29 @@ pub fn is_transient(message: &str) -> bool {
     .any(|needle| message.contains(needle))
 }
 
-/// One list row as the domain invoice. Rows without a number or a date are
-/// skipped: nothing in the table could identify them.
+/// Maps a portal page's rows, skipping only rows no date can place in the table.
+fn invoices_from_rows(
+    company_id: &str,
+    rows: &[Value],
+    side: InvoiceSide,
+) -> Vec<Invoice> {
+    rows.iter()
+        .filter_map(|row| invoice_from_row(company_id, row, side))
+        .collect()
+}
+
+/// One list row as the domain invoice. A row without any readable date is
+/// skipped: the table filters by issue date and cannot place it in a range.
 fn invoice_from_row(company_id: &str, row: &Value, side: InvoiceSide) -> Option<Invoice> {
     let number = text(row, "shdon");
     let symbol = text(row, "khhdon");
-    let issued_on = date(&text(row, "tdlap"))?;
+    // The portal's list row may leave `tdlap` empty for some invoices. The
+    // billing month (`thlap`) and the creation stamps still place the row in
+    // its month instead of silently losing it from the table.
+    let issued_on = date(&text(row, "tdlap"))
+        .or_else(|| month_date(&text(row, "thlap")))
+        .or_else(|| date(&text(row, "ntao")))
+        .or_else(|| date(&text(row, "ncnhat")))?;
     // The partner is whoever is on the other side of the trade.
     let (partner_name, partner_tax_code) = match side {
         InvoiceSide::Sold => (text(row, "nmten"), text(row, "nmmst")),
@@ -741,13 +755,39 @@ fn text(row: &Value, key: &str) -> String {
 /// taking its first ten characters would put every invoice one day early. The
 /// shift is what the old app's `formatDate` did too.
 fn date(value: &str) -> Option<NaiveDate> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
     if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(value) {
         return Some((stamp.naive_utc() + chrono::TimeDelta::hours(7)).date());
+    }
+    // Some providers send an offset without the colon (`+0700`) or a space
+    // before it; both are the same instant and must shift to Vietnam time too.
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+    ] {
+        if let Ok(stamp) = chrono::DateTime::parse_from_str(value, format) {
+            return Some((stamp.naive_utc() + chrono::TimeDelta::hours(7)).date());
+        }
     }
     let head: String = value.chars().take(10).collect();
     NaiveDate::parse_from_str(&head, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(&head, "%d/%m/%Y"))
         .ok()
+}
+
+/// `thlap` is the invoice's billing month as `YYYYMM`, used when `tdlap` is
+/// missing; the first of that month keeps it inside the right period.
+fn month_date(value: &str) -> Option<NaiveDate> {
+    let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() < 6 {
+        return None;
+    }
+    let year = digits.get(0..4)?.parse().ok()?;
+    let month = digits.get(4..6)?.parse().ok()?;
+    NaiveDate::from_ymd_opt(year, month, 1)
 }
 
 /// `tthai`: 1 new, 2 replacement, 3 adjustment, 4 replaced, 5 adjusted, 6 cancelled.
@@ -934,6 +974,46 @@ mod tests {
         let mut row = row();
         row["tdlap"] = json!("");
         assert!(invoice_from_row("c1", &row, InvoiceSide::Purchase).is_none());
+    }
+
+    #[test]
+    fn a_row_with_no_issue_stamp_falls_back_to_its_billing_month_or_creation() {
+        let mut row = row();
+        row["tdlap"] = json!(null);
+        row["thlap"] = json!(202506);
+        let invoice = invoice_from_row("c1", &row, InvoiceSide::Purchase).expect("by thlap");
+        assert_eq!(
+            invoice.issued_on,
+            NaiveDate::from_ymd_opt(2025, 6, 1).unwrap()
+        );
+
+        row.as_object_mut().unwrap().remove("thlap");
+        row["ntao"] = json!("2025-07-09T06:52:09.797Z");
+        let invoice = invoice_from_row("c1", &row, InvoiceSide::Purchase).expect("by ntao");
+        assert_eq!(
+            invoice.issued_on,
+            NaiveDate::from_ymd_opt(2025, 7, 9).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_stamp_with_a_colonless_offset_is_read_in_vietnam_time() {
+        let mut row = row();
+        row["tdlap"] = json!("2025-06-29T17:00:00+0000");
+        let invoice = invoice_from_row("c1", &row, InvoiceSide::Purchase).expect("mapped");
+        assert_eq!(
+            invoice.issued_on,
+            NaiveDate::from_ymd_opt(2025, 6, 30).unwrap()
+        );
+    }
+
+    #[test]
+    fn unreadable_rows_are_not_counted_as_invoices() {
+        let mut bad = row();
+        bad["tdlap"] = json!("");
+        let rows = vec![row(), bad];
+        let mapped = invoices_from_rows("c1", &rows, InvoiceSide::Purchase);
+        assert_eq!(mapped.len(), 1);
     }
 
     #[test]

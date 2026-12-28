@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::NaiveDateTime;
@@ -398,6 +399,9 @@ pub struct FetchProgress {
     /// Rows the portal says this range holds. Used for the progress bar only;
     /// paging never trusts it.
     expected: AtomicUsize,
+    /// Portal ids already counted, so a row returned by both invoice sources
+    /// (or two overlapping pages) is not counted twice in the read's total.
+    seen: Mutex<HashSet<String>>,
 }
 
 impl FetchProgress {
@@ -413,6 +417,22 @@ impl FetchProgress {
     pub fn add_page(&self, invoices: usize) {
         self.pages.fetch_add(1, Ordering::Relaxed);
         self.invoices.fetch_add(invoices, Ordering::Relaxed);
+    }
+
+    /// One portal page arrived, counting only invoices not seen before.
+    pub fn add_invoices(&self, invoices: &[Invoice]) {
+        self.pages.fetch_add(1, Ordering::Relaxed);
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut new = 0usize;
+        for invoice in invoices {
+            if seen.insert(invoice.id.clone()) {
+                new += 1;
+            }
+        }
+        self.invoices.fetch_add(new, Ordering::Relaxed);
     }
 
     /// How many rows the whole read expects, summed from each portal query
@@ -1003,6 +1023,32 @@ mod tests {
         progress.add_page(60);
         assert_eq!(progress.invoices(), 100);
         assert_eq!(progress.list_fraction(), Some(1.0));
+    }
+
+    #[test]
+    fn progress_counts_a_repeated_invoice_once() {
+        let invoice = |id: &str| Invoice {
+            id: id.into(),
+            company_id: "c1".into(),
+            side: InvoiceSide::Sold,
+            number: "1".into(),
+            symbol: "K25THA".into(),
+            symbol_template: "1".into(),
+            seller_tax_code: "0101248141".into(),
+            issued_on: chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            partner_name: String::new(),
+            partner_tax_code: String::new(),
+            related: Default::default(),
+            status: InvoiceStatus::New,
+            total_vnd: 0,
+            detail_loaded: false,
+            file_path: None,
+        };
+        let progress = FetchProgress::default();
+        progress.add_invoices(&[invoice("a"), invoice("b")]);
+        progress.add_invoices(&[invoice("b"), invoice("c")]);
+        assert_eq!(progress.invoices(), 3);
+        assert_eq!(progress.pages(), 2);
     }
 
     #[test]
