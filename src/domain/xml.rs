@@ -66,7 +66,7 @@ impl Node {
     /// The text of the first child with one of `names`, trimmed.
     fn text_of(&self, names: &[&str]) -> String {
         self.child(names)
-            .map(|child| child.text.clone())
+            .map(|child| child.text.trim().to_string())
             .unwrap_or_default()
     }
 }
@@ -186,6 +186,206 @@ pub fn parse_invoice_xml(bytes: &[u8]) -> Result<ParsedInvoice, String> {
     })
 }
 
+
+/// Writes a portal detail JSON as invoice XML. The portal refuses the original
+/// XML for some invoices, so the JSON detail becomes the record in the same
+/// `HDon/DLHDon` shape `parse_invoice_xml` reads, which keeps XML export and the
+/// original-PDF lookup working without the portal's file.
+pub fn json_to_xml(data: &str) -> Result<String, String> {
+    let value: Value = serde_json::from_str(data).map_err(|error| error.to_string())?;
+    let object = value
+        .as_object()
+        .ok_or("Chi tiết hóa đơn không phải đối tượng JSON")?;
+    let field = |key: &str| object.get(key).map(json_text).unwrap_or_default();
+    let issued_on = nlap_date(&field("tdlap"))
+        .or_else(|| nlap_date(&field("ntao")))
+        .ok_or("Chi tiết hóa đơn thiếu ngày lập (tdlap)")?;
+
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<HDon><DLHDon><TTChung>");
+    tag(&mut xml, "KHMSHDon", &field("khmshdon"));
+    tag(&mut xml, "KHHDon", &field("khhdon"));
+    let number = {
+        let printed = field("shdonText");
+        if printed.is_empty() { field("shdon") } else { printed }
+    };
+    tag(&mut xml, "SHDon", &number);
+    tag(&mut xml, "NLap", &issued_on.format("%Y-%m-%d").to_string());
+    let form = {
+        let value = field("thdon");
+        if value.is_empty() { field("tlhdon") } else { value }
+    };
+    tag(&mut xml, "THDon", &form);
+    tag(&mut xml, "DVTTe", &field("dvtte"));
+    tag(&mut xml, "TGia", &field("tgia"));
+    let payment = {
+        let value = field("thtttoan");
+        if value.is_empty() { field("htttoan") } else { value }
+    };
+    tag(&mut xml, "HTTToan", &payment);
+    tag(&mut xml, "MSTTCGP", &field("msttcgp"));
+    tag(&mut xml, "TVanDNKNTT", &field("tvandnkntt"));
+
+    xml.push_str("<NBan>");
+    tag(&mut xml, "MST", &field("nbmst"));
+    tag(&mut xml, "Ten", &field("nbten"));
+    tag(&mut xml, "DChi", &field("nbdchi"));
+    tag(&mut xml, "SDThoai", &field("nbsdthoai"));
+    tag(&mut xml, "STKNHang", &field("nbstkhoan"));
+    tag(&mut xml, "TNHang", &field("nbtnhang"));
+    tag(&mut xml, "DCTDTu", &field("nbdctdtu"));
+    tag(&mut xml, "Fax", &field("nbfax"));
+    extra_block(&mut xml, "TTKhac", object.get("nbttkhac"));
+    xml.push_str("</NBan>");
+
+    xml.push_str("<NMua>");
+    tag(&mut xml, "MST", &field("nmmst"));
+    tag(&mut xml, "Ten", &field("nmten"));
+    let person = field("nmtnmua");
+    if !person.is_empty() {
+        tag(&mut xml, "HVTNMHang", &person);
+    }
+    tag(&mut xml, "DChi", &field("nmdchi"));
+    tag(&mut xml, "STKNHang", &field("nmstkhoan"));
+    tag(&mut xml, "TNHang", &field("nmtnhang"));
+    tag(&mut xml, "DCTDTu", &field("nmdctdtu"));
+    tag(&mut xml, "MKHang", &field("mkhang"));
+    extra_block(&mut xml, "TTKhac", object.get("nmttkhac"));
+    xml.push_str("</NMua>");
+
+    extra_block(&mut xml, "TTKhac", object.get("ttkhac"));
+    xml.push_str("</TTChung><NDHDon><DSHHDVu>");
+
+    if let Some(items) = object.get("hdhhdvu").and_then(Value::as_array) {
+        for item in items {
+            let Some(item) = item.as_object() else { continue };
+            let item_field = |key: &str| item.get(key).map(json_text).unwrap_or_default();
+            xml.push_str("<HHDVu>");
+            tag(&mut xml, "STT", &item_field("stt"));
+            tag(&mut xml, "MHHDVu", &item_field("mhhdvu"));
+            tag(&mut xml, "THHDVu", &item_field("ten"));
+            tag(&mut xml, "DVTinh", &item_field("dvtinh"));
+            tag(&mut xml, "SLuong", &item_field("sluong"));
+            tag(&mut xml, "DGia", &item_field("dgia"));
+            let rate = {
+                let label = item_field("ltsuat");
+                if !label.is_empty() {
+                    label
+                } else {
+                    item.get("tsuat")
+                        .and_then(Value::as_f64)
+                        .map(|rate| format!("{}%", rate * 100.0))
+                        .unwrap_or_default()
+                }
+            };
+            tag(&mut xml, "TSUat", &rate);
+            tag(&mut xml, "ThTien", &item_field("thtien"));
+            if item.get("tthue").is_some_and(|value| !value.is_null()) {
+                tag(&mut xml, "TThue", &item_field("tthue"));
+            }
+            tag(&mut xml, "TLCKhau", &item_field("tlckhau"));
+            tag(&mut xml, "STCKhau", &item_field("stckhau"));
+            tag(&mut xml, "TChat", &item_field("tchat"));
+            extra_block(&mut xml, "TTKhac", item.get("ttkhac"));
+            extra_block(&mut xml, "TTHHDTrung", item.get("tthhdtrung"));
+            xml.push_str("</HHDVu>");
+        }
+    }
+
+    xml.push_str("</DSHHDVu><TToan>");
+    tag(&mut xml, "TgTCThue", &field("tgtcthue"));
+    tag(&mut xml, "TgTThue", &field("tgtthue"));
+    tag(&mut xml, "TgTTTBSo", &field("tgtttbso"));
+    tag(&mut xml, "TgTTTBChu", &field("tgtttbchu"));
+    tag(&mut xml, "TgtPhi", &field("tgtphi"));
+    tag(&mut xml, "TTCKTMai", &field("ttcktmai"));
+    xml.push_str("<THTTLTSuat>");
+    if let Some(groups) = object.get("thttltsuat").and_then(Value::as_array) {
+        for group in groups {
+            let Some(group) = group.as_object() else { continue };
+            let group_field = |key: &str| group.get(key).map(json_text).unwrap_or_default();
+            xml.push_str("<LTSuat>");
+            tag(&mut xml, "TSuat", &group_field("tsuat"));
+            tag(&mut xml, "ThTien", &group_field("thtien"));
+            tag(&mut xml, "TThue", &group_field("tthue"));
+            xml.push_str("</LTSuat>");
+        }
+    }
+    xml.push_str("</THTTLTSuat></TToan></NDHDon></DLHDon>");
+    tag(&mut xml, "NBKy", &field("nbcks"));
+    tag(&mut xml, "NKy", &field("nky"));
+    xml.push_str("</HDon>");
+    Ok(xml)
+}
+
+fn json_text(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.trim().to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Bool(value) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn nlap_date(value: &str) -> Option<NaiveDate> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some((stamp.naive_utc() + TimeDelta::hours(VN_OFFSET_HOURS)).date());
+    }
+    issue_date(value)
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn tag(xml: &mut String, name: &str, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    xml.push('<');
+    xml.push_str(name);
+    xml.push('>');
+    xml.push_str(&xml_escape(value));
+    xml.push_str("</");
+    xml.push_str(name);
+    xml.push('>');
+}
+
+fn extra_block(xml: &mut String, name: &str, rows: Option<&Value>) {
+    let Some(rows) = rows.and_then(Value::as_array) else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    xml.push('<');
+    xml.push_str(name);
+    xml.push('>');
+    for row in rows {
+        let Some(row) = row.as_object() else { continue };
+        let field = |key: &str| row.get(key).map(json_text).unwrap_or_default();
+        xml.push_str("<TTin>");
+        if name == "TTHHDTrung" {
+            tag(xml, "LHHDTrung", &field("lhhdtrung"));
+        }
+        tag(xml, "TTruong", &field("ttruong"));
+        tag(xml, "KDLieu", &field("kdlieu"));
+        tag(xml, "DLieu", &field("dlieu"));
+        xml.push_str("</TTin>");
+    }
+    xml.push_str("</");
+    xml.push_str(name);
+    xml.push('>');
+}
+
 /// Writes one string field, skipping the empty ones so the reader falls back the
 /// way it does for the portal's own answers.
 fn set(map: &mut Map<String, Value>, key: &str, value: String) {
@@ -301,7 +501,9 @@ fn find<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
 /// declaration, comments and processing instructions dropped.
 fn parse_tree(text: &str) -> Result<Node, String> {
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
+    // Keep spaces around entity references (`A &amp; B`); `text_of` trims the
+    // final value, so element indentation still does not leak into fields.
+    reader.config_mut().trim_text(false);
     let mut root = Node {
         name: String::new(),
         text: String::new(),
@@ -331,6 +533,32 @@ fn parse_tree(text: &str) -> Result<Node, String> {
                     current
                         .text
                         .push_str(&value.xml10_content().map_err(|error| error.to_string())?);
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if let Some(current) = stack.last_mut() {
+                    let raw = String::from_utf8_lossy(reference.as_ref()).to_string();
+                    let decoded = reference
+                        .resolve_char_ref()
+                        .ok()
+                        .flatten()
+                        .map(|character| character.to_string())
+                        .or_else(|| match raw.as_str() {
+                            "amp" => Some("&".into()),
+                            "lt" => Some("<".into()),
+                            "gt" => Some(">".into()),
+                            "quot" => Some("\"".into()),
+                            "apos" => Some("'".into()),
+                            _ => None,
+                        });
+                    match decoded {
+                        Some(text) => current.text.push_str(&text),
+                        None => {
+                            current.text.push('&');
+                            current.text.push_str(&raw);
+                            current.text.push(';');
+                        }
+                    }
                 }
             }
             Ok(Event::CData(value)) => {
@@ -480,6 +708,37 @@ mod tests {
 
         let not_xml = b"khong phai xml";
         assert!(parse_invoice_xml(not_xml).is_err());
+    }
+
+    #[test]
+    fn detail_json_writes_xml_that_reads_back() {
+        let json = r#"{
+            "id":"i1","nbmst":"0101248141","nbten":"CÔNG TY BÁN","nbdchi":"Số 1 & 2",
+            "nbcks":"CÔNG TY BÁN","nky":"2025-09-22T08:41:21Z",
+            "nmmst":"0304043037","nmten":"CÔNG TY MUA","nmdchi":"Hải Phòng",
+            "khmshdon":1,"khhdon":"C25TAA","shdon":783,"shdonText":"00000783",
+            "tdlap":"2025-09-21T17:00:00Z","thdon":"Hóa đơn GTGT","dvtte":"VND",
+            "tgia":1,"thtttoan":"TM/CK","tgtcthue":3447000,"tgtthue":344700,
+            "tgtttbso":3791700,"tgtttbchu":"Ba triệu...",
+            "hdhhdvu":[{"stt":1,"mhhdvu":"DV01","ten":"Tư vấn & kế toán",
+                "dvtinh":"lần","sluong":2,"dgia":500000,"ltsuat":"10%",
+                "thtien":1000000,"tthue":100000,
+                "ttkhac":[{"ttruong":"Amount","kdlieu":"numeric","dlieu":"1000000"}]}],
+            "thttltsuat":[{"tsuat":"10%","thtien":3447000,"tthue":344700}]
+        }"#;
+        let xml = super::json_to_xml(json).expect("converted");
+        assert!(xml.contains("<SHDon>00000783</SHDon>"));
+        assert!(xml.contains("<NLap>2025-09-22</NLap>"));
+        assert!(xml.contains("Tư vấn &amp; kế toán"));
+        let parsed = parse_invoice_xml(xml.as_bytes()).expect("read back");
+        assert_eq!(parsed.number, "00000783");
+        assert_eq!(parsed.issued_on, chrono::NaiveDate::from_ymd_opt(2025, 9, 22).unwrap());
+        assert_eq!(parsed.seller_tax_code, "0101248141");
+        assert_eq!(parsed.total_vnd, 3_791_700);
+        let detail = crate::domain::InvoiceDetail::from_json(&parsed.detail_json).expect("detail");
+        assert_eq!(detail.items.len(), 1);
+        assert_eq!(detail.items[0].name, "Tư vấn & kế toán");
+        assert_eq!(detail.items[0].amount, 1_000_000.0);
     }
 
     #[test]

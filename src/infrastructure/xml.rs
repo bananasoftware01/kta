@@ -183,6 +183,7 @@ impl XmlImport for XmlImporter {
                 at: Local::now().naive_local(),
             })?;
         self.repository.save_detail(
+            &company.id,
             &invoice.id,
             &parsed.detail_json,
             Local::now().naive_local(),
@@ -290,7 +291,7 @@ mod tests {
         // The detail is the cache the detail view reads, and it says it came
         // from a file.
         let detail = repository
-            .detail_json(&invoice.id)
+            .detail_json(&invoice.company_id, &invoice.id)
             .expect("detail")
             .expect("stored");
         let detail = crate::domain::InvoiceDetail::from_json(&detail).expect("parsed");

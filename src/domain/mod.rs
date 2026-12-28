@@ -25,4 +25,4 @@ pub use invoice::{Invoice, InvoiceSide, InvoiceStatus, RelatedInvoice, format_vn
 pub use range::{
     DateRange, Period, PeriodKind, RangeCoverage, month_end, month_start, shift_months,
 };
-pub use xml::{ParsedInvoice, parse_invoice_xml};
+pub use xml::{ParsedInvoice, json_to_xml, parse_invoice_xml};

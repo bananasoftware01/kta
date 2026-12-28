@@ -1580,7 +1580,7 @@ impl Root {
         let has_pdf = crate::ui::reveal::has_pdf(&invoice);
         let has_detail = self
             .workspace
-            .invoice_detail(&invoice.id)
+            .invoice_detail(&invoice.company_id, &invoice.id)
             .ok()
             .flatten()
             .is_some();
@@ -1739,7 +1739,12 @@ impl Root {
                 continue;
             };
             let invoice = panel.read(cx).invoice().clone();
-            let stored = self.workspace.invoice_detail(&id).ok().flatten().is_some();
+            let stored = self
+                .workspace
+                .invoice_detail(&invoice.company_id, &id)
+                .ok()
+                .flatten()
+                .is_some();
             if stored {
                 self.pending_pdfs.remove(&id);
                 self.download_pdf(invoice, panel, cx);
@@ -3732,8 +3737,11 @@ impl Root {
                 return;
             }
         };
-        let plan = files_to_export(&rows, kind, |id| {
-            self.workspace.invoice_detail(id).ok().flatten()
+        let plan = files_to_export(&rows, kind, |invoice| {
+            self.workspace
+                .invoice_detail(&invoice.company_id, &invoice.id)
+                .ok()
+                .flatten()
         });
         let label = kind.to_uppercase();
         if plan.copies.is_empty() && plan.generated.is_empty() {
@@ -3869,7 +3877,11 @@ impl Root {
         invoice: &Invoice,
         cx: &mut Context<Self>,
     ) -> Option<(InvoiceDetail, String)> {
-        let detail_json = self.workspace.invoice_detail(&invoice.id).ok().flatten();
+        let detail_json = self
+            .workspace
+            .invoice_detail(&invoice.company_id, &invoice.id)
+            .ok()
+            .flatten();
         let detail = detail_json.as_deref().and_then(InvoiceDetail::from_json);
         if detail.is_none()
             && let Some(company) = self.workspace.company(&invoice.company_id).cloned()
@@ -4258,7 +4270,11 @@ impl Root {
                 continue;
             }
             let invoice = panel.read(cx).invoice().clone();
-            let stored = self.workspace.invoice_detail(&invoice.id).ok().flatten();
+            let stored = self
+                .workspace
+                .invoice_detail(&invoice.company_id, &invoice.id)
+                .ok()
+                .flatten();
             match stored.as_deref().and_then(InvoiceDetail::from_json) {
                 Some(detail) => {
                     panel.update(cx, |panel, cx| panel.set_detail(detail, stored.clone(), cx))
@@ -4308,7 +4324,11 @@ impl Root {
             };
             let result = cx.background_spawn(request).await;
             root.update(cx, |root, cx| {
-                let stored = root.workspace.invoice_detail(&invoice.id).ok().flatten();
+                let stored = root
+                    .workspace
+                    .invoice_detail(&invoice.company_id, &invoice.id)
+                    .ok()
+                    .flatten();
                 let detail = stored.as_deref().and_then(InvoiceDetail::from_json);
                 match (result, detail) {
                     (Ok(()), Some(detail)) => {
@@ -4724,7 +4744,7 @@ struct FilesToExport {
 fn files_to_export(
     rows: &[Invoice],
     kind: &str,
-    mut detail_of: impl FnMut(&str) -> Option<String>,
+    mut detail_of: impl FnMut(&Invoice) -> Option<String>,
 ) -> FilesToExport {
     let name_of = |invoice: &Invoice, kind: &str| {
         crate::domain::invoice_file_path(
@@ -4766,7 +4786,7 @@ fn files_to_export(
                 }
                 None => plan.missing += 1,
             },
-            _ => match detail_of(&invoice.id) {
+            _ => match detail_of(invoice) {
                 Some(json) => plan.generated.push((
                     name_of(invoice, KIND_HTML),
                     crate::ui::official::page(&json, Some(invoice.issued_on)),
@@ -5608,7 +5628,7 @@ mod tests {
                 .filter(|invoice| invoice.side == side)
                 .count())
         }
-        fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
+        fn detail(&self, _: &str, _: &str) -> RepositoryResult<Option<String>> {
             Ok(None)
         }
         fn detail_missing(&self, _: &str, _: InvoiceSide, _: DateRange) -> RepositoryResult<usize> {
@@ -6184,7 +6204,7 @@ mod tests {
             fn count_side(&self, _: &str, _: InvoiceSide) -> RepositoryResult<usize> {
                 Ok(0)
             }
-            fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
+            fn detail(&self, _: &str, _: &str) -> RepositoryResult<Option<String>> {
                 Ok(None)
             }
             fn detail_missing(
@@ -6396,6 +6416,7 @@ mod tests {
             .expect("invoice");
         repository
             .save_detail(
+                &stored.id,
                 &invoice.id,
                 "{}",
                 NaiveDate::from_ymd_opt(2025, 3, 10)
@@ -8511,6 +8532,7 @@ mod tests {
             .expect("invoice");
         repository
             .save_detail(
+                "c1",
                 "i1",
                 r#"{"shdon": 783, "khhdon": "C26TLV", "nbten": "Bên bán", "nmmst": "2803238388",
                     "hdhhdvu": [{"stt": 1, "ten": "Phí tư vấn", "dvtinh": "Gói",
@@ -8589,6 +8611,7 @@ mod tests {
             .expect("invoice");
         repository
             .save_detail(
+                "c1",
                 "i1",
                 r#"{"shdon": 1000, "khhdon": "K25THA", "nbten": "Bên bán",
                     "hdhhdvu": [{"stt": 1, "ten": "Phí", "thtien": 100000}],

@@ -120,8 +120,8 @@ impl InvoicePdfSync {
     /// the provider, lookup code and extra fields live), completed by the row's
     /// own identity in case one of the files is missing.
     fn finder_invoice(&self, invoice: &Invoice) -> RepositoryResult<FinderInvoice> {
-        let detail = self.repository.detail_json(&invoice.id)?;
-        let xml_path = self.repository.file_path_of(&invoice.id, KIND_XML)?;
+        let detail = self.repository.detail_json(&invoice.company_id, &invoice.id)?;
+        let xml_path = self.repository.file_path_of(&invoice.company_id, &invoice.id, KIND_XML)?;
         let xml_bytes = xml_path.and_then(|relative| {
             std::fs::read(self.files.path_of(&invoice.company_id, &relative)).ok()
         });
@@ -697,6 +697,7 @@ mod tests {
             .expect("invoice");
         db.repository
             .save_detail(
+                "c1",
                 "i1",
                 r#"{"nbmst":"0101248141","khhdon":"1C25TAA","shdon":"1000"}"#,
                 chrono::Local::now().naive_local(),

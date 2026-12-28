@@ -193,7 +193,7 @@ pub trait InvoiceRepository {
     /// Rows, filtered totals, and how much of the range this book has locally.
     fn query(&self, query: &InvoiceQuery) -> RepositoryResult<InvoicePage>;
     /// One invoice's stored detail JSON, or `None` when it has not been read.
-    fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>>;
+    fn detail(&self, company_id: &str, invoice_id: &str) -> RepositoryResult<Option<String>>;
 
     /// The stored invoice a replacement/adjustment points at, by its identity
     /// in one book.
@@ -779,8 +779,12 @@ impl Workspace {
     }
 
     /// One invoice's stored detail, for the detail view.
-    pub fn invoice_detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
-        self.invoice_repo.detail(invoice_id)
+    pub fn invoice_detail(
+        &self,
+        company_id: &str,
+        invoice_id: &str,
+    ) -> RepositoryResult<Option<String>> {
+        self.invoice_repo.detail(company_id, invoice_id)
     }
 
     /// The stored invoice a replacement/adjustment points at.
@@ -827,7 +831,7 @@ impl Workspace {
             .iter()
             .filter_map(|invoice| {
                 self.invoice_repo
-                    .detail(&invoice.id)
+                    .detail(&invoice.company_id, &invoice.id)
                     .ok()
                     .flatten()
                     .and_then(|json| InvoiceDetail::from_json(&json))
@@ -906,7 +910,7 @@ mod tests {
         fn count_side(&self, _: &str, _: InvoiceSide) -> RepositoryResult<usize> {
             Ok(0)
         }
-        fn detail(&self, _: &str) -> RepositoryResult<Option<String>> {
+        fn detail(&self, _: &str, _: &str) -> RepositoryResult<Option<String>> {
             Ok(None)
         }
         fn detail_missing(&self, _: &str, _: InvoiceSide, _: DateRange) -> RepositoryResult<usize> {

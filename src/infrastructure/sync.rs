@@ -11,7 +11,8 @@ use crate::application::{
     FetchProgress, InvoiceSync, RangeFetch, RepositoryError, RepositoryResult,
 };
 use crate::domain::{
-    Company, DateRange, Invoice, InvoiceSide, InvoiceSync as InvoiceSettings, month_start,
+    Company, DateRange, Invoice, InvoiceSide, InvoiceSync as InvoiceSettings, json_to_xml,
+    month_start,
 };
 
 use super::files::FileStore;
@@ -277,7 +278,7 @@ impl InvoiceSync for GdtInvoiceSync {
             // The JSON detail is the cache the table and the detail view read;
             // without it the XML has nothing to fall back to either.
             let source = GdtSource::of_symbol(&invoice.symbol);
-            let detail = match self.repository.detail_json(&invoice.invoice_id)? {
+            let detail = match self.repository.detail_json(&company.id, &invoice.invoice_id)? {
                 Some(detail) => detail,
                 None => {
                     let result = if demo {
@@ -294,7 +295,7 @@ impl InvoiceSync for GdtInvoiceSync {
                     match result {
                         Ok(detail) => {
                             self.repository
-                                .save_detail(&invoice.invoice_id, &detail, now)?;
+                                .save_detail(&company.id, &invoice.invoice_id, &detail, now)?;
                             detail
                         }
                         // One invoice the portal will not answer must not end the
@@ -312,10 +313,22 @@ impl InvoiceSync for GdtInvoiceSync {
             };
 
             // The XML is the record. A portal that has no original for this
-            // invoice is answered once, and the JSON becomes the record instead
-            // of the file being retried forever.
+            // invoice is answered once; the JSON detail is converted to the same
+            // XML shape instead of leaving a JSON-only record that XML export
+            // and the original-PDF lookup cannot use.
             let (kind, bytes) = if demo {
                 ("xml", mock::xml(&invoice.invoice_id))
+            } else if self.repository.file_path_of(&company.id, &invoice.invoice_id, "json")?.is_some() {
+                // Old JSON-only record from before conversion existed: convert
+                // it now without asking the portal for the same missing XML.
+                match json_to_xml(&detail) {
+                    Ok(xml) => ("xml", xml.into_bytes()),
+                    Err(message) => {
+                        failed += 1;
+                        last_error = Some(GdtError(message));
+                        continue;
+                    }
+                }
             } else {
                 let result = self.call_with_retry(
                     &mut token,
@@ -326,7 +339,14 @@ impl InvoiceSync for GdtInvoiceSync {
                 );
                 match result {
                     Ok(xml) => ("xml", xml),
-                    Err(error) if xml_missing(&error.0) => ("json", detail.into_bytes()),
+                    Err(error) if xml_missing(&error.0) => match json_to_xml(&detail) {
+                        Ok(xml) => ("xml", xml.into_bytes()),
+                        Err(message) => {
+                            failed += 1;
+                            last_error = Some(GdtError(message));
+                            continue;
+                        }
+                    },
                     // A portal that merely stalled is retried, not recorded as
                     // "no original": no file row is written for this invoice.
                     Err(error) => {
@@ -418,7 +438,7 @@ impl InvoiceSync for GdtInvoiceSync {
         }
         .map_err(|error| RepositoryError(error.0))?;
         self.repository
-            .save_detail(&invoice.id, &detail, Local::now().naive_local())
+            .save_detail(&company.id, &invoice.id, &detail, Local::now().naive_local())
     }
 
     fn due(&self, company: &Company, now: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>> {
@@ -866,7 +886,7 @@ mod tests {
         assert!(page.rows.iter().all(|invoice| invoice.detail_loaded));
         assert!(
             db.repository
-                .detail(&page.rows[0].id)
+                .detail("c1", &page.rows[0].id)
                 .unwrap()
                 .is_some_and(|detail| detail.contains("hdhhdvu"))
         );
@@ -921,12 +941,12 @@ mod tests {
         // An invoice the store has stale detail for — and no file, so no pass
         // would ever look at it again.
         db.repository
-            .save_detail(&invoice.id, "{\"hdhhdvu\":[]}", time(1, 9))
+            .save_detail(&company.id, &invoice.id, "{\"hdhhdvu\":[]}", time(1, 9))
             .unwrap();
         sync.reload_detail(&company, &invoice)
             .expect("the detail is read again");
 
-        let stored = db.repository.detail(&invoice.id).unwrap().unwrap();
+        let stored = db.repository.detail(&invoice.company_id, &invoice.id).unwrap().unwrap();
         assert!(
             stored.contains("hdhhdvu") && stored != "{\"hdhhdvu\":[]}",
             "the portal's answer replaced the stored copy: {stored}"

@@ -25,7 +25,7 @@ use super::files::FileStore;
 
 /// Schema version. `PRAGMA user_version` tracks it, and `migrate` upgrades
 /// what an older install left behind.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS companies (
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS companies (
     data TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS invoices (
-    id               TEXT PRIMARY KEY,
+    id               TEXT NOT NULL,
     company_id       TEXT NOT NULL,
     side             TEXT NOT NULL,
     number           TEXT NOT NULL,
@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS invoices (
     related          TEXT NOT NULL DEFAULT '',
     status           TEXT NOT NULL,
     total_vnd        INTEGER NOT NULL,
-    search_text      TEXT NOT NULL
+    search_text      TEXT NOT NULL,
+    PRIMARY KEY (company_id, id)
 );
 CREATE INDEX IF NOT EXISTS invoices_by_month ON invoices (company_id, issued_on DESC);
 CREATE INDEX IF NOT EXISTS invoices_by_side ON invoices (company_id, side, issued_on DESC);
@@ -86,9 +87,11 @@ CREATE TABLE IF NOT EXISTS document_coverage (
     PRIMARY KEY (company_id, day)
 );
 CREATE TABLE IF NOT EXISTS invoice_details (
-    invoice_id TEXT PRIMARY KEY,
+    company_id TEXT NOT NULL,
+    invoice_id TEXT NOT NULL,
     data       TEXT NOT NULL,
-    at         TEXT NOT NULL
+    at         TEXT NOT NULL,
+    PRIMARY KEY (company_id, invoice_id)
 );
 CREATE TABLE IF NOT EXISTS invoice_files (
     invoice_id TEXT NOT NULL,
@@ -99,7 +102,7 @@ CREATE TABLE IF NOT EXISTS invoice_files (
     sha256     TEXT NOT NULL,
     bytes      INTEGER NOT NULL,
     at         TEXT NOT NULL,
-    PRIMARY KEY (invoice_id, kind)
+    PRIMARY KEY (company_id, invoice_id, kind)
 );
 CREATE INDEX IF NOT EXISTS invoice_files_by_company ON invoice_files (company_id, side);
 CREATE TABLE IF NOT EXISTS invoice_coverage (
@@ -213,7 +216,7 @@ impl SqliteRepository {
                         seller_tax_code, issued_on, partner_name, partner_tax_code, related, status,
                         total_vnd, search_text
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                     ON CONFLICT(id) DO UPDATE SET
+                     ON CONFLICT(company_id, id) DO UPDATE SET
                         side = excluded.side,
                         number = excluded.number,
                         symbol = excluded.symbol,
@@ -305,12 +308,13 @@ impl SqliteRepository {
             .prepare(
                 "SELECT i.id, i.seller_tax_code, i.symbol, i.number, i.symbol_template,
                         i.issued_on,
-                        EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id)
+                        EXISTS (SELECT 1 FROM invoice_details d
+                                WHERE d.company_id = i.company_id AND d.invoice_id = i.id)
                  FROM invoices i
                  WHERE i.company_id = ?1 AND i.side = ?2 AND i.issued_on BETWEEN ?3 AND ?4
                    AND NOT EXISTS (
                        SELECT 1 FROM invoice_files f
-                       WHERE f.invoice_id = i.id AND f.kind IN ('xml', 'json')
+                       WHERE f.company_id = i.company_id AND f.invoice_id = i.id AND f.kind = 'xml'
                    )
                  ORDER BY i.issued_on DESC, i.rowid DESC",
             )
@@ -356,7 +360,7 @@ impl SqliteRepository {
             "i.company_id = ? AND i.side = ? AND i.issued_on BETWEEN ? AND ? \
              AND NOT EXISTS (
                  SELECT 1 FROM invoice_files f
-                 WHERE f.invoice_id = i.id AND f.kind = 'pdf'
+                 WHERE f.company_id = i.company_id AND f.invoice_id = i.id AND f.kind = 'pdf'
              )",
             vec![
                 Value::Text(company_id.to_string()),
@@ -371,11 +375,17 @@ impl SqliteRepository {
     }
 
     /// Where one file of `kind` for an invoice sits, relative to the store root.
-    pub fn file_path_of(&self, invoice_id: &str, kind: &str) -> RepositoryResult<Option<String>> {
+    pub fn file_path_of(
+        &self,
+        company_id: &str,
+        invoice_id: &str,
+        kind: &str,
+    ) -> RepositoryResult<Option<String>> {
         self.connection()?
             .query_row(
-                "SELECT path FROM invoice_files WHERE invoice_id = ?1 AND kind = ?2",
-                params![invoice_id, kind],
+                "SELECT path FROM invoice_files
+                 WHERE company_id = ?1 AND invoice_id = ?2 AND kind = ?3",
+                params![company_id, invoice_id, kind],
                 |row| row.get(0),
             )
             .optional()
@@ -396,7 +406,7 @@ impl SqliteRepository {
                  WHERE i.company_id = ?1 AND i.side = ?2 AND i.issued_on BETWEEN ?3 AND ?4
                    AND NOT EXISTS (
                        SELECT 1 FROM invoice_files f
-                       WHERE f.invoice_id = i.id AND f.kind = 'pdf'
+                       WHERE f.company_id = i.company_id AND f.invoice_id = i.id AND f.kind = 'pdf'
                    )",
                 params![
                     company_id,
@@ -413,28 +423,39 @@ impl SqliteRepository {
     /// Stores one invoice's detail as the portal sent it.
     pub fn save_detail(
         &self,
+        company_id: &str,
         invoice_id: &str,
         data: &str,
         at: NaiveDateTime,
     ) -> RepositoryResult<()> {
         self.connection()?
             .execute(
-                "INSERT INTO invoice_details (invoice_id, data, at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(invoice_id) DO UPDATE SET data = excluded.data, at = excluded.at",
-                params![invoice_id, data, at.format(TIME).to_string()],
+                "INSERT INTO invoice_details (company_id, invoice_id, data, at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(company_id, invoice_id)
+                 DO UPDATE SET data = excluded.data, at = excluded.at",
+                params![
+                    company_id,
+                    invoice_id,
+                    data,
+                    at.format(TIME).to_string()
+                ],
             )
             .map_err(sql_error)?;
         Ok(())
     }
 
-    /// Indexes one file. Writing it twice keeps one row.
+    /// Indexes one file. Writing it twice keeps one row. Saving the XML record
+    /// drops any earlier JSON-only record for the same invoice, so queries that
+    /// join the record file never see both.
     pub fn save_file(&self, file: &InvoiceFile) -> RepositoryResult<()> {
-        self.connection()?
+        let connection = self.connection()?;
+        connection
             .execute(
                 "INSERT INTO invoice_files (invoice_id, company_id, side, kind, path, sha256, bytes, at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(invoice_id, kind) DO UPDATE SET
-                    company_id = excluded.company_id, side = excluded.side,
+                 ON CONFLICT(company_id, invoice_id, kind) DO UPDATE SET
+                    side = excluded.side,
                     path = excluded.path, sha256 = excluded.sha256,
                     bytes = excluded.bytes, at = excluded.at",
                 params![
@@ -449,6 +470,15 @@ impl SqliteRepository {
                 ],
             )
             .map_err(sql_error)?;
+        if file.kind == "xml" {
+            connection
+                .execute(
+                    "DELETE FROM invoice_files
+                     WHERE company_id = ?1 AND invoice_id = ?2 AND kind = 'json'",
+                    params![file.company_id, file.invoice_id],
+                )
+                .map_err(sql_error)?;
+        }
         Ok(())
     }
 
@@ -504,11 +534,12 @@ impl SqliteRepository {
         let gone = store.missing(&self.files(None)?);
         let connection = self.connection()?;
         let mut removed = 0;
-        for (invoice_id, kind) in gone {
+        for (company_id, invoice_id, kind) in gone {
             removed += connection
                 .execute(
-                    "DELETE FROM invoice_files WHERE invoice_id = ?1 AND kind = ?2",
-                    params![invoice_id, kind],
+                    "DELETE FROM invoice_files
+                     WHERE company_id = ?1 AND invoice_id = ?2 AND kind = ?3",
+                    params![company_id, invoice_id, kind],
                 )
                 .map_err(sql_error)?;
         }
@@ -546,11 +577,15 @@ impl SqliteRepository {
         Ok(files)
     }
 
-    pub fn detail_json(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
+    pub fn detail_json(
+        &self,
+        company_id: &str,
+        invoice_id: &str,
+    ) -> RepositoryResult<Option<String>> {
         self.connection()?
             .query_row(
-                "SELECT data FROM invoice_details WHERE invoice_id = ?1",
-                params![invoice_id],
+                "SELECT data FROM invoice_details WHERE company_id = ?1 AND invoice_id = ?2",
+                params![company_id, invoice_id],
                 |row| row.get(0),
             )
             .optional()
@@ -615,7 +650,8 @@ impl SqliteRepository {
                     "SELECT COUNT(*),
                             COALESCE(SUM(CASE WHEN d.invoice_id IS NOT NULL THEN 1 ELSE 0 END), 0)
                      FROM invoices i
-                     LEFT JOIN invoice_details d ON d.invoice_id = i.id
+                     LEFT JOIN invoice_details d
+                       ON d.company_id = i.company_id AND d.invoice_id = i.id
                      WHERE i.company_id = ? AND i.issued_on BETWEEN ? AND ?{side_clause}"
                 ),
                 params_from_iter(values),
@@ -708,6 +744,46 @@ impl SqliteRepository {
                 )
                 .map_err(sql_error)?;
         }
+        if version < 11 && self.has_table(connection, "invoices")? {
+            // Version 11 scopes invoice rows, details and files by company. The
+            // portal's invoice id is the same record when a user keeps both the
+            // seller's and the buyer's company, so a global id key overwrote one
+            // company's row with the other's.
+            connection
+                .execute_batch(
+                    "DROP INDEX IF EXISTS invoices_by_month;
+                     DROP INDEX IF EXISTS invoices_by_side;
+                     DROP INDEX IF EXISTS invoice_files_by_company;
+                     ALTER TABLE invoices RENAME TO invoices_v10;
+                     ALTER TABLE invoice_details RENAME TO invoice_details_v10;
+                     ALTER TABLE invoice_files RENAME TO invoice_files_v10;",
+                )
+                .map_err(sql_error)?;
+            connection.execute_batch(SCHEMA).map_err(sql_error)?;
+            connection
+                .execute_batch(
+                    "INSERT INTO invoices
+                        (id, company_id, side, number, symbol, symbol_template,
+                         seller_tax_code, issued_on, partner_name, partner_tax_code, related,
+                         status, total_vnd, search_text)
+                     SELECT id, company_id, side, number, symbol, symbol_template,
+                            seller_tax_code, issued_on, partner_name, partner_tax_code, related,
+                            status, total_vnd, search_text
+                     FROM invoices_v10;
+                     INSERT OR REPLACE INTO invoice_details (company_id, invoice_id, data, at)
+                     SELECT i.company_id, d.invoice_id, d.data, d.at
+                     FROM invoice_details_v10 d
+                     JOIN invoices_v10 i ON i.id = d.invoice_id;
+                     INSERT OR REPLACE INTO invoice_files
+                        (invoice_id, company_id, side, kind, path, sha256, bytes, at)
+                     SELECT invoice_id, company_id, side, kind, path, sha256, bytes, at
+                     FROM invoice_files_v10;
+                     DROP TABLE invoice_details_v10;
+                     DROP TABLE invoice_files_v10;
+                     DROP TABLE invoices_v10;",
+                )
+                .map_err(sql_error)?;
+        }
         connection.execute_batch(SCHEMA).map_err(sql_error)?;
         if version < SCHEMA_VERSION {
             connection
@@ -755,11 +831,13 @@ impl SqliteRepository {
             .prepare(&format!(
                 "SELECT i.id, i.side, i.number, i.symbol, i.symbol_template, i.seller_tax_code,
                         i.issued_on, i.partner_name, i.partner_tax_code, i.related, i.status, i.total_vnd,
-                        EXISTS (SELECT 1 FROM invoice_details d WHERE d.invoice_id = i.id),
+                        EXISTS (SELECT 1 FROM invoice_details d
+                                WHERE d.company_id = i.company_id AND d.invoice_id = i.id),
                         f.path
                  FROM invoices i
                  LEFT JOIN invoice_files f
-                   ON f.invoice_id = i.id AND f.kind IN ('xml', 'json')
+                   ON f.company_id = i.company_id AND f.invoice_id = i.id
+                  AND f.kind IN ('xml', 'json')
                  WHERE {filter}
                  ORDER BY {} {direction}, i.rowid DESC{limit}",
                 sort.key.column()
@@ -1210,8 +1288,7 @@ impl CompanyRepository for SqliteRepository {
         let mut connection = self.connection()?;
         let transaction = connection.transaction().map_err(sql_error)?;
         let remove = [
-            "DELETE FROM invoice_details WHERE invoice_id IN
-                 (SELECT id FROM invoices WHERE company_id = ?1)",
+            "DELETE FROM invoice_details WHERE company_id = ?1",
             "DELETE FROM invoice_files WHERE company_id = ?1",
             "DELETE FROM invoices WHERE company_id = ?1",
             "DELETE FROM document_files WHERE company_id = ?1",
@@ -1284,8 +1361,8 @@ impl InvoiceRepository for SqliteRepository {
         SqliteRepository::pending_pdfs(self, company_id, side, range)
     }
 
-    fn detail(&self, invoice_id: &str) -> RepositoryResult<Option<String>> {
-        self.detail_json(invoice_id)
+    fn detail(&self, company_id: &str, invoice_id: &str) -> RepositoryResult<Option<String>> {
+        self.detail_json(company_id, invoice_id)
     }
 
     fn find_related(
@@ -1349,14 +1426,17 @@ impl InvoiceRepository for SqliteRepository {
         )?;
 
         let total = total.max(0) as usize;
+        let coverage_range = query.range.clip_to(Local::now().date_naive());
         Ok(InvoicePage {
             truncated: total > offset + invoices.len(),
             offset,
             total,
             total_vnd: total_vnd.max(0) as u64,
-            coverage: match query.sides.first() {
-                Some(side) => self.coverage_of(&query.company_id, *side, query.range)?,
-                None => RangeCoverage::default(),
+            coverage: match (query.sides.first(), coverage_range) {
+                (Some(side), Some(range)) => {
+                    self.coverage_of(&query.company_id, *side, range)?
+                }
+                _ => RangeCoverage::default(),
             },
             // Deliberately not filtered: the header's point is how much of the
             // *range* is on disk, not how much of the current search.
@@ -1847,6 +1927,7 @@ mod tests {
             .clone();
         db.repository
             .save_detail(
+                "c1",
                 &invoice_id,
                 "{\"hdhhdvu\":[]}",
                 date(3).and_hms_opt(9, 0, 0).unwrap(),
@@ -1883,7 +1964,35 @@ mod tests {
             1,
             "the other company keeps its rows"
         );
-        assert_eq!(db.repository.detail_json(&invoice_id).unwrap(), None);
+        assert_eq!(db.repository.detail_json("c1", &invoice_id).unwrap(), None);
+    }
+
+    #[test]
+    fn the_same_portal_invoice_id_belongs_to_both_companies() {
+        let db = TempDb::new("shared-id");
+        let mut first = invoice("shared", 10, InvoiceSide::Sold, InvoiceStatus::New, 100);
+        first.company_id = "c1".into();
+        let mut second = invoice("shared", 10, InvoiceSide::Purchase, InvoiceStatus::New, 100);
+        second.company_id = "c2".into();
+        db.repository
+            .upsert_invoices("c1", std::slice::from_ref(&first))
+            .expect("first company row");
+        db.repository
+            .upsert_invoices("c2", std::slice::from_ref(&second))
+            .expect("second company row");
+
+        assert_eq!(InvoiceRepository::count(&db.repository, "c1").unwrap(), 1);
+        assert_eq!(InvoiceRepository::count(&db.repository, "c2").unwrap(), 1);
+        let c1 = db
+            .repository
+            .query(&InvoiceQuery::range("c1", march()))
+            .unwrap();
+        let c2 = db
+            .repository
+            .query(&InvoiceQuery::range("c2", march()))
+            .unwrap();
+        assert_eq!(c1.rows[0].side, InvoiceSide::Sold);
+        assert_eq!(c2.rows[0].side, InvoiceSide::Purchase);
     }
 
     #[test]
@@ -1996,6 +2105,7 @@ mod tests {
 
         db.repository
             .save_detail(
+                "c1",
                 &first.invoice_id,
                 "{\"hdhhdvu\":[]}",
                 date(3).and_hms_opt(9, 0, 0).unwrap(),
@@ -2003,7 +2113,7 @@ mod tests {
             .expect("detail saved");
         assert_eq!(
             db.repository
-                .detail_json(&first.invoice_id)
+                .detail_json("c1", &first.invoice_id)
                 .unwrap()
                 .as_deref(),
             Some("{\"hdhhdvu\":[]}")
@@ -2185,7 +2295,7 @@ mod tests {
         assert_eq!((page.details.loaded, page.details.total), (0, 2));
 
         db.repository
-            .save_detail("a", "{\"id\":\"a\"}", at)
+            .save_detail("c1", "a", "{\"id\":\"a\"}", at)
             .expect("detail");
         let page = db
             .repository

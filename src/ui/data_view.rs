@@ -77,17 +77,14 @@ impl InvoiceFilter {
 
     /// The store query this filter describes, for one book.
     ///
-    /// The range is cut at today: the rest of a running month has no invoices
-    /// yet, so counting it as "chưa tải" would be wrong.
+    /// The whole period is shown so a row the portal returned and stored inside
+    /// this month is never hidden just because its date is past the machine's
+    /// today; the repository clips only the coverage check to today, so future
+    /// days still do not read as "chưa tải".
     pub fn to_query(&self, company_id: &str, side: InvoiceSide, offset: usize) -> InvoiceQuery {
-        let today = Local::now().date_naive();
-        let range = DateRange::new(
-            self.period.range.from.min(today),
-            self.period.range.to.min(today),
-        );
         InvoiceQuery {
             company_id: company_id.to_string(),
-            range,
+            range: self.period.range,
             sides: vec![side],
             statuses: Vec::new(),
             search: self.search.clone(),
@@ -1707,7 +1704,7 @@ mod tests {
     use crate::application::{DetailCoverage, InvoiceSort};
     use crate::domain::RangeCoverage;
     use crate::domain::{InvoiceSide, Period, PeriodKind};
-    use chrono::{Datelike, Local, NaiveDate};
+    use chrono::{Datelike, NaiveDate};
 
     #[test]
     fn a_new_tab_starts_on_the_current_month_with_no_narrowing() {
@@ -1741,8 +1738,8 @@ mod tests {
     fn the_filter_becomes_a_range_scoped_query_for_one_book() {
         let query = InvoiceFilter::current().to_query("c1", InvoiceSide::Sold, 0);
         assert_eq!(query.company_id, "c1");
-        // A running month is only queried up to today, whatever the month ends.
-        assert_eq!(query.range.to, Local::now().date_naive());
+        // The whole period is queried; rows stored past today still belong to it.
+        assert_eq!(query.range.to, InvoiceFilter::current().period.range.to);
         assert_eq!(query.sides, vec![InvoiceSide::Sold], "one book only");
         assert!(query.statuses.is_empty(), "every status by default");
 
