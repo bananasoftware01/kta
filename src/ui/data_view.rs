@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::Local;
+use chrono::Datelike as _;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime};
@@ -180,9 +181,14 @@ pub fn sync_state_for(coverage: &RangeCoverage, details: DetailCoverage) -> Sync
 
 /// Quick-pick values for a period kind: recent months/quarters/years, newest
 /// first, so the menu can jump straight to e.g. `Năm 2024` without stepping.
-fn quick_periods(kind: PeriodKind, today: chrono::NaiveDate) -> Vec<Period> {
+/// Months always reach back to January 2024, even after the calendar rolls on.
+pub(crate) fn quick_periods(kind: PeriodKind, today: chrono::NaiveDate) -> Vec<Period> {
     let count = match kind {
-        PeriodKind::Month => 24,
+        PeriodKind::Month => {
+            let through_2024 =
+                (today.year().max(2024) - 2024) as usize * 12 + today.month() as usize;
+            through_2024.max(24)
+        }
         PeriodKind::Quarter => 12,
         PeriodKind::Year => 12,
         PeriodKind::Custom => return Vec::new(),
@@ -1729,6 +1735,12 @@ mod tests {
         let months = quick_periods(PeriodKind::Month, today);
         assert_eq!(months[0].label(), "Tháng 12/2026");
         assert_eq!(months[1].label(), "Tháng 11/2026");
+        assert!(
+            months.iter().any(|month| month.label() == "Tháng 01/2024"),
+            "months reach back to January 2024: {:?}",
+            months.last().map(|month| month.label())
+        );
+        assert!(months.iter().any(|month| month.label() == "Tháng 12/2024"));
         let quarters = quick_periods(PeriodKind::Quarter, today);
         assert_eq!(quarters[0].label(), "Quý 4/2026");
         assert_eq!(quarters[1].label(), "Quý 3/2026");

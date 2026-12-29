@@ -1,3 +1,4 @@
+pub mod bulk_dialog;
 pub mod company_dialog;
 pub mod data_view;
 pub mod detail_items_table;

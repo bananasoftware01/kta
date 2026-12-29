@@ -27,6 +27,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TITLE_BAR_HEIGHT, WindowExt as _};
 use gpui_kit::*;
 
+use crate::ui::bulk_dialog::{BulkCompany, BulkSelection, open_bulk_download_dialog};
 use crate::ui::company_dialog::open_company_window;
 use crate::ui::data_view::{
     DataViewPanel, DetailPassRequested, DetailRequested, DocumentDetailRequested,
@@ -247,6 +248,7 @@ enum PaletteCommand {
     ToggleLog,
     OpenSettings,
     Export(WorkspaceTab),
+    BulkDownload,
 }
 
 /// One palette row: the label to search, the main text on the left and a muted
@@ -721,6 +723,72 @@ impl Root {
         for (company, side) in due {
             self.fetch_range(company, side, range, cx);
         }
+    }
+
+    /// Opens the bulk download dialog. The dialog owns company, book and year
+    /// selection so the action can be as narrow or wide as the user wants.
+    fn open_bulk_download_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let companies: Vec<BulkCompany> = self
+            .workspace
+            .groups()
+            .iter()
+            .map(|group| BulkCompany {
+                id: group.company.id.clone(),
+                name: group.company.name.clone(),
+                available: !Self::account_missing(
+                    &group.company,
+                    CompanyItemKind::Invoices(InvoiceSide::Sold),
+                ),
+            })
+            .collect();
+        let root = cx.entity();
+        open_bulk_download_dialog(companies, window, cx, move |selection, window, cx| {
+            root.update(cx, |root, cx| {
+                root.start_bulk_invoice_download(selection, window, cx)
+            });
+        });
+    }
+
+    /// Runs the confirmed bulk selection: the chosen books and year for each
+    /// chosen company, through the same per-company queue as a tab download.
+    fn start_bulk_invoice_download(
+        &mut self,
+        selection: BulkSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut skipped: Vec<Company> = Vec::new();
+        let mut started = 0usize;
+        for company_id in &selection.company_ids {
+            let Some(company) = self.workspace.company(company_id).cloned() else {
+                continue;
+            };
+            if Self::account_missing(&company, CompanyItemKind::Invoices(InvoiceSide::Sold)) {
+                skipped.push(company);
+                continue;
+            }
+            for side in &selection.sides {
+                self.fetch_range(company.clone(), *side, selection.range, cx);
+                started += 1;
+            }
+        }
+        for company in &skipped {
+            let entry = self.log_entry(
+                company,
+                InvoiceSide::Sold,
+                selection.range,
+                LogState::Failed,
+                "chưa đặt tài khoản hóa đơn điện tử".to_string(),
+                cx,
+            );
+            self.push_log(entry, cx);
+        }
+        if started > 0 || !skipped.is_empty() {
+            self.open_log(window, cx);
+        } else {
+            self.sync_error = Some("Chưa chọn công ty nào để tải hóa đơn".into());
+        }
+        cx.notify();
     }
 
     /// Reads the current month of declarations for companies whose cadence is
@@ -2816,6 +2884,20 @@ impl Root {
             ));
             commands.push(command);
         }
+        let bulk_label = "Tải hóa đơn nhiều công ty…".to_string();
+        items.push(palette_item(
+            bulk_label.clone(),
+            bulk_label,
+            "lệnh".to_string(),
+            vec![
+                "tải".to_string(),
+                "hóa đơn".to_string(),
+                "tất cả".to_string(),
+                "công ty".to_string(),
+                "hàng loạt".to_string(),
+            ],
+        ));
+        commands.push(PaletteCommand::BulkDownload);
         if let Some(InFront::List(tab)) = &self.in_front {
             items.push(palette_item(
                 "Xuất Excel…".to_string(),
@@ -2914,6 +2996,7 @@ impl Root {
             PaletteCommand::ToggleLog => self.toggle_log(window, cx),
             PaletteCommand::OpenSettings => self.open_app_settings(window, cx),
             PaletteCommand::Export(tab) => self.ask_export(tab, window, cx),
+            PaletteCommand::BulkDownload => self.open_bulk_download_dialog(window, cx),
         }
     }
 
@@ -5212,6 +5295,18 @@ impl Root {
                             })),
                     )
                     .child(
+                        Button::new("title-bulk-download")
+                            .xsmall()
+                            .with_variant(ButtonVariant::Ghost)
+                            .icon(IconName::ArrowDown)
+                            .label("Tải tất cả")
+                            .tooltip("Tải hóa đơn nhiều công ty — chọn công ty, loại và năm")
+                            .accessibility_label("Tải hóa đơn nhiều công ty")
+                            .on_click(cx.listener(|root, _, window, cx| {
+                                root.open_bulk_download_dialog(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("title-open-xml")
                             .xsmall()
                             .with_variant(ButtonVariant::Ghost)
@@ -5470,7 +5565,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        InFront, Job, Root, cycled_index, export_folder_name, files_to_export, tab_index_for,
+        BulkSelection, InFront, Job, Root, cycled_index, export_folder_name, files_to_export,
+        tab_index_for,
     };
     use crate::domain::{KIND_HTML, KIND_PDF, KIND_XML};
 
@@ -6823,6 +6919,127 @@ mod tests {
                 let period = root.open_panels[&tab].read(cx).filter().period;
                 assert_eq!(period.kind, PeriodKind::Quarter);
                 assert!(period.range.days() >= 89);
+            })
+            .unwrap();
+    }
+
+    /// The bulk action reads both books of every company that has an account,
+    /// across the whole chosen year, and skips companies still missing one.
+    #[gpui_kit::test]
+    fn bulk_download_reads_sale_and_purchase_for_every_company(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        struct BulkCompanies;
+        impl CompanyRepository for BulkCompanies {
+            fn list(&self) -> RepositoryResult<Vec<Company>> {
+                let configured = |id: &str, name: &str| {
+                    let mut company = Company::new(id, name);
+                    company.settings.invoices.account.username = "demo".into();
+                    company
+                };
+                Ok(vec![
+                    configured("c1", "Acme"),
+                    configured("c2", "Beta"),
+                    Company::new("c3", "Missing account"),
+                ])
+            }
+            fn save(&self, company: Company) -> RepositoryResult<Company> {
+                Ok(company)
+            }
+            fn delete(&self, _: &str) -> RepositoryResult<()> {
+                Ok(())
+            }
+        }
+        struct BulkSync(std::sync::Arc<std::sync::Mutex<Vec<(String, InvoiceSide, DateRange)>>>);
+        impl InvoiceSync for BulkSync {
+            fn fetch(
+                &self,
+                company: &Company,
+                side: InvoiceSide,
+                range: DateRange,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<RangeFetch> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push((company.id.clone(), side, range));
+                Ok(RangeFetch {
+                    rows: 0,
+                    at: NaiveDate::from_ymd_opt(2025, 3, 5)
+                        .unwrap()
+                        .and_hms_opt(9, 0, 0)
+                        .unwrap(),
+                })
+            }
+            fn fetch_details(
+                &self,
+                _: &Company,
+                _: InvoiceSide,
+                _: DateRange,
+                _: Option<&str>,
+                _: &FetchProgress,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> RepositoryResult<usize> {
+                Ok(0)
+            }
+            fn due(&self, _: &Company, _: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sync: Arc<dyn InvoiceSync + Send + Sync> = Arc::new(BulkSync(seen.clone()));
+        let today = Local::now().date_naive();
+        let year = Period::of(PeriodKind::Year, today);
+        let expected = year.range.clip_to(today).expect("current year starts before today");
+        let window = cx.add_window(move |window, cx| {
+            let workspace = Workspace::new(
+                Box::new(BulkCompanies),
+                Box::new(TestRepo::new(Vec::new())),
+                Box::new(TestRepo::new(Vec::new())),
+            );
+            Root::new(workspace, sync, window, cx)
+        });
+
+        window
+            .update(cx, |root, window, cx| {
+                root.start_bulk_invoice_download(
+                    BulkSelection {
+                        company_ids: vec!["c1".into(), "c2".into()],
+                        sides: InvoiceSide::ALL.to_vec(),
+                        range: year.range,
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let events = seen.lock().expect("lock").clone();
+        let chunks = expected.chunks_by_month();
+        assert_eq!(
+            events.len(),
+            2 * InvoiceSide::ALL.len() * chunks.len(),
+            "two companies, both books, every month: {events:?}"
+        );
+        for company in ["c1", "c2"] {
+            for side in InvoiceSide::ALL {
+                let ranges: Vec<_> = events
+                    .iter()
+                    .filter(|(id, event_side, _)| id == company && *event_side == side)
+                    .map(|(_, _, range)| *range)
+                    .collect();
+                assert_eq!(ranges, chunks, "{company} {side}: the chosen year, month by month");
+            }
+        }
+        assert!(
+            !events.iter().any(|(id, ..)| id == "c3"),
+            "a company not selected is not read: {events:?}"
+        );
+        window
+            .update(cx, |root, _, _| {
+                assert!(root.reading.borrow().is_empty());
             })
             .unwrap();
     }
