@@ -25,8 +25,8 @@ use crate::application::{
     RepositoryError, WorkspaceTab,
 };
 use crate::domain::{
-    CompanyItemKind, DateRange, InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period, PeriodKind,
-    RangeCoverage, format_vnd,
+    CompanyItemKind, DateRange, EXPORT_TAX_PDF, InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period,
+    PeriodKind, RangeCoverage, format_vnd,
 };
 
 use crate::ui::document_table::DocumentTableDelegate;
@@ -1043,14 +1043,16 @@ impl DataViewPanel {
             .into_any_element()
     }
 
-    /// Every export format in one place: Excel, XML, PDF and HTML, each with
-    /// its own file-type icon so the list reads at a glance.
+    /// Every export format in one place: Excel, XML, both PDFs (tax and
+    /// original), HTML and bulk print, each with its own file-type icon.
     fn export_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = cx.entity();
         let excel_panel = panel.clone();
         let xml_panel = panel.clone();
+        let tax_pdf_panel = panel.clone();
         let pdf_panel = panel.clone();
         let html_panel = panel.clone();
+        let print_panel = panel.clone();
         Button::new("data-view-export")
             .small()
             .with_variant(ButtonVariant::Ghost)
@@ -1061,8 +1063,10 @@ impl DataViewPanel {
             .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                 let excel_panel = excel_panel.clone();
                 let xml_panel = xml_panel.clone();
+                let tax_pdf_panel = tax_pdf_panel.clone();
                 let pdf_panel = pdf_panel.clone();
                 let html_panel = html_panel.clone();
+                let print_panel = print_panel.clone();
                 menu.item(
                     PopupMenuItem::new("Xuất Excel…")
                         .icon(IconName::ChartPie)
@@ -1085,7 +1089,19 @@ impl DataViewPanel {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("Xuất PDF…")
+                    PopupMenuItem::new("Xuất PDF hoá đơn thuế…")
+                        .icon(IconName::FileText)
+                        .on_click(move |_, _, cx| {
+                            tax_pdf_panel.update(cx, |panel, cx| {
+                                cx.emit(ExportFilesRequested {
+                                    target: panel.target.clone(),
+                                    kind: EXPORT_TAX_PDF,
+                                })
+                            })
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Xuất PDF hoá đơn gốc…")
                         .icon(IconName::FileText)
                         .on_click(move |_, _, cx| {
                             pdf_panel.update(cx, |panel, cx| {
@@ -1104,6 +1120,17 @@ impl DataViewPanel {
                                 cx.emit(ExportFilesRequested {
                                     target: panel.target.clone(),
                                     kind: KIND_HTML,
+                                })
+                            })
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("In hàng loạt…")
+                        .icon(IconName::FileText)
+                        .on_click(move |_, _, cx| {
+                            print_panel.update(cx, |panel, cx| {
+                                cx.emit(PrintFilesRequested {
+                                    target: panel.target.clone(),
                                 })
                             })
                         }),
@@ -1686,11 +1713,17 @@ pub struct ExportFilesRequested {
     pub kind: &'static str,
 }
 
+/// The user asked to print this tab's invoices in bulk.
+pub struct PrintFilesRequested {
+    pub target: WorkspaceTab,
+}
+
 impl EventEmitter<PanelEvent> for DataViewPanel {}
 impl EventEmitter<DetailRequested> for DataViewPanel {}
 impl EventEmitter<DocumentDetailRequested> for DataViewPanel {}
 impl EventEmitter<ExportRequested> for DataViewPanel {}
 impl EventEmitter<ExportFilesRequested> for DataViewPanel {}
+impl EventEmitter<PrintFilesRequested> for DataViewPanel {}
 impl EventEmitter<PanelClosed> for DataViewPanel {}
 impl EventEmitter<PanelActivated> for DataViewPanel {}
 impl EventEmitter<FilterChanged> for DataViewPanel {}

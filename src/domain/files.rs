@@ -19,6 +19,8 @@ use super::{Company, DateRange, InvoiceSide};
 pub const KIND_XML: &str = "xml";
 pub const KIND_HTML: &str = "html";
 pub const KIND_PDF: &str = "pdf";
+/// Batch export kind for the official tax-invoice rendition rendered as PDF.
+pub const EXPORT_TAX_PDF: &str = "pdf-thue";
 /// Our own cache of the portal's detail JSON, not a document anyone reads.
 pub const KIND_JSON: &str = "json";
 

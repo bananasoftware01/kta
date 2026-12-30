@@ -22,6 +22,10 @@ pub enum LogState {
     /// Waiting for the company's running read to finish.
     Queued,
     Running,
+    /// A batch file export is writing its files.
+    Exporting,
+    /// A bulk print is preparing its PDF pages.
+    Printing,
     Done,
     Failed,
     /// The user stopped it before it finished.
@@ -33,10 +37,16 @@ impl LogState {
         match self {
             Self::Queued => "Đang chờ",
             Self::Running => "Đang tải",
+            Self::Exporting => "Đang xuất",
+            Self::Printing => "Đang in",
             Self::Done => "Xong",
             Self::Failed => "Lỗi",
             Self::Cancelled => "Đã hủy",
         }
+    }
+
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Exporting | Self::Printing)
     }
 }
 
@@ -54,6 +64,8 @@ pub enum LogAction {
         kind: CompanyItemKind,
         log_id: u64,
     },
+    /// Stop a batch file export by its log line.
+    CancelExport { log_id: u64 },
 }
 
 /// A row's control was clicked.
@@ -107,7 +119,7 @@ impl SyncLogPanel {
     fn running(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.state == LogState::Running)
+            .filter(|entry| entry.state.active())
             .count()
     }
 
@@ -117,7 +129,9 @@ impl SyncLogPanel {
         let theme = cx.theme().clone();
         let (color, icon) = match entry.state {
             LogState::Queued => (theme.muted_foreground, IconName::LoaderCircle),
-            LogState::Running => (theme.primary, IconName::LoaderCircle),
+            LogState::Running | LogState::Exporting | LogState::Printing => {
+                (theme.primary, IconName::LoaderCircle)
+            }
             LogState::Done => (theme.success, IconName::CircleCheck),
             LogState::Failed => (theme.danger, IconName::CircleX),
             LogState::Cancelled => (theme.muted_foreground, IconName::Ban),
@@ -172,7 +186,7 @@ impl SyncLogPanel {
             .child(
                 div()
                     .w(px(90.))
-                    .when(entry.state == LogState::Running, |cell| {
+                    .when(entry.state.active(), |cell| {
                         cell.child(progress::progress_bar(
                             entry.fraction,
                             progress::ROW_HEIGHT,
@@ -199,9 +213,11 @@ impl SyncLogPanel {
                     })
                     .child(entry.note.clone()),
             )
-            .when(entry.state == LogState::Running, |row| {
+            .when(entry.state.active(), |row| {
                 let company_id = entry.company_id.clone();
                 let kind = entry.kind;
+                let exporting = matches!(entry.state, LogState::Exporting | LogState::Printing);
+                let log_id = entry.id;
                 row.child(
                     div()
                         .debug_selector(move || format!("log-action-{}", entry.id))
@@ -211,11 +227,21 @@ impl SyncLogPanel {
                                 .with_variant(ButtonVariant::Secondary)
                                 .icon(IconName::Ban)
                                 .label("Hủy")
-                                .tooltip("Dừng lần tải này và bỏ các khoảng đang chờ")
+                                .tooltip(if entry.state == LogState::Printing {
+                                    "Dừng chuẩn bị in"
+                                } else if exporting {
+                                    "Dừng xuất tệp"
+                                } else {
+                                    "Dừng lần tải này và bỏ các khoảng đang chờ"
+                                })
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(LogActionRequested(LogAction::Cancel {
-                                        company_id: company_id.clone(),
-                                        kind,
+                                    cx.emit(LogActionRequested(if exporting {
+                                        LogAction::CancelExport { log_id }
+                                    } else {
+                                        LogAction::Cancel {
+                                            company_id: company_id.clone(),
+                                            kind,
+                                        }
                                     }))
                                 })),
                         ),
@@ -288,7 +314,7 @@ impl Panel for SyncLogPanel {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!("{running} đang tải")),
+                        .child(format!("{running} đang chạy")),
                 )
             })
     }
@@ -363,3 +389,18 @@ impl Focusable for SyncLogPanel {
 impl EventEmitter<PanelEvent> for SyncLogPanel {}
 impl EventEmitter<LogActionRequested> for SyncLogPanel {}
 impl EventEmitter<LogCloseRequested> for SyncLogPanel {}
+
+#[cfg(test)]
+mod tests {
+    use super::LogState;
+
+    #[test]
+    fn exports_are_active_and_labelled_apart_from_reads() {
+        assert!(LogState::Exporting.active());
+        assert!(LogState::Running.active());
+        assert!(!LogState::Done.active());
+        assert_eq!(LogState::Exporting.label(), "Đang xuất");
+        assert!(LogState::Printing.active());
+        assert_eq!(LogState::Printing.label(), "Đang in");
+    }
+}

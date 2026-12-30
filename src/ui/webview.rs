@@ -16,15 +16,22 @@
 //! while a popup is open (`hide_while_overlays`); a full fix would need the view to
 //! be clipped by the scene, which the platform does not offer.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::{Bounds, Pixels, Window};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{Rect, WebView, WebViewBuilder};
 
+type LoadSlot = Rc<RefCell<Option<futures::channel::oneshot::Sender<Result<(), String>>>>>;
+
 /// One child web view living in a GPUI window.
 pub struct EmbeddedWebView {
     view: WebView,
+    /// Used only by the off-screen PDF renderer: the page-load callback takes
+    /// this sender when the HTML is ready.
+    load_slot: Option<LoadSlot>,
 }
 
 /// Converts a GPUI theme colour into the `(r, g, b, a)` tuple `wry` takes.
@@ -106,7 +113,81 @@ impl EmbeddedWebView {
         // Until the panel's prepaint says where it really goes, it must not sit
         // on top of the window's other content.
         let _ = view.set_visible(false);
-        Some(Self { view })
+        Some(Self {
+            view,
+            load_slot: None,
+        })
+    }
+
+    /// A hidden view used to render the official invoice page to PDF locally.
+    /// It is laid out at A4 CSS size and signals when each HTML load finishes.
+    pub fn pdf_renderer(window: &Window, bounds: Bounds<Pixels>) -> Option<Self> {
+        let slot: LoadSlot = Rc::new(RefCell::new(None));
+        let handler_slot = slot.clone();
+        let mut view = Self::build(window, bounds, (255, 255, 255, 255), move |builder| {
+            builder.with_on_page_load_handler(move |event, _| {
+                if matches!(event, wry::PageLoadEvent::Finished)
+                    && let Some(tx) = handler_slot.borrow_mut().take()
+                {
+                    let _ = tx.send(Ok(()));
+                }
+            })
+        })?;
+        view.load_slot = Some(slot);
+        Some(view)
+    }
+
+    /// Loads HTML into a PDF renderer and resolves when the page has finished
+    /// laying out (including the official rendition's document.write script).
+    pub async fn load_html_wait(&self, html: &str) -> Result<(), String> {
+        let slot = self
+            .load_slot
+            .as_ref()
+            .ok_or_else(|| "WebView không hỗ trợ dựng PDF".to_string())?;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        *slot.borrow_mut() = Some(tx);
+        if let Err(error) = self.view.load_html(html) {
+            slot.borrow_mut().take();
+            return Err(format!("Không tải được trang HTML: {error}"));
+        }
+        rx.await
+            .map_err(|_| "WebView đóng trước khi tải xong trang HTML".to_string())?
+    }
+
+    /// Loads a local file and resolves when the web view finishes loading it.
+    pub async fn load_file_wait(&self, path: &Path) -> Result<(), String> {
+        let slot = self
+            .load_slot
+            .as_ref()
+            .ok_or_else(|| "WebView không hỗ trợ in tệp".to_string())?;
+        let url = file_url(path).ok_or_else(|| "Đường dẫn tệp không hợp lệ".to_string())?;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        *slot.borrow_mut() = Some(tx);
+        if let Err(error) = self.view.load_url(&url) {
+            slot.borrow_mut().take();
+            return Err(format!("Không mở được tệp PDF: {error}"));
+        }
+        rx.await
+            .map_err(|_| "WebView đóng trước khi mở xong tệp PDF".to_string())?
+    }
+
+    /// Runs a script and waits for wry's JSON-serialized result.
+    pub async fn eval_json(&self, js: &str) -> Result<String, String> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        self.view
+            .evaluate_script_with_callback(js, move |result| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(result);
+                }
+            })
+            .map_err(|error| format!("Không đọc được kích thước trang: {error}"))?;
+        rx.await
+            .map_err(|_| "WebView đóng trước khi trả kết quả script".to_string())
+    }
+
+    pub(crate) fn raw(&self) -> &WebView {
+        &self.view
     }
 
     pub fn set_bounds(&self, bounds: Bounds<Pixels>) {

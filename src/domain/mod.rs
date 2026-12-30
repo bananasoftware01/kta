@@ -16,7 +16,7 @@ pub use detail::{
 };
 pub use document::{Document, DocumentSource};
 pub use files::{
-    KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, company_file_prefix, document_file_path,
+    EXPORT_TAX_PDF, KIND_HTML, KIND_JSON, KIND_PDF, KIND_XML, company_file_prefix, document_file_path,
     document_folder, document_range_folder, excel_file_name, invoice_file_path, invoice_folder,
     part, range_folder, sibling_path,
 };

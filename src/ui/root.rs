@@ -2,8 +2,8 @@ use chrono::Local;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::application::{
@@ -12,8 +12,8 @@ use crate::application::{
     XmlImport,
 };
 use crate::domain::{
-    Account, Company, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail, InvoiceSide,
-    KIND_HTML, KIND_PDF, KIND_XML, Period, RelatedInvoice, excel_file_name,
+    Account, Company, CompanyItemKind, DateRange, Document, EXPORT_TAX_PDF, Invoice, InvoiceDetail,
+    InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period, RelatedInvoice, excel_file_name,
 };
 use chrono::Datelike as _;
 use gpui_kit::base::TestTextExt as _;
@@ -33,7 +33,7 @@ use crate::ui::data_view::{
     DataViewPanel, DetailPassRequested, DetailRequested, DocumentDetailRequested,
     ExportFilesRequested, ExportRequested, FetchRangeRequested, FetchState, FilterChanged,
     GmailPassRequested, ImportXmlRequested, PanelActivated, PanelClosed, PdfPassRequested,
-    ViewData,
+    PrintFilesRequested, ViewData,
 };
 use crate::ui::detail_panel::{
     DetailActivated, DetailClosed, DetailReloadRequested, DetailState, GmailPdfRequested,
@@ -46,6 +46,8 @@ use crate::ui::explorer::{
     EditCompanyRequested, ExplorerPanel, NewCompanyRequested, OpenTabRequested,
 };
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
+use crate::ui::pdf_local::LocalPdfRenderer;
+use crate::ui::print_dialog::{PrintKind, open_print_dialog};
 use crate::ui::side_panel::EmptyDetailPanel;
 use crate::ui::status_bar::{
     CheckUpdateRequested, InstallUpdateRequested, StatusBar, ToggleExplorer, ToggleHistory,
@@ -160,6 +162,10 @@ pub struct Root {
     /// Detail tabs that asked for a PDF before their invoice detail was read:
     /// once the detail pass lands, the PDF request resumes by itself.
     pending_pdfs: HashSet<String>,
+    /// Stop flags of batch file exports and prints in flight, keyed by log line.
+    export_stops: HashMap<u64, Arc<AtomicBool>>,
+    /// Hidden web views kept alive while a system print panel is open.
+    print_views: Vec<LocalPdfRenderer>,
     /// This window, so a callback in another window (the settings one) can
     /// remove panels here, where a `Window` is needed.
     window_handle: AnyWindowHandle,
@@ -487,6 +493,8 @@ impl Root {
             detail_passes: HashMap::new(),
             pdf_passes: HashMap::new(),
             pending_pdfs: HashSet::new(),
+            export_stops: HashMap::new(),
+            print_views: Vec::new(),
             window_handle: window.window_handle(),
             _subscriptions: Vec::new(),
         };
@@ -578,6 +586,11 @@ impl Root {
                     *log_id,
                     cx,
                 ),
+                LogAction::CancelExport { log_id } => {
+                    if let Some(stop) = root.export_stops.get(log_id) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
             },
         );
         root._subscriptions.push(sub_log);
@@ -3800,11 +3813,18 @@ impl Root {
             .collect())
     }
 
-    /// Copies one kind of original — the XML, the seller's PDF, or the HTML
-    /// rendition — for every invoice the tab's filter matches, into a folder the
-    /// user picks. The whole filter, like the spreadsheet, not the page on
-    /// screen; invoices with nothing of that kind are counted, not invented.
-    fn ask_export_files(&mut self, tab: WorkspaceTab, kind: &'static str, cx: &mut Context<Self>) {
+    /// Copies one kind of file — the XML, the seller's PDF, the PDF rendered
+    /// from the official tax rendition, or the HTML rendition — for every
+    /// invoice the tab's filter matches, into a folder the user picks. The whole
+    /// filter, like the spreadsheet, not the page on screen; invoices with
+    /// nothing of that kind are counted, not invented.
+    fn ask_export_files(
+        &mut self,
+        tab: WorkspaceTab,
+        kind: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(side) = tab.item_kind.side() else {
             return;
         };
@@ -3826,18 +3846,60 @@ impl Root {
                 .ok()
                 .flatten()
         });
-        let label = kind.to_uppercase();
-        if plan.copies.is_empty() && plan.generated.is_empty() {
+        let label = export_kind_label(kind).to_string();
+        if plan.copies.is_empty() && plan.generated.is_empty() && plan.tax_pdfs.is_empty() {
             self.sync_error = Some(format!("Không có tệp {label} nào để xuất."));
             cx.notify();
             return;
         }
         let missing = plan.missing;
+        let total = plan.copies.len() + plan.generated.len() + plan.tax_pdfs.len();
         let dialog_label = label.clone();
+        let company = self
+            .workspace
+            .company(&tab.company_id)
+            .cloned()
+            .unwrap_or_else(|| Company::new(tab.company_id.clone(), tab.company_name.clone()));
+        let mut entry =
+            self.log_entry(&company, side, query.range, LogState::Exporting, String::new(), cx);
+        entry.what = format!("Xuất {label}");
+        entry.note = export_note(0, total);
+        entry.fraction = Some(0.0);
+        let log_id = self.push_log(entry, cx);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.export_stops.insert(log_id, stop.clone());
+        self.open_log(window, cx);
+        let done = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        {
+            let done = done.clone();
+            let finished = finished.clone();
+            cx.spawn(async move |root, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if finished.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let progressed = done.load(Ordering::Relaxed);
+                    let fraction = (total > 0).then(|| progressed as f32 / total as f32);
+                    let note = export_note(progressed, total);
+                    root.update(cx, |root, cx| {
+                        if !root.export_stops.contains_key(&log_id) {
+                            return;
+                        }
+                        root.update_log(log_id, LogState::Exporting, note, fraction, cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         // Wrap the exported files in one parent folder named for this export,
         // so picking the Desktop or Downloads does not scatter them there.
         let folder = export_folder_name(query.range, kind);
-        cx.spawn(async move |root, cx| {
+        cx.spawn_in(window, async move |root, cx| {
             // The folder panel is a blocking OS dialog: never on the UI thread.
             let Some(dest) = cx
                 .background_spawn(async move {
@@ -3847,40 +3909,441 @@ impl Root {
                 })
                 .await
             else {
+                finished.store(true, Ordering::Relaxed);
+                root.update(cx, |root, cx| {
+                    root.export_stops.remove(&log_id);
+                    root.update_log(
+                        log_id,
+                        LogState::Cancelled,
+                        "đã hủy chọn thư mục".into(),
+                        None,
+                        cx,
+                    );
+                })
+                .ok();
                 return;
             };
             let dir = dest.join(&folder);
             let target = dir.clone();
-            let written = cx
+            let written = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(AtomicUsize::new(0));
+            let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let stop_bg = stop.clone();
+            let write_dir = dir.clone();
+            let write_done = done.clone();
+            let write_written = written.clone();
+            let write_failed = failed.clone();
+            let write_result = cx
                 .background_spawn(async move {
-                    if std::fs::create_dir_all(&dir).is_err() {
-                        return 0;
+                    if std::fs::create_dir_all(&write_dir).is_err() {
+                        return Err(format!(
+                            "Không tạo được thư mục {}",
+                            write_dir.display()
+                        ));
                     }
-                    let mut written = 0;
                     for (source, name) in plan.copies {
-                        if std::fs::copy(&source, dir.join(&name)).is_ok() {
-                            written += 1;
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
                         }
+                        if std::fs::copy(&source, write_dir.join(&name)).is_ok() {
+                            write_written.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            write_failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        write_done.fetch_add(1, Ordering::Relaxed);
                     }
                     for (name, page) in plan.generated {
-                        if std::fs::write(dir.join(&name), page).is_ok() {
-                            written += 1;
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
                         }
+                        if std::fs::write(write_dir.join(&name), page).is_ok() {
+                            write_written.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            write_failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        write_done.fetch_add(1, Ordering::Relaxed);
                     }
-                    written
+                    Ok(())
                 })
                 .await;
+            if let Err(error) = write_result {
+                *first_error.lock().unwrap() = Some(error);
+            } else if !stop.load(Ordering::Relaxed) {
+                let mut renderer: Option<LocalPdfRenderer> = None;
+                for (name, page) in plan.tax_pdfs {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if renderer.is_none() {
+                        renderer = cx
+                            .update(|window, _| LocalPdfRenderer::new(window))
+                            .ok()
+                            .flatten();
+                    }
+                    let rendered = match renderer.as_mut() {
+                        Some(renderer) => {
+                            let render = renderer.render(&page);
+                            futures::pin_mut!(render);
+                            let timeout = cx
+                                .background_executor()
+                                .timer(Duration::from_secs(30));
+                            futures::pin_mut!(timeout);
+                            match futures::future::select(render, timeout).await {
+                                futures::future::Either::Left((result, _)) => result,
+                                futures::future::Either::Right(_) => {
+                                    Err("Quá thời gian dựng PDF".to_string())
+                                }
+                            }
+                        }
+                        None => Err("Không tạo được trình dựng PDF cục bộ".to_string()),
+                    };
+                    match rendered {
+                        Ok(pdf) => {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if std::fs::write(dir.join(&name), pdf).is_ok() {
+                                written.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(error) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            let mut first = first_error.lock().unwrap();
+                            if first.is_none() {
+                                *first = Some(error);
+                            }
+                            drop(first);
+                            renderer = None;
+                        }
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            finished.store(true, Ordering::Relaxed);
+            let stopped = stop.load(Ordering::Relaxed);
+            let written = written.load(Ordering::Relaxed);
+            let failed = failed.load(Ordering::Relaxed);
+            let first_error = first_error.lock().unwrap().clone();
+            let progressed = done.load(Ordering::Relaxed);
             root.update(cx, |root, cx| {
-                if written == 0 {
-                    root.sync_error = Some(format!(
-                        "Không ghi được tệp {label} nào vào thư mục đã chọn."
-                    ));
+                root.export_stops.remove(&log_id);
+                let total_missing = missing + failed;
+                let summary = if stopped {
+                    String::new()
+                } else if written == 0 {
+                    first_error
+                        .clone()
+                        .unwrap_or_else(|| format!("Không ghi được tệp {label} nào vào thư mục đã chọn."))
+                } else if total_missing > 0 {
+                    format!(
+                        "Đã xuất {written} tệp {label}; {total_missing} hóa đơn không có tệp.{}",
+                        first_error
+                            .clone()
+                            .map(|error| format!(" ({error})"))
+                            .unwrap_or_default()
+                    )
                 } else {
+                    String::new()
+                };
+                let (state, note) = if stopped {
+                    (LogState::Cancelled, export_note(progressed, total))
+                } else if written == 0 {
+                    (LogState::Failed, summary.clone())
+                } else if total_missing > 0 {
+                    (LogState::Failed, summary.clone())
+                } else {
+                    (LogState::Done, export_note(progressed, total))
+                };
+                root.update_log(log_id, state, note, None, cx);
+                if written > 0 {
                     crate::ui::reveal::open_dir(&target);
-                    if missing > 0 {
-                        root.sync_error = Some(format!(
-                            "Đã xuất {written} tệp {label}; {missing} hóa đơn không có tệp."
-                        ));
+                }
+                if !summary.is_empty() {
+                    root.sync_error = Some(summary);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asks which rendition to print, then prints every invoice in the tab's
+    /// current filter as one combined PDF.
+    fn ask_bulk_print(&mut self, tab: WorkspaceTab, window: &mut Window, cx: &mut Context<Self>) {
+        let root = cx.entity();
+        open_print_dialog(
+            PrintKind::OriginalThenTax,
+            window,
+            cx,
+            move |kind, window, cx| {
+                root.update(cx, |root, cx| {
+                    root.start_bulk_print(tab.clone(), kind, window, cx);
+                });
+            },
+        );
+    }
+
+    fn start_bulk_print(
+        &mut self,
+        tab: WorkspaceTab,
+        kind: PrintKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(side) = tab.item_kind.side() else {
+            return;
+        };
+        let Some(panel) = self.open_panels.get(&tab).cloned() else {
+            return;
+        };
+        let query = panel.read(cx).filter().to_query(&tab.company_id, side, 0);
+        let rows = match self.workspace.all_invoices(&query) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.sync_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let plan = bulk_print_plan(&rows, kind, |invoice| {
+            self.workspace
+                .invoice_detail(&invoice.company_id, &invoice.id)
+                .ok()
+                .flatten()
+        });
+        if plan.items.is_empty() {
+            self.sync_error = Some(format!("Không có hóa đơn nào để in ({}).", kind.label()));
+            cx.notify();
+            return;
+        }
+        let total = plan.items.len();
+        let missing = plan.missing;
+        let label = kind.label();
+        let company = self
+            .workspace
+            .company(&tab.company_id)
+            .cloned()
+            .unwrap_or_else(|| Company::new(tab.company_id.clone(), tab.company_name.clone()));
+        let mut entry =
+            self.log_entry(&company, side, query.range, LogState::Printing, String::new(), cx);
+        entry.what = format!("In hàng loạt ({label})");
+        entry.note = print_note(0, total);
+        entry.fraction = Some(0.0);
+        let log_id = self.push_log(entry, cx);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.export_stops.insert(log_id, stop.clone());
+        self.print_views.clear();
+        self.open_log(window, cx);
+
+        cx.spawn_in(window, async move |root, cx| {
+            let mut renderer: Option<LocalPdfRenderer> = None;
+            let mut pdfs: Vec<Vec<u8>> = Vec::new();
+            let mut failed = 0usize;
+            let mut first_error: Option<String> = None;
+            let mut done = 0usize;
+
+            for item in plan.items {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let result: Result<Vec<u8>, String> = match item {
+                    PrintSource::Original(path) => cx
+                        .background_spawn(async move {
+                            std::fs::read(&path)
+                                .map_err(|error| format!("Không đọc được PDF gốc: {error}"))
+                        })
+                        .await,
+                    PrintSource::Tax(html) => {
+                        if renderer.is_none() {
+                            renderer = cx
+                                .update(|window, _| LocalPdfRenderer::new(window))
+                                .ok()
+                                .flatten();
+                        }
+                        let rendered = match renderer.as_mut() {
+                            Some(renderer) => {
+                                let render = renderer.render(&html);
+                                futures::pin_mut!(render);
+                                let timeout = cx
+                                    .background_executor()
+                                    .timer(Duration::from_secs(30));
+                                futures::pin_mut!(timeout);
+                                match futures::future::select(render, timeout).await {
+                                    futures::future::Either::Left((result, _)) => result,
+                                    futures::future::Either::Right(_) => {
+                                        Err("Quá thời gian dựng PDF".to_string())
+                                    }
+                                }
+                            }
+                            None => Err("Không tạo được trình dựng PDF cục bộ".to_string()),
+                        };
+                        if rendered.is_err() {
+                            renderer = None;
+                        }
+                        rendered
+                    }
+                };
+                match result {
+                    Ok(bytes) => pdfs.push(bytes),
+                    Err(error) => {
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+                done += 1;
+                let fraction = (total > 0).then(|| done as f32 / total as f32);
+                let note = print_note(done, total);
+                root.update(cx, |root, cx| {
+                    if root.export_stops.contains_key(&log_id) {
+                        root.update_log(log_id, LogState::Printing, note, fraction, cx);
+                    }
+                })
+                .ok();
+            }
+
+            if stop.load(Ordering::Relaxed) {
+                root.update(cx, |root, cx| {
+                    root.export_stops.remove(&log_id);
+                    root.update_log(
+                        log_id,
+                        LogState::Cancelled,
+                        print_note(done, total),
+                        None,
+                        cx,
+                    );
+                })
+                .ok();
+                return;
+            }
+            if pdfs.is_empty() {
+                let message = first_error
+                    .clone()
+                    .unwrap_or_else(|| "Không có bản PDF nào để in".to_string());
+                root.update(cx, |root, cx| {
+                    root.export_stops.remove(&log_id);
+                    root.update_log(log_id, LogState::Failed, message.clone(), None, cx);
+                    root.sync_error = Some(message);
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+
+            root.update(cx, |root, cx| {
+                if root.export_stops.contains_key(&log_id) {
+                    root.update_log(
+                        log_id,
+                        LogState::Printing,
+                        "Đang gộp PDF…".into(),
+                        None,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+            let printed = pdfs.len();
+            let merged = cx
+                .background_spawn(async move { crate::ui::pdf_local::merge_pdfs(&pdfs) })
+                .await;
+            let merged = match merged {
+                Ok(pdf) => pdf,
+                Err(error) => {
+                    root.update(cx, |root, cx| {
+                        root.export_stops.remove(&log_id);
+                        root.update_log(log_id, LogState::Failed, error.clone(), None, cx);
+                        root.sync_error = Some(error);
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            if stop.load(Ordering::Relaxed) {
+                root.update(cx, |root, cx| {
+                    root.export_stops.remove(&log_id);
+                    root.update_log(
+                        log_id,
+                        LogState::Cancelled,
+                        print_note(done, total),
+                        None,
+                        cx,
+                    );
+                })
+                .ok();
+                return;
+            }
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir()
+                .join(format!("kta-in-{}-{nanos}.pdf", std::process::id()));
+            if let Err(error) = std::fs::write(&path, merged) {
+                let message = format!("Không ghi được tệp in tạm: {error}");
+                root.update(cx, |root, cx| {
+                    root.export_stops.remove(&log_id);
+                    root.update_log(log_id, LogState::Failed, message.clone(), None, cx);
+                    root.sync_error = Some(message);
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            root.update(cx, |root, cx| {
+                if root.export_stops.contains_key(&log_id) {
+                    root.update_log(
+                        log_id,
+                        LogState::Printing,
+                        "Đang mở hộp thoại in…".into(),
+                        Some(1.0),
+                        cx,
+                    );
+                }
+            })
+            .ok();
+            if renderer.is_none() {
+                renderer = cx
+                    .update(|window, _| LocalPdfRenderer::new(window))
+                    .ok()
+                    .flatten();
+            }
+            let print_result = match renderer.as_mut() {
+                Some(renderer) => renderer.print_file(&path).await,
+                None => Err("Không tạo được trình dựng PDF cục bộ".to_string()),
+            };
+            root.update(cx, |root, cx| {
+                root.export_stops.remove(&log_id);
+                match print_result {
+                    Ok(()) => {
+                        let total_missing = missing + failed;
+                        let summary = if total_missing > 0 {
+                            format!(
+                                "Đã in {printed} hóa đơn; {total_missing} hóa đơn không có bản cần in."
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let (state, note) = if total_missing > 0 {
+                            (LogState::Failed, summary.clone())
+                        } else {
+                            (LogState::Done, format!("đã in {printed} hóa đơn"))
+                        };
+                        root.update_log(log_id, state, note, None, cx);
+                        if !summary.is_empty() {
+                            root.sync_error = Some(summary);
+                        }
+                        if let Some(renderer) = renderer.take() {
+                            root.print_views.push(renderer);
+                        }
+                    }
+                    Err(error) => {
+                        root.update_log(log_id, LogState::Failed, error.clone(), None, cx);
+                        root.sync_error = Some(error);
                     }
                 }
                 cx.notify();
@@ -4515,9 +4978,20 @@ impl Root {
                 root.ask_export(event.0.clone(), window, cx);
             },
         );
-        let sub_export_files = cx.subscribe(panel, |root, _, event: &ExportFilesRequested, cx| {
-            root.ask_export_files(event.target.clone(), event.kind, cx);
-        });
+        let sub_export_files = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &ExportFilesRequested, window, cx| {
+                root.ask_export_files(event.target.clone(), event.kind, window, cx);
+            },
+        );
+        let sub_print_files = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &PrintFilesRequested, window, cx| {
+                root.ask_bulk_print(event.target.clone(), window, cx);
+            },
+        );
         let sub_import = cx.subscribe_in(
             panel,
             window,
@@ -4636,6 +5110,7 @@ impl Root {
         self._subscriptions.push(sub_document_detail);
         self._subscriptions.push(sub_export);
         self._subscriptions.push(sub_export_files);
+        self._subscriptions.push(sub_print_files);
         self._subscriptions.push(sub_import);
     }
 
@@ -4820,6 +5295,8 @@ struct FilesToExport {
     copies: Vec<(std::path::PathBuf, String)>,
     /// `(name, contents)` the app draws.
     generated: Vec<(String, String)>,
+    /// `(name, html)` rendered to PDF locally by the system WebView.
+    tax_pdfs: Vec<(String, String)>,
     /// Invoices with nothing of this kind to write.
     missing: usize,
 }
@@ -4847,6 +5324,7 @@ fn files_to_export(
     let mut plan = FilesToExport {
         copies: Vec::new(),
         generated: Vec::new(),
+        tax_pdfs: Vec::new(),
         missing: 0,
     };
     for invoice in rows {
@@ -4869,6 +5347,17 @@ fn files_to_export(
                 }
                 None => plan.missing += 1,
             },
+            EXPORT_TAX_PDF => match detail_of(invoice) {
+                Some(json) => plan.tax_pdfs.push((
+                    name_of(invoice, KIND_PDF),
+                    crate::ui::official::page_with_background(
+                        &json,
+                        Some(invoice.issued_on),
+                        "#ffffff",
+                    ),
+                )),
+                None => plan.missing += 1,
+            },
             _ => match detail_of(invoice) {
                 Some(json) => plan.generated.push((
                     name_of(invoice, KIND_HTML),
@@ -4879,6 +5368,78 @@ fn files_to_export(
         }
     }
     plan
+}
+
+/// One invoice's print source after resolving the chosen kind.
+enum PrintSource {
+    Original(std::path::PathBuf),
+    Tax(String),
+}
+
+struct PrintPlan {
+    items: Vec<PrintSource>,
+    missing: usize,
+}
+
+/// Picks what to print for every invoice in the filter, preserving list order.
+fn bulk_print_plan(
+    rows: &[Invoice],
+    kind: PrintKind,
+    mut detail_of: impl FnMut(&Invoice) -> Option<String>,
+) -> PrintPlan {
+    let mut plan = PrintPlan {
+        items: Vec::new(),
+        missing: 0,
+    };
+    for invoice in rows {
+        let original = crate::ui::reveal::pdf_path(invoice);
+        let tax_html = |detail: String| {
+            crate::ui::official::page_with_background(
+                &detail,
+                Some(invoice.issued_on),
+                "#ffffff",
+            )
+        };
+        match kind {
+            PrintKind::Original => match original {
+                Some(path) => plan.items.push(PrintSource::Original(path)),
+                None => plan.missing += 1,
+            },
+            PrintKind::Tax => match detail_of(invoice) {
+                Some(detail) => plan.items.push(PrintSource::Tax(tax_html(detail))),
+                None => plan.missing += 1,
+            },
+            PrintKind::OriginalThenTax => match original {
+                Some(path) => plan.items.push(PrintSource::Original(path)),
+                None => match detail_of(invoice) {
+                    Some(detail) => plan.items.push(PrintSource::Tax(tax_html(detail))),
+                    None => plan.missing += 1,
+                },
+            },
+        }
+    }
+    plan
+}
+
+/// A bulk print's line: how many invoices have been prepared or sent.
+fn print_note(done: usize, total: usize) -> String {
+    format!("{done}/{total} hóa đơn")
+}
+
+/// A batch export's line: files written or attempted out of the plan.
+fn export_note(done: usize, total: usize) -> String {
+    format!("{done}/{total} tệp")
+}
+
+/// The words the export's messages use for each kind of file.
+fn export_kind_label(kind: &str) -> &'static str {
+    match kind {
+        KIND_XML => "XML",
+        KIND_HTML => "HTML",
+        KIND_PDF => "PDF hoá đơn gốc",
+        EXPORT_TAX_PDF => "PDF hoá đơn thuế",
+        _ => "tệp",
+    }
 }
 
 /// The parent folder a batch file export writes into. Kept short (kind + two
@@ -5565,10 +6126,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        BulkSelection, InFront, Job, Root, cycled_index, export_folder_name, files_to_export,
-        tab_index_for,
+        BulkSelection, InFront, Job, PrintSource, Root, bulk_print_plan, cycled_index,
+        export_folder_name, files_to_export, tab_index_for,
     };
-    use crate::domain::{KIND_HTML, KIND_PDF, KIND_XML};
+    use crate::domain::{EXPORT_TAX_PDF, KIND_HTML, KIND_PDF, KIND_XML};
+    use crate::ui::print_dialog::PrintKind;
 
     #[test]
     fn cmd_digits_pick_a_tab_and_cmd_9_is_the_last_one() {
@@ -5615,6 +6177,22 @@ mod tests {
     }
 
     #[test]
+    fn a_tax_pdf_export_renders_the_official_page_for_each_stored_detail() {
+        let plan = files_to_export(&[invoice()], EXPORT_TAX_PDF, |_| {
+            Some(r#"{"shdon":"1000"}"#.into())
+        });
+        assert_eq!(plan.missing, 0);
+        assert_eq!(plan.tax_pdfs.len(), 1);
+        assert!(plan.tax_pdfs[0].0.ends_with(".pdf"));
+        assert!(plan.tax_pdfs[0].1.contains("generateHtmlFromDetail"));
+        assert!(plan.tax_pdfs[0].1.contains("#ffffff"));
+
+        let plan = files_to_export(&[invoice()], EXPORT_TAX_PDF, |_| None);
+        assert!(plan.tax_pdfs.is_empty());
+        assert_eq!(plan.missing, 1);
+    }
+
+    #[test]
     fn an_html_export_draws_each_invoice_from_its_stored_detail() {
         let plan = files_to_export(&[invoice()], KIND_HTML, |_| {
             Some(r#"{"shdon":"1000"}"#.into())
@@ -5630,6 +6208,33 @@ mod tests {
         let plan = files_to_export(&[invoice()], KIND_HTML, |_| None);
         assert!(plan.generated.is_empty());
         assert_eq!(plan.missing, 1);
+    }
+
+    #[test]
+    fn bulk_print_picks_the_requested_rendition_and_follows_the_fallback() {
+        let inv = invoice();
+
+        let plan = bulk_print_plan(&[inv.clone()], PrintKind::Tax, |_| None);
+        assert!(plan.items.is_empty());
+        assert_eq!(plan.missing, 1);
+
+        let plan = bulk_print_plan(&[inv.clone()], PrintKind::Tax, |_| {
+            Some(r#"{"shdon":"1000"}"#.into())
+        });
+        assert_eq!(plan.missing, 0);
+        assert!(matches!(&plan.items[0], PrintSource::Tax(html) if html.contains("generateHtmlFromDetail")));
+
+        let plan = bulk_print_plan(&[inv.clone()], PrintKind::Original, |_| {
+            Some(r#"{"shdon":"1000"}"#.into())
+        });
+        assert!(plan.items.is_empty(), "no original PDF on disk");
+        assert_eq!(plan.missing, 1);
+
+        let plan = bulk_print_plan(&[inv], PrintKind::OriginalThenTax, |_| {
+            Some(r#"{"shdon":"1000"}"#.into())
+        });
+        assert_eq!(plan.missing, 0);
+        assert!(matches!(plan.items[0], PrintSource::Tax(_)), "falls back to tax when original is missing");
     }
 
     #[test]

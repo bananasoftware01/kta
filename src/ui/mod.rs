@@ -10,6 +10,8 @@ pub mod explorer;
 pub mod export_dialog;
 pub mod invoice_table;
 pub mod official;
+pub mod pdf_local;
+pub mod print_dialog;
 pub mod progress;
 pub mod reveal;
 pub mod root;

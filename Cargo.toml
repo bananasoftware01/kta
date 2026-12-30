@@ -28,6 +28,10 @@ wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 # A file path turned into a URL: spaces and Vietnamese characters in a folder
 # name must not break the viewer.
 url = "2"
+# Waiting for the system WebView's PDF callbacks without blocking the UI thread.
+futures = "0.3"
+# Merging local PDFs for bulk print and multi-page tax-rendition output.
+lopdf = { version = "0.42", default-features = false }
 # Base64 payloads: the Cổng DVC download endpoints answer files that way.
 base64 = "0.22"
 sha2 = "0.10"
@@ -39,9 +43,20 @@ imap = "2.4.1"
 native-tls = "0.2"
 mailparse = "0.19"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Local HTML -> PDF: WKWebView slices each A4 page, lopdf stitches them into one file.
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSError", "NSObject", "block2"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebView", "WKPDFConfiguration", "block2", "objc2-core-foundation"] }
+block2 = "0.6"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # Native file/folder/save dialogs on Windows; macOS keeps the osascript panels.
 rfd = { version = "0.18", default-features = false }
+# Local HTML -> PDF through the system WebView2's PrintToPdf.
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [target.'cfg(windows)'.build-dependencies]
 # Links assets/kta.ico into the exe as its Windows icon (see build.rs).
