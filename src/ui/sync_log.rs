@@ -127,7 +127,9 @@ impl SyncLogPanel {
     /// belongs to that state.
     fn row(entry: &LogEntry, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let rate_limited = entry.note.contains("429");
         let (color, icon) = match entry.state {
+            LogState::Queued if rate_limited => (theme.warning, IconName::TriangleAlert),
             LogState::Queued => (theme.muted_foreground, IconName::LoaderCircle),
             LogState::Running | LogState::Exporting | LogState::Printing => {
                 (theme.primary, IconName::LoaderCircle)
@@ -136,6 +138,7 @@ impl SyncLogPanel {
             LogState::Failed => (theme.danger, IconName::CircleX),
             LogState::Cancelled => (theme.muted_foreground, IconName::Ban),
         };
+        let expand_note = entry.state == LogState::Failed || rate_limited;
 
         h_flex()
             .w_full()
@@ -202,12 +205,12 @@ impl SyncLogPanel {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .when(entry.state == LogState::Failed, |note| {
-                        note.whitespace_normal()
-                    })
-                    .when(entry.state != LogState::Failed, |note| note.truncate())
+                    .when(expand_note, |note| note.whitespace_normal())
+                    .when(!expand_note, |note| note.truncate())
                     .text_color(if entry.state == LogState::Failed {
                         theme.danger
+                    } else if rate_limited {
+                        theme.warning
                     } else {
                         theme.muted_foreground
                     })
@@ -320,15 +323,33 @@ impl Panel for SyncLogPanel {
     }
 
     /// The dock has no close control of its own for this panel (closing the tab
-    /// would leave an empty strip), so the X rides beside the title bar's menu.
+    /// would leave an empty strip), so the HTTP log and X ride beside the title.
     fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         Some(
-            Button::new("log-close")
-                .xsmall()
-                .with_variant(ButtonVariant::Ghost)
-                .icon(IconName::Close)
-                .tooltip("Đóng nhật ký")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(LogCloseRequested))),
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Button::new("log-http")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::FileText)
+                        .label("http.log")
+                        .tooltip("Mở nhật ký HTTP — gửi tệp này khi cần kiểm tra lỗi tải")
+                        .on_click(cx.listener(|_, _, _, _| {
+                            if let Some(path) = crate::infrastructure::http_log_path() {
+                                crate::ui::reveal::open_path(&path);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("log-close")
+                        .xsmall()
+                        .with_variant(ButtonVariant::Ghost)
+                        .icon(IconName::Close)
+                        .tooltip("Đóng nhật ký")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(LogCloseRequested))),
+                ),
         )
     }
 

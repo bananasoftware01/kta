@@ -26,8 +26,9 @@ const BASE_URL: &str = "https://hoadondientu.gdt.gov.vn/api";
 const PAGE_SIZE: usize = 100;
 /// What to fall back to when a request with `PAGE_SIZE` fails.
 const FALLBACK_PAGE_SIZE: usize = 25;
-/// A year of invoices never needs this many pages; it only stops a loop bug.
-const MAX_PAGES: usize = 500;
+/// Runaway guard only: a very large month can take thousands of pages when
+/// the portal falls back to 25 rows, so this is far above any real range.
+const MAX_PAGES: usize = 100_000;
 /// How many times one page is asked again after a 429 before the read gives up.
 const MAX_RETRIES: u32 = 5;
 
@@ -218,7 +219,8 @@ impl GdtClient {
         source: GdtSource,
         progress: &FetchProgress,
         stop: &AtomicBool,
-    ) -> GdtResult<Vec<Invoice>> {
+        mut on_page: impl FnMut(&[Invoice]) -> GdtResult<()>,
+    ) -> GdtResult<()> {
         let search = format!(
             "tdlap=ge={}T00:00:00;tdlap=le={}T23:59:59",
             range.from.format("%d/%m/%Y"),
@@ -232,7 +234,6 @@ impl GdtClient {
             side.path()
         );
 
-        let mut invoices = Vec::new();
         let mut state: Option<String> = None;
         let mut pace = Pace::new();
         let mut size = PAGE_SIZE;
@@ -302,13 +303,19 @@ impl GdtClient {
             }
             let page_invoices = invoices_from_rows(company_id, &rows, side);
             progress.add_invoices(&page_invoices);
-            invoices.extend(page_invoices);
-            state = json["state"]
+            on_page(&page_invoices)?;
+            let next_state = json["state"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            if next_state == state {
+                return Err(GdtError(
+                    "Hệ thống thuế trả về cùng một trang hóa đơn".into(),
+                ));
+            }
+            state = next_state;
             if state.is_none() {
-                return Ok(invoices);
+                return Ok(());
             }
             retries = 0;
             pace.went_well();
@@ -1073,6 +1080,109 @@ mod tests {
         assert_eq!(key.len(), 24);
         assert_eq!(value.len(), 6);
         assert!(!value.contains('.'));
+    }
+
+    /// Each portal page reaches the caller as soon as it arrives, instead of
+    /// waiting until the whole range has been paged through.
+    #[test]
+    fn list_pages_stream_to_the_caller() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local server");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let bodies = [
+                json!({"datas": [row()], "state": "next", "total": 2}).to_string(),
+                {
+                    let mut second = row();
+                    second["id"] = json!("6f1b2c3d-0000-4000-8000-00000000abce");
+                    second["shdon"] = json!(12346);
+                    json!({"datas": [second], "total": 2}).to_string()
+                },
+            ];
+            for body in bodies {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).expect("write");
+            }
+        });
+
+        let client = GdtClient::new(format!("http://{addr}"));
+        let day = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+        );
+        let progress = FetchProgress::default();
+        let stop = AtomicBool::new(false);
+        let pages = std::sync::Mutex::new(Vec::new());
+        client
+            .invoices(
+                "token",
+                "c1",
+                InvoiceSide::Purchase,
+                day,
+                GdtSource::Query,
+                &progress,
+                &stop,
+                |page| {
+                    pages.lock().expect("lock").push(page.len());
+                    Ok(())
+                },
+            )
+            .expect("streamed range");
+        server.join().expect("server ends");
+
+        assert_eq!(*pages.lock().expect("lock"), vec![1, 1]);
+        assert_eq!(progress.invoices(), 2);
+    }
+
+    #[test]
+    fn a_repeated_page_cursor_stops_instead_of_looping() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local server");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let body = json!({"datas": [row()], "state": "same", "total": 2}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).expect("write");
+            }
+        });
+        let client = GdtClient::new(format!("http://{addr}"));
+        let day = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+        );
+        let error = client
+            .invoices(
+                "token",
+                "c1",
+                InvoiceSide::Purchase,
+                day,
+                GdtSource::Query,
+                &FetchProgress::default(),
+                &AtomicBool::new(false),
+                |_| Ok(()),
+            )
+            .expect_err("the repeated cursor is refused");
+        server.join().expect("server ends");
+        assert!(error.0.contains("cùng một trang"), "{}", error.0);
     }
 
     #[test]

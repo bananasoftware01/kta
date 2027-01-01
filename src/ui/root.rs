@@ -386,6 +386,8 @@ struct Progress {
     details: (usize, usize),
     /// Original PDFs stored so far and how many the pass intends to fetch.
     pdf: (usize, usize),
+    /// Rows the open tab was last refreshed with while a list read streams in.
+    refreshed_invoices: usize,
 }
 
 /// Which source a PDF pass uses.
@@ -984,6 +986,10 @@ impl Root {
             ),
         };
         self.set_queued(&job, 0, cx);
+        self.progress
+            .entry(job.clone())
+            .or_default()
+            .refreshed_invoices = 0;
 
         // The read is on another thread; these counters are how it says it is
         // alive. Polling twice a second on the main thread is cheap and keeps the
@@ -1112,10 +1118,14 @@ impl Root {
                             log_id,
                             RATE_LIMIT_RETRY_DELAY,
                         ));
+                    let reason = failure.as_deref().unwrap_or("Tải lỗi");
                     root.update_log(
                         log_id,
                         LogState::Queued,
-                        "429 · đã đưa lại vào hàng chờ".into(),
+                        format!(
+                            "429 · thử lại sau {}s · {reason}",
+                            RATE_LIMIT_RETRY_DELAY.as_secs()
+                        ),
                         None,
                         cx,
                     );
@@ -1907,14 +1917,27 @@ impl Root {
     }
 
     fn set_fetch_progress(&mut self, job: &Job, progress: &FetchProgress, cx: &mut Context<Self>) {
-        let Some(panel) = self.panel_for_job(job) else {
-            return;
-        };
         let invoices = progress.invoices();
         let expected = progress.expected();
-        panel.update(cx, |panel, cx| {
-            panel.set_fetch_invoices(invoices, expected, cx)
-        });
+        if let Some(panel) = self.panel_for_job(job) {
+            panel.update(cx, |panel, cx| {
+                panel.set_fetch_invoices(invoices, expected, cx)
+            });
+        }
+        // Pages are stored as they arrive; re-query the tab when the count moved
+        // so the new rows appear before the whole range is finished.
+        let seen = self
+            .progress
+            .entry(job.clone())
+            .or_default()
+            .refreshed_invoices;
+        if invoices != seen {
+            self.progress
+                .entry(job.clone())
+                .or_default()
+                .refreshed_invoices = invoices;
+            self.refresh_invoice_panel(&job.company_id, cx);
+        }
         self.repaint_tab_titles(cx);
     }
 
@@ -8231,6 +8254,17 @@ mod tests {
                 let line = root.log.first().expect("a log line");
                 assert_eq!(line.state, LogState::Queued);
                 assert!(line.note.contains("429"), "{}", line.note);
+                assert!(line.note.contains("thử lại sau"), "{}", line.note);
+                assert!(
+                    line.note.contains("Tháng 07/2024"),
+                    "the row keeps the failed range: {}",
+                    line.note
+                );
+                assert!(
+                    line.note.contains("Too Many Requests"),
+                    "the row keeps the portal's own error: {}",
+                    line.note
+                );
                 assert!(root.reading.borrow().is_empty());
                 assert_eq!(root.queued_for(&job), 1);
             })
@@ -8313,6 +8347,78 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(window.update(cx, |root, _, _| root.log.len()).unwrap() >= 1);
+    }
+
+    /// A page written while the read is still running shows up in the open tab
+    /// without waiting for the whole range to finish.
+    #[gpui_kit::test]
+    fn rows_appear_before_the_list_read_finishes(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("kta-stream-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let files = kta_files(&path);
+        let repository = SqliteRepository::open(&path).expect("open database");
+        let stored =
+            CompanyRepository::save(&repository, Company::new("c1", "Acme")).expect("saved");
+        let range = DateRange::new(
+            NaiveDate::from_ymd_opt(2024, 5, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 5, 5).unwrap(),
+        );
+        cx.skip_drawing();
+        let window = cx.add_window({
+            let repository = repository.clone();
+            let saved = repository.clone();
+            move |window, cx| {
+                Root::new(
+                    Workspace::new(
+                        Box::new(saved.clone()),
+                        Box::new(saved.clone()),
+                        Box::new(saved),
+                    ),
+                    Arc::new(GdtInvoiceSync::new(repository, files.clone())),
+                    window,
+                    cx,
+                )
+            }
+        });
+        let tab = WorkspaceTab::new(
+            stored.id.clone(),
+            stored.name.clone(),
+            CompanyItemKind::Invoices(InvoiceSide::Purchase),
+        );
+        let mut row = invoice();
+        row.side = InvoiceSide::Purchase;
+        row.issued_on = range.from;
+        repository
+            .upsert_invoices(&stored.id, std::slice::from_ref(&row))
+            .expect("row stored");
+
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                let panel = root.open_panels[&tab].clone();
+                panel.update(cx, |panel, cx| {
+                    panel.set_period(
+                        Period {
+                            kind: PeriodKind::Custom,
+                            range,
+                        },
+                        cx,
+                    )
+                });
+                assert_eq!(panel.read(cx).summary(cx).0, "0 hóa đơn");
+
+                let job = Job::new(&stored.id, InvoiceSide::Purchase);
+                let progress = FetchProgress::default();
+                progress.add_invoices(std::slice::from_ref(&row));
+                root.set_fetch_progress(&job, &progress, cx);
+                assert_eq!(
+                    panel.read(cx).summary(cx).0,
+                    "1 hóa đơn",
+                    "a page written during the read is already on screen"
+                );
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Cancelling stops the read, drops the queue and leaves the days unread.

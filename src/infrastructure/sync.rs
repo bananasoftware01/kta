@@ -490,24 +490,38 @@ impl GdtInvoiceSync {
         }
         // The demo account reads generated rows instead of the portal, then
         // everything after this point is the same code.
-        let rows = if demo {
-            if source == GdtSource::Query {
+        if demo {
+            let rows = if source == GdtSource::Query {
                 mock::invoices(&company.id, side, range, progress, stop)
             } else {
                 Vec::new()
-            }
-        } else {
-            let mut rows = Vec::new();
-            for chunk in source.ranges(range) {
-                rows.extend(
-                    self.client
-                        .invoices(&token, &company.id, side, chunk, source, progress, stop)
-                        .map_err(|error| RepositoryError(error.0))?,
-                );
-            }
-            rows
-        };
-        self.repository.upsert_invoices(&company.id, &rows)
+            };
+            return self.repository.upsert_invoices(&company.id, &rows);
+        }
+        // Store each page as it arrives, so an open tab can show rows before
+        // the whole month has finished downloading.
+        let mut stored = 0usize;
+        for chunk in source.ranges(range) {
+            self.client
+                .invoices(
+                    &token,
+                    &company.id,
+                    side,
+                    chunk,
+                    source,
+                    progress,
+                    stop,
+                    |page| {
+                        stored += self
+                            .repository
+                            .upsert_invoices(&company.id, page)
+                            .map_err(|error| GdtError(error.0))?;
+                        Ok(())
+                    },
+                )
+                .map_err(|error| RepositoryError(error.0))?;
+        }
+        Ok(stored)
     }
 }
 
