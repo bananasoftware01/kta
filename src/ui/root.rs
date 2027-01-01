@@ -7554,7 +7554,10 @@ mod tests {
                 Ok(())
             }
         }
-        struct BulkSync(std::sync::Arc<std::sync::Mutex<Vec<(String, InvoiceSide, DateRange)>>>);
+        struct BulkSync(
+            std::sync::Arc<std::sync::Mutex<Vec<(String, InvoiceSide, DateRange)>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<(String, InvoiceSide, DateRange)>>>,
+        );
         impl InvoiceSync for BulkSync {
             fn fetch(
                 &self,
@@ -7578,13 +7581,17 @@ mod tests {
             }
             fn fetch_details(
                 &self,
-                _: &Company,
-                _: InvoiceSide,
-                _: DateRange,
+                company: &Company,
+                side: InvoiceSide,
+                range: DateRange,
                 _: Option<&str>,
                 _: &FetchProgress,
                 _: &std::sync::atomic::AtomicBool,
             ) -> RepositoryResult<usize> {
+                self.1
+                    .lock()
+                    .expect("lock")
+                    .push((company.id.clone(), side, range));
                 Ok(0)
             }
             fn due(&self, _: &Company, _: NaiveDateTime) -> RepositoryResult<Vec<InvoiceSide>> {
@@ -7593,7 +7600,8 @@ mod tests {
         }
 
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sync: Arc<dyn InvoiceSync + Send + Sync> = Arc::new(BulkSync(seen.clone()));
+        let details = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sync: Arc<dyn InvoiceSync + Send + Sync> = Arc::new(BulkSync(seen.clone(), details.clone()));
         let today = Local::now().date_naive();
         let year = Period::of(PeriodKind::Year, today);
         let expected = year.range.clip_to(today).expect("current year starts before today");
@@ -7642,6 +7650,17 @@ mod tests {
             !events.iter().any(|(id, ..)| id == "c3"),
             "a company not selected is not read: {events:?}"
         );
+        let detail_events = details.lock().expect("lock").clone();
+        for company in ["c1", "c2"] {
+            for side in InvoiceSide::ALL {
+                assert!(
+                    detail_events
+                        .iter()
+                        .any(|(id, event_side, _)| id == company && *event_side == side),
+                    "details for {company} {side} start after the list: {detail_events:?}"
+                );
+            }
+        }
         window
             .update(cx, |root, _, _| {
                 assert!(root.reading.borrow().is_empty());

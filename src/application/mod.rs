@@ -287,10 +287,9 @@ impl ExportSheet {
     /// Whether the sheet is empty without an invoice's stored detail, which is
     /// what the dialog warns about.
     pub fn needs_detail(self) -> bool {
-        matches!(
-            self,
-            Self::InvoiceDetail | Self::ProductList | Self::VatSummary
-        )
+        // `DS hóa đơn` writes the pre-tax, tax, discount and fee figures from
+        // the stored detail; without it only the list row's total is available.
+        true
     }
 }
 

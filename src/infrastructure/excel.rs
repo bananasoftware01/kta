@@ -1401,6 +1401,14 @@ mod tests {
     }
 
     #[test]
+    fn the_list_sheet_needs_the_stored_detail_for_pre_tax_figures() {
+        assert!(ExportSheet::InvoiceList.needs_detail());
+        let rows = list_rows(&[(invoice("783"), None)], &company());
+        assert_eq!(rows[0][13], Cell::Empty);
+        assert_eq!(rows[0][17], Cell::Money(1_200_000.));
+    }
+
+    #[test]
     fn the_list_sheet_has_the_old_columns_and_the_related_invoice() {
         let rows = list_rows(&[(invoice("783"), Some(detail()))], &company());
         assert_eq!(rows.len(), 1);
