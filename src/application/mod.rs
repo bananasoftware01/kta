@@ -267,7 +267,7 @@ impl ExportSheet {
     /// The label the old app used, so the option reads the same here.
     pub fn label(self) -> &'static str {
         match self {
-            Self::InvoiceDetail => "Chi tiết sản phẩm",
+            Self::InvoiceDetail => "Hóa đơn kèm chi tiết SP",
             Self::InvoiceList => "DS hóa đơn",
             Self::ProductList => "DS sản phẩm",
             Self::VatSummary => "Bảng kê VAT",

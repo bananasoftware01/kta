@@ -35,6 +35,29 @@ fn node_id(target: &WorkspaceTab) -> SharedString {
     format!("{}:{suffix}", target.company_id).into()
 }
 
+/// The hover hint for a tree row: what the row gets and from where.
+fn row_tooltip(id: &str, label: &str) -> String {
+    if id.starts_with("company:") {
+        return label.to_string();
+    }
+    if id.ends_with(":invoices") {
+        return "Hóa đơn điện tử tải từ hoadondientu.gdt.gov.vn".into();
+    }
+    if id.ends_with(":sold") {
+        return "Hóa đơn bán ra tải từ hoadondientu.gdt.gov.vn".into();
+    }
+    if id.ends_with(":purchase") {
+        return "Hóa đơn mua vào tải từ hoadondientu.gdt.gov.vn".into();
+    }
+    if id.ends_with(":documents") {
+        return "Tờ khai đã nộp tải từ Cổng Dịch vụ công (dichvucong.gdt.gov.vn) và Thuế điện tử".into();
+    }
+    if id.ends_with(":reports") {
+        return "Tạo và xuất báo cáo thuế (01/GTGT, 01/CNKD, PL142…)".into();
+    }
+    label.to_string()
+}
+
 /// The row that holds both invoice books; it opens no tab itself.
 fn invoices_node_id(company_id: &str) -> SharedString {
     format!("{company_id}:invoices").into()
@@ -112,9 +135,9 @@ fn tree_items(
             .child(invoices)
             .child(TreeItem::new(
                 documents_id,
-                format!("Chứng từ ({})", company.document_count),
+                format!("Tờ khai ({})", company.document_count),
             ))
-            .child(TreeItem::new(reports_id, "Báo cáo & Tờ khai".to_string()))
+            .child(TreeItem::new(reports_id, "Báo cáo".to_string()))
         })
         .collect()
 }
@@ -295,7 +318,8 @@ impl Render for ExplorerPanel {
                                 .child(chevron)
                                 .child(icon)
                                 .child({
-                                    let full_label = entry.item().label.to_string();
+                                    let hint =
+                                        row_tooltip(&entry.item().id, &entry.item().label);
                                     div()
                                         .id(SharedString::from(format!(
                                             "tree-label-{}",
@@ -316,7 +340,7 @@ impl Render for ExplorerPanel {
                                         })
                                         .truncate()
                                         .tooltip(move |window, cx| {
-                                            Tooltip::new(full_label.clone()).build(window, cx)
+                                            Tooltip::new(hint.clone()).build(window, cx)
                                         })
                                         .child(entry.item().label.clone())
                                 })
@@ -409,7 +433,7 @@ impl Focusable for ExplorerPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{invoices_node_id, node_id, tree_items};
+    use super::{invoices_node_id, node_id, row_tooltip, tree_items};
     use crate::application::WorkspaceTab;
     use crate::domain::{Company, CompanyItem, CompanyItemKind, InvoiceSide};
     use std::collections::HashMap;
@@ -437,7 +461,7 @@ mod tests {
         assert_eq!(invoices.children.len(), 2, "the two books, not one table");
         assert_eq!(invoices.children[0].label, "Hóa đơn Bán ra (12)");
         assert_eq!(invoices.children[1].label, "Hóa đơn Mua vào (34)");
-        assert_eq!(company.children[1].label, "Chứng từ (5)");
+        assert_eq!(company.children[1].label, "Tờ khai (5)");
 
         // Each book opens its own tab; the folders above them open none.
         let sold = WorkspaceTab::new("c1", "Acme", CompanyItemKind::Invoices(InvoiceSide::Sold));
@@ -453,6 +477,14 @@ mod tests {
             4,
             "two books, documents and reports, nothing for the folders"
         );
-        assert_eq!(company.children[2].label, "Báo cáo & Tờ khai");
+        assert_eq!(company.children[2].label, "Báo cáo");
+        assert_eq!(
+            row_tooltip(&invoices.id, &invoices.label),
+            "Hóa đơn điện tử tải từ hoadondientu.gdt.gov.vn"
+        );
+        assert!(row_tooltip(&company.children[1].id, "Tờ khai (5)").contains("dichvucong"));
+        assert!(row_tooltip(&invoices.children[0].id, "Hóa đơn Bán ra (12)")
+            .contains("hoadondientu.gdt.gov.vn"));
+        assert!(row_tooltip(&company.children[2].id, "Báo cáo").contains("báo cáo thuế"));
     }
 }
