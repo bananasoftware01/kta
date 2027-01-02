@@ -114,7 +114,7 @@ fn tree_items(
                 documents_id,
                 format!("Chứng từ ({})", company.document_count),
             ))
-            .child(TreeItem::new(reports_id, "Báo cáo & Tài liệu".to_string()))
+            .child(TreeItem::new(reports_id, "Báo cáo & Tờ khai".to_string()))
         })
         .collect()
 }
@@ -453,6 +453,6 @@ mod tests {
             4,
             "two books, documents and reports, nothing for the folders"
         );
-        assert_eq!(company.children[2].label, "Báo cáo & Tài liệu");
+        assert_eq!(company.children[2].label, "Báo cáo & Tờ khai");
     }
 }

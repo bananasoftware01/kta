@@ -38,6 +38,12 @@ impl ReportTemplate {
         }
     }
 
+    /// Whether this template produces an XML declaration that cannot be edited
+    /// safely outside the app, so it needs the form page.
+    pub fn has_xml(self) -> bool {
+        matches!(self, Self::ToKhai01Gtgt | Self::ToKhai01Cnkd)
+    }
+
     /// Which invoice books feed this report.
     pub fn sides(self) -> Vec<super::InvoiceSide> {
         match self {

@@ -306,6 +306,7 @@ pub struct ReportField {
     pub key: String,
     pub label: String,
     pub value: String,
+    pub hint: String,
 }
 
 /// What the report preview pane shows before any file is written: the computed
@@ -315,6 +316,7 @@ pub struct ReportField {
 pub struct ReportPreview {
     pub summary: Vec<(String, String)>,
     pub fields: Vec<ReportField>,
+    pub warnings: Vec<String>,
     pub xml: Option<String>,
 }
 

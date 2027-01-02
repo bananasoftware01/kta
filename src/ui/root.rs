@@ -5294,7 +5294,7 @@ impl Root {
             self.focus_panel(id, window, cx);
             return;
         }
-        let panel = cx.new(|cx| ReportsPanel::new(tab.clone(), cx));
+        let panel = cx.new(|cx| ReportsPanel::new(tab.clone(), window, cx));
         self.report_panels.insert(tab.clone(), panel.clone());
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(
@@ -5339,6 +5339,19 @@ impl Root {
                 root.explorer
                     .update(cx, |exp, cx| exp.set_active_target(None, cx));
             });
+        let sub_open = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &crate::ui::reports_panel::ReportOpenRequested, window, cx| {
+                root.open_report_form(
+                    event.target.clone(),
+                    event.template,
+                    event.range,
+                    window,
+                    cx,
+                );
+            },
+        );
         let sub_preview = cx.subscribe_in(
             panel,
             window,
@@ -5367,6 +5380,7 @@ impl Root {
                 );
             },
         );
+        self._subscriptions.push(sub_open);
         self._subscriptions.push(sub_preview);
         let sub_close = cx.subscribe_in(
             panel,
@@ -5433,6 +5447,73 @@ impl Root {
         self.finish_report_export(tab, template, range, edits, cx);
     }
 
+    /// Opens the declaration form page and loads its default fields without
+    /// creating any preview file yet.
+    fn open_report_form(
+        &mut self,
+        tab: WorkspaceTab,
+        template: ReportTemplate,
+        range: DateRange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        let Some(exporter) = self.report_export.clone() else {
+            self.sync_error = Some("Chưa cấu hình bộ tạo báo cáo".into());
+            cx.notify();
+            return;
+        };
+        let missing = self.report_missing_sides(&company, template, range);
+        if !missing.is_empty() {
+            let total: usize = missing.iter().map(|(_, count)| count).sum();
+            for (side, _) in &missing {
+                let job = Job::new(company.id.clone(), *side);
+                if !self.detailing.borrow().contains(&job) {
+                    self.start_detail_pass(company.clone(), *side, range, None, None, cx);
+                }
+            }
+            self.set_report_panel(
+                &tab,
+                false,
+                Some(format!(
+                    "Còn {total} hóa đơn chưa có chi tiết — đang tải chi tiết, quay lại sau khi tải xong."
+                )),
+                None,
+                cx,
+            );
+            self.open_log(window, cx);
+            return;
+        }
+        let (purchase, sold) = match self.collect_report_data(&company.id, range) {
+            Ok(data) => data,
+            Err(error) => {
+                self.set_report_panel(&tab, false, Some(error.to_string()), None, cx);
+                return;
+            }
+        };
+        match exporter.preview(
+            &company,
+            range,
+            template,
+            &purchase,
+            &sold,
+            &HashMap::new(),
+        ) {
+            Ok(preview) => {
+                if let Some(panel) = self.report_panels.get(&tab).cloned() {
+                    panel.update(cx, |panel, cx| {
+                        panel.set_preview(preview, template, range, window, cx)
+                    });
+                }
+            }
+            Err(error) => {
+                self.set_report_panel(&tab, false, Some(error.to_string()), None, cx);
+            }
+        }
+    }
+
     /// Builds the preview for one report template without writing anything.
     fn preview_report(
         &mut self,
@@ -5479,18 +5560,82 @@ impl Root {
                 return;
             }
         };
-        match exporter.preview(&company, range, template, &purchase, &sold, &edits) {
-            Ok(preview) => {
-                if let Some(panel) = self.report_panels.get(&tab).cloned() {
-                    panel.update(cx, |panel, cx| {
-                        panel.set_preview(preview, template, range, window, cx)
-                    });
-                }
-            }
+        let preview = match exporter.preview(&company, range, template, &purchase, &sold, &edits) {
+            Ok(preview) => preview,
             Err(error) => {
                 self.set_report_panel(&tab, false, Some(error.to_string()), None, cx);
+                return;
             }
+        };
+        if let Some(panel) = self.report_panels.get(&tab).cloned() {
+            panel.update(cx, |panel, cx| {
+                panel.set_preview(preview, template, range, window, cx)
+            });
         }
+        // Show the real output, not a text-only mock: write the generated files
+        // into a fresh temp folder and open the first one (the Excel form) with
+        // the system's default handler. The XML/other file sits beside it.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir()
+            .join("kta-report-preview")
+            .join(format!("{}-{stamp}", company.id));
+        self.set_report_panel(
+            &tab,
+            false,
+            Some("Đang tạo bản xem trước…".into()),
+            None,
+            cx,
+        );
+        let tab_for_ui = tab.clone();
+        cx.spawn(async move |root, cx| {
+            let write_dir = dir.clone();
+            let preview_result = cx
+                .background_spawn(async move {
+                    let files =
+                        exporter.generate(&company, range, template, &purchase, &sold, &edits)?;
+                    std::fs::create_dir_all(&write_dir).map_err(|error| {
+                        RepositoryError(format!(
+                            "Không tạo được thư mục xem trước {}: {error}",
+                            write_dir.display()
+                        ))
+                    })?;
+                    let mut paths = Vec::new();
+                    for file in files {
+                        let path = write_dir.join(&file.name);
+                        std::fs::write(&path, &file.bytes).map_err(|error| {
+                            RepositoryError(format!("Không ghi được {}: {error}", file.name))
+                        })?;
+                        paths.push(path);
+                    }
+                    Ok::<_, RepositoryError>(paths)
+                })
+                .await;
+            root.update(cx, |root, cx| match preview_result {
+                Ok(paths) => {
+                    if let Some(first) = paths.first() {
+                        crate::ui::reveal::open_path(first);
+                    }
+                    let names: Vec<String> = paths
+                        .iter()
+                        .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+                        .map(str::to_string)
+                        .collect();
+                    let status = format!(
+                        "Đã mở bản xem trước ({}). Kiểm tra trong Excel/ứng dụng của máy rồi bấm Lưu báo cáo.",
+                        names.join(", ")
+                    );
+                    root.set_report_panel(&tab_for_ui, false, Some(status), Some(names), cx);
+                }
+                Err(error) => {
+                    root.set_report_panel(&tab_for_ui, false, Some(error.to_string()), None, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn report_missing_sides(
@@ -5648,8 +5793,12 @@ impl Root {
                     let note = format!("đã tạo {} tệp", names.len());
                     root.update_log(log_id, LogState::Done, note.clone(), None, cx);
                     let status = format!("{} — {}", note, dir.display());
+                    if let Some(first) = names.first() {
+                        crate::ui::reveal::open_path(&dir.join(first));
+                    } else {
+                        crate::ui::reveal::open_dir(&dir);
+                    }
                     root.set_report_panel(&tab_for_ui, false, Some(status), Some(names), cx);
-                    crate::ui::reveal::open_dir(&dir);
                 }
                 Err(error) => {
                     let message = error.to_string();

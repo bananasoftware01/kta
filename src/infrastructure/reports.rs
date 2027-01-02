@@ -116,10 +116,11 @@ fn preview(
     let name = edit_text(edits, "company_name", &default_name);
     let address = edit_text(edits, "address", &default_address);
     let mst = edit_text(edits, "tax_code", &default_mst);
-    let field = |key: &str, label: &str, value: String| ReportField {
+    let field = |key: &str, label: &str, hint: &str, value: String| ReportField {
         key: key.to_string(),
         label: label.to_string(),
         value,
+        hint: hint.to_string(),
     };
     let money = |value: i64| {
         let negative = value < 0;
@@ -187,19 +188,70 @@ fn preview(
                 ("[43] Thuế GTGT còn được khấu trừ chuyển kỳ sau".into(), money(data.ct43)),
             ];
             let fields = vec![
-                field("tax_code", "Mã số thuế", mst.clone()),
-                field("company_name", "Tên người nộp thuế", name.clone()),
-                field("address", "Địa chỉ", address.clone()),
-                field("ct22", "[22] Thuế còn được khấu trừ kỳ trước", data.ct22.to_string()),
-                field("ct37", "[37] Điều chỉnh giảm", data.ct37.to_string()),
-                field("ct38", "[38] Điều chỉnh tăng", data.ct38.to_string()),
-                field("ct39a", "[39a] Thuế GTGT nhận bàn giao", data.ct39a.to_string()),
-                field("ct40b", "[40b] Thuế GTGT dự án được bù trừ", data.ct40b.to_string()),
-                field("ct42", "[42] Thuế GTGT đề nghị hoàn", data.ct42.to_string()),
+                field("tax_code", "Mã số thuế", "In trên tờ khai", mst.clone()),
+                field("company_name", "Tên người nộp thuế", "In trên tờ khai", name.clone()),
+                field("address", "Địa chỉ", "In trên tờ khai", address.clone()),
+                field(
+                    "ct22",
+                    "[22] Thuế GTGT còn được khấu trừ kỳ trước",
+                    "Lấy từ chỉ tiêu [43] của tờ khai kỳ trước chuyển sang",
+                    data.ct22.to_string(),
+                ),
+                field(
+                    "ct37",
+                    "[37] Điều chỉnh giảm thuế GTGT kỳ trước",
+                    "Chỉ điền khi có điều chỉnh giảm",
+                    data.ct37.to_string(),
+                ),
+                field(
+                    "ct38",
+                    "[38] Điều chỉnh tăng thuế GTGT kỳ trước",
+                    "Chỉ điền khi có điều chỉnh tăng",
+                    data.ct38.to_string(),
+                ),
+                field(
+                    "ct39a",
+                    "[39a] Thuế GTGT nhận bàn giao được khấu trừ",
+                    "Chỉ điền khi có bàn giao dự án đầu tư",
+                    data.ct39a.to_string(),
+                ),
+                field(
+                    "ct40b",
+                    "[40b] Thuế GTGT của dự án đầu tư được bù trừ",
+                    "Chỉ điền khi có dự án đầu tư đang triển khai",
+                    data.ct40b.to_string(),
+                ),
+                field(
+                    "ct42",
+                    "[42] Thuế GTGT đề nghị hoàn",
+                    "Chỉ điền khi đề nghị hoàn thuế",
+                    data.ct42.to_string(),
+                ),
             ];
+            let mut warnings = Vec::new();
+            if purchase.is_empty() && sold.is_empty() {
+                warnings.push(
+                    "Chưa có hóa đơn mua vào hoặc bán ra trong kỳ này. Tờ khai sẽ ghi không phát sinh [21]."
+                        .into(),
+                );
+            } else {
+                if purchase.is_empty() {
+                    warnings.push("Chưa có hóa đơn mua vào trong kỳ này.".into());
+                }
+                if sold.is_empty() {
+                    warnings.push("Chưa có hóa đơn bán ra trong kỳ này.".into());
+                }
+            }
+            if name.trim().is_empty() {
+                warnings.push("Chưa có tên người nộp thuế — hãy nhập trong phần chỉnh sửa.".into());
+            }
+            if mst.trim().is_empty() {
+                warnings.push("Chưa có mã số thuế — hãy nhập trong phần chỉnh sửa.".into());
+            }
             ReportPreview {
                 summary,
                 fields,
+                warnings,
                 xml: Some(gtgt_xml(&data, range, &mst, &name, &address)),
             }
         }
@@ -223,32 +275,47 @@ fn preview(
             summary.push(("Tổng thuế GTGT".into(), money(data.total_vat)));
             summary.push(("Tổng thuế TNCN".into(), money(data.total_pit)));
             let fields = vec![
-                field("tax_code", "Mã số thuế", mst.clone()),
-                field("company_name", "Tên người nộp thuế", name.clone()),
+                field("tax_code", "Mã số thuế", "In trên tờ khai", mst.clone()),
+                field("company_name", "Tên người nộp thuế", "In trên tờ khai", name.clone()),
                 field(
                     "group1_revenue",
-                    "Doanh thu nhóm 1 (phân phối, cung cấp hàng hóa)",
+                    "Doanh thu nhóm 1: Phân phối, cung cấp hàng hóa",
+                    "Doanh thu tính thuế GTGT và TNCN của nhóm 1",
                     data.groups[0].revenue_vat.to_string(),
                 ),
                 field(
                     "group2_revenue",
-                    "Doanh thu nhóm 2 (dịch vụ, xây dựng)",
+                    "Doanh thu nhóm 2: Dịch vụ, xây dựng không bao thầu NVL",
+                    "Doanh thu tính thuế GTGT và TNCN của nhóm 2",
                     data.groups[1].revenue_vat.to_string(),
                 ),
                 field(
                     "group3_revenue",
-                    "Doanh thu nhóm 3 (sản xuất, vận tải)",
+                    "Doanh thu nhóm 3: Sản xuất, vận tải, xây dựng có bao thầu NVL",
+                    "Doanh thu tính thuế GTGT và TNCN của nhóm 3",
                     data.groups[2].revenue_vat.to_string(),
                 ),
                 field(
                     "group4_revenue",
-                    "Doanh thu nhóm 4 (hoạt động khác)",
+                    "Doanh thu nhóm 4: Hoạt động kinh doanh khác",
+                    "Doanh thu tính thuế GTGT và TNCN của nhóm 4",
                     data.groups[3].revenue_vat.to_string(),
                 ),
             ];
+            let mut warnings = Vec::new();
+            if sold.is_empty() {
+                warnings.push("Chưa có hóa đơn bán ra trong kỳ này.".into());
+            }
+            if name.trim().is_empty() {
+                warnings.push("Chưa có tên người nộp thuế — hãy nhập trong phần chỉnh sửa.".into());
+            }
+            if mst.trim().is_empty() {
+                warnings.push("Chưa có mã số thuế — hãy nhập trong phần chỉnh sửa.".into());
+            }
             ReportPreview {
                 summary,
                 fields,
+                warnings,
                 xml: Some(cnkd_xml(&data, range, &mst, &name)),
             }
         }
@@ -257,6 +324,11 @@ fn preview(
             let buy_amount: f64 = buy.iter().map(|item| item.amount).sum();
             let buy_tax: f64 = buy.iter().map(|item| item.tax).sum();
             let sell_amount: f64 = sell.iter().map(|item| item.amount).sum();
+            let warnings = if buy.is_empty() && sell.is_empty() {
+                vec!["Không có hàng hóa, dịch vụ thuế suất dưới 10% trong kỳ này.".into()]
+            } else {
+                Vec::new()
+            };
             ReportPreview {
                 summary: vec![
                     ("Hàng hóa mua vào thuế suất dưới 10%".into(), format!("{} dòng", buy.len())),
@@ -266,6 +338,7 @@ fn preview(
                     ("Giá trị bán ra chưa thuế".into(), money(sell_amount.round() as i64)),
                 ],
                 fields: Vec::new(),
+                warnings,
                 xml: None,
             }
         }
@@ -273,6 +346,11 @@ fn preview(
             let products = bang_ke_products(purchase, sold);
             let purchase_amount: f64 = products.iter().map(|p| p.3).sum();
             let sold_amount: f64 = products.iter().map(|p| p.5).sum();
+            let warnings = if products.is_empty() {
+                vec!["Không có hàng hóa, dịch vụ nào trong kỳ này.".into()]
+            } else {
+                Vec::new()
+            };
             ReportPreview {
                 summary: vec![
                     ("Số nhóm hàng hóa, dịch vụ".into(), products.len().to_string()),
@@ -280,6 +358,7 @@ fn preview(
                     ("Tổng giá trị xuất trong kỳ".into(), money(sold_amount.round() as i64)),
                 ],
                 fields: Vec::new(),
+                warnings,
                 xml: None,
             }
         }

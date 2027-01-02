@@ -301,22 +301,25 @@ impl GdtClient {
                 progress.add_expected(total as usize);
                 expected_added = total > 0;
             }
-            let page_invoices = invoices_from_rows(company_id, &rows, side);
-            progress.add_invoices(&page_invoices);
-            on_page(&page_invoices)?;
             let next_state = json["state"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if next_state == state {
+            let repeated = state.is_some() && next_state == state;
+            // A repeated cursor with no rows is how the portal ends a range
+            // whose last page was exactly full.
+            if repeated && !rows.is_empty() {
                 return Err(GdtError(
                     "Hệ thống thuế trả về cùng một trang hóa đơn".into(),
                 ));
             }
-            state = next_state;
-            if state.is_none() {
+            let page_invoices = invoices_from_rows(company_id, &rows, side);
+            progress.add_invoices(&page_invoices);
+            on_page(&page_invoices)?;
+            if next_state.is_none() || repeated {
                 return Ok(());
             }
+            state = next_state;
             retries = 0;
             pace.went_well();
             if page + 1 < MAX_PAGES {
@@ -1141,6 +1144,89 @@ mod tests {
 
         assert_eq!(*pages.lock().expect("lock"), vec![1, 1]);
         assert_eq!(progress.invoices(), 2);
+    }
+
+    #[test]
+    fn a_single_page_answer_without_a_cursor_is_complete() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local server");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = json!({"datas": [row()], "total": 1}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+        });
+        let client = GdtClient::new(format!("http://{addr}"));
+        let day = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+        );
+        client
+            .invoices(
+                "token",
+                "c1",
+                InvoiceSide::Purchase,
+                day,
+                GdtSource::Query,
+                &FetchProgress::default(),
+                &AtomicBool::new(false),
+                |_| Ok(()),
+            )
+            .expect("single page");
+        server.join().expect("server ends");
+    }
+
+    #[test]
+    fn a_repeated_cursor_with_no_rows_ends_the_range() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local server");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let bodies = [
+                json!({"datas": [row()], "state": "same", "total": 1}).to_string(),
+                json!({"datas": [], "state": "same", "total": 1}).to_string(),
+            ];
+            for body in bodies {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).expect("write");
+            }
+        });
+        let client = GdtClient::new(format!("http://{addr}"));
+        let day = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+        );
+        client
+            .invoices(
+                "token",
+                "c1",
+                InvoiceSide::Purchase,
+                day,
+                GdtSource::Query,
+                &FetchProgress::default(),
+                &AtomicBool::new(false),
+                |_| Ok(()),
+            )
+            .expect("end page with same cursor");
+        server.join().expect("server ends");
     }
 
     #[test]

@@ -40,7 +40,7 @@ impl std::fmt::Display for CompanyItemKind {
         match self {
             Self::Invoices(side) => write!(f, "Hóa đơn {side}"),
             Self::Documents => write!(f, "Chứng từ"),
-            Self::Reports => write!(f, "Báo cáo & Tài liệu"),
+            Self::Reports => write!(f, "Báo cáo & Tờ khai"),
         }
     }
 }
