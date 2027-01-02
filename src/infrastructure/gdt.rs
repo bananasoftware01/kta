@@ -4,10 +4,11 @@
 //! the old Next.js app proxied. The portal is slow and rate limited, so pages are
 //! fetched one at a time, paced by how the portal is currently answering.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
@@ -32,36 +33,270 @@ const MAX_PAGES: usize = 100_000;
 /// How many times one page is asked again after a 429 before the read gives up.
 const MAX_RETRIES: u32 = 5;
 
-/// Pause between list requests, adapted to how the portal is answering: quick
-/// while it keeps up, patient as soon as it pushes back. The old app used a flat
-/// 1.2s, which is most of the wall clock on a big month.
-struct Pace {
-    wait: Duration,
+/// One request at a time per account, spaced apart: normal mode lets
+/// companies run in parallel. A 429 cools down only that account; 429s from two
+/// accounts without a success in between are an IP block, so the gate switches
+/// to one global queue and cool down until a run of successes clears it.
+struct RateGate {
+    interval: Duration,
+    base_cooldown: Duration,
+    max_cooldown: Duration,
+    detect_window: Duration,
+    request: Mutex<()>,
+    state: Mutex<GateState>,
 }
 
-impl Pace {
-    const START: Duration = Duration::from_millis(250);
-    const FASTEST: Duration = Duration::from_millis(120);
-    const SLOWEST: Duration = Duration::from_millis(4000);
+struct GateSlot<'a> {
+    _global: Option<MutexGuard<'a, ()>>,
+}
 
+struct GateState {
+    global_next_at: Instant,
+    ip_blocked: bool,
+    global_cooldown_until: Instant,
+    global_strikes: u32,
+    global_ok_streak: u32,
+    last_rate_limit: Option<(String, Instant)>,
+    accounts: HashMap<String, AccountState>,
+}
+
+#[derive(Default)]
+struct AccountState {
+    next_at: Option<Instant>,
+    cooldown_until: Option<Instant>,
+    strikes: u32,
+    ok_streak: u32,
+}
+
+impl RateGate {
     fn new() -> Self {
-        Self { wait: Self::START }
+        Self::with_timings(
+            REQUEST_INTERVAL,
+            FIRST_COOLDOWN,
+            MAX_COOLDOWN,
+            DETECT_WINDOW,
+        )
     }
 
-    fn rest(&self) {
-        std::thread::sleep(self.wait);
+    fn with_timings(
+        interval: Duration,
+        base_cooldown: Duration,
+        max_cooldown: Duration,
+        detect_window: Duration,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            interval,
+            base_cooldown,
+            max_cooldown,
+            detect_window,
+            request: Mutex::new(()),
+            state: Mutex::new(GateState {
+                global_next_at: now,
+                ip_blocked: false,
+                global_cooldown_until: now,
+                global_strikes: 0,
+                global_ok_streak: 0,
+                last_rate_limit: None,
+                accounts: HashMap::new(),
+            }),
+        }
     }
 
-    /// The portal answered; ask a little sooner next time.
-    fn went_well(&mut self) {
-        self.wait = self.wait.mul_f32(0.8).max(Self::FASTEST);
+    fn cooldown_for(&self, strikes: u32) -> Duration {
+        let shift = strikes.saturating_sub(1).min(2);
+        (self.base_cooldown * (1u32 << shift)).min(self.max_cooldown)
     }
 
-    /// The portal pushed back; wait twice as long next time.
-    fn back_off(&mut self) {
-        self.wait = (self.wait * 2).min(Self::SLOWEST);
+    fn cooldown_wait(&self, state: &GateState, account: &str, now: Instant) -> Option<Instant> {
+        let mut until = state.global_cooldown_until;
+        if let Some(acc) = state.accounts.get(account)
+            && let Some(account_until) = acc.cooldown_until
+        {
+            until = until.max(account_until);
+        }
+        (until > now).then_some(until)
+    }
+
+    /// Waits out any cooldown without holding a lock, then reserves this call's
+    /// slot. In normal mode only this account is paced; when an IP block is
+    /// detected every company goes through one global request lock.
+    fn acquire(&self, account: &str) -> GateSlot<'_> {
+        loop {
+            let wait = {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let now = Instant::now();
+                self.cooldown_wait(&state, account, now)
+                    .map_or(Duration::ZERO, |until| {
+                        until.saturating_duration_since(now)
+                    })
+            };
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+
+            let ip_blocked = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .ip_blocked;
+            if ip_blocked {
+                let guard = self
+                    .request
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let spacing = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let now = Instant::now();
+                    if self.cooldown_wait(&state, account, now).is_some() {
+                        None
+                    } else {
+                        let start = now.max(state.global_next_at);
+                        state.global_next_at = start + self.interval;
+                        Some(start.saturating_duration_since(now))
+                    }
+                };
+                match spacing {
+                    Some(wait) => {
+                        if !wait.is_zero() {
+                            std::thread::sleep(wait);
+                        }
+                        return GateSlot {
+                            _global: Some(guard),
+                        };
+                    }
+                    None => {
+                        drop(guard);
+                        continue;
+                    }
+                }
+            }
+
+            let spacing = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let now = Instant::now();
+                if self.cooldown_wait(&state, account, now).is_some() {
+                    None
+                } else {
+                    let acc = state.accounts.entry(account.to_string()).or_default();
+                    let start = now.max(acc.next_at.unwrap_or(now));
+                    acc.next_at = Some(start + self.interval);
+                    Some(start.saturating_duration_since(now))
+                }
+            };
+            let Some(wait) = spacing else {
+                continue;
+            };
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            // Mode may have changed while sleeping: join the global queue or
+            // wait the new cooldown instead of sending in parallel.
+            let ready = {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let now = Instant::now();
+                !state.ip_blocked && self.cooldown_wait(&state, account, now).is_none()
+            };
+            if ready {
+                return GateSlot { _global: None };
+            }
+        }
+    }
+
+    /// Records how the portal answered.
+    fn finish(&self, account: &str, rate_limited: bool, ok: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = Instant::now();
+        if rate_limited {
+            {
+                let acc = state.accounts.entry(account.to_string()).or_default();
+                acc.strikes = acc.strikes.saturating_add(1);
+                acc.ok_streak = 0;
+                let delay = self.cooldown_for(acc.strikes);
+                acc.cooldown_until =
+                    Some(acc.cooldown_until.map_or(now + delay, |old| old.max(now + delay)));
+            }
+            let cross_account = state.last_rate_limit.as_ref().is_some_and(
+                |(previous, at)| {
+                    previous != account && now.saturating_duration_since(*at) <= self.detect_window
+                },
+            );
+            if state.ip_blocked || cross_account {
+                if state.ip_blocked {
+                    state.global_strikes = state.global_strikes.saturating_add(1);
+                } else {
+                    state.ip_blocked = true;
+                    state.global_strikes = 1;
+                }
+                let global_delay = self.cooldown_for(state.global_strikes);
+                state.global_cooldown_until =
+                    state.global_cooldown_until.max(now + global_delay);
+                state.global_ok_streak = 0;
+            }
+            state.last_rate_limit = Some((account.to_string(), now));
+        } else if ok {
+            // A different account still got through, so the last 429 was not
+            // an IP-wide block: forget it so unrelated accounts do not escalate.
+            if let Some((previous, _)) = &state.last_rate_limit
+                && previous != account
+            {
+                state.last_rate_limit = None;
+            }
+            if let Some(acc) = state.accounts.get_mut(account) {
+                acc.ok_streak += 1;
+                if acc.ok_streak >= 10 {
+                    acc.strikes = 0;
+                    acc.cooldown_until = None;
+                }
+            }
+            if state.ip_blocked {
+                state.global_ok_streak += 1;
+                if state.global_ok_streak >= 10 {
+                    state.ip_blocked = false;
+                    state.global_strikes = 0;
+                    state.global_ok_streak = 0;
+                    state.last_rate_limit = None;
+                }
+            }
+        }
     }
 }
+
+/// Spacing between requests for one account (or for all accounts while an IP
+/// block is detected). The old app used a flat 1.2s per request.
+#[cfg(test)]
+const REQUEST_INTERVAL: Duration = Duration::from_millis(1);
+#[cfg(not(test))]
+const REQUEST_INTERVAL: Duration = Duration::from_millis(1200);
+/// First pause after a 429, doubled per strike up to the cap.
+#[cfg(test)]
+const FIRST_COOLDOWN: Duration = Duration::from_millis(20);
+#[cfg(not(test))]
+const FIRST_COOLDOWN: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const MAX_COOLDOWN: Duration = Duration::from_millis(80);
+#[cfg(not(test))]
+const MAX_COOLDOWN: Duration = Duration::from_secs(300);
+/// Window in which 429s from two accounts are taken as an IP-wide block.
+#[cfg(test)]
+const DETECT_WINDOW: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+const DETECT_WINDOW: Duration = Duration::from_secs(120);
 
 impl InvoiceSide {
     fn path(self) -> &'static str {
@@ -152,6 +387,7 @@ impl GdtSource {
 pub struct GdtClient {
     base: String,
     agent: ureq::Agent,
+    gate: RateGate,
 }
 
 impl Default for GdtClient {
@@ -170,6 +406,7 @@ impl GdtClient {
         Self {
             base: base.into(),
             agent: config.into(),
+            gate: RateGate::new(),
         }
     }
 
@@ -180,7 +417,7 @@ impl GdtClient {
     pub fn login(&self, username: &str, password: &str) -> GdtResult<String> {
         let mut last_error = GdtError("Đăng nhập không thành công".into());
         for attempt in 0..3 {
-            let (key, value) = self.solved_captcha(None)?;
+            let (key, value) = self.solved_captcha(username, None)?;
             let body = serde_json::json!({
                 "username": username.trim(),
                 "password": password,
@@ -189,6 +426,7 @@ impl GdtClient {
             })
             .to_string();
             let (status, text) = self.post_json(
+                username,
                 &format!("{}/security-taxpayer/authenticate", self.base),
                 &body,
             )?;
@@ -235,12 +473,11 @@ impl GdtClient {
         );
 
         let mut state: Option<String> = None;
-        let mut pace = Pace::new();
         let mut size = PAGE_SIZE;
         let mut retries = 0;
         let mut expected_added = false;
 
-        for page in 0..MAX_PAGES {
+        for _ in 0..MAX_PAGES {
             if stop.load(Ordering::Relaxed) {
                 return Err(GdtError("Đã hủy".into()));
             }
@@ -250,7 +487,7 @@ impl GdtClient {
             };
             // SCO list requests need a fresh search captcha on every page and retry.
             if source == GdtSource::ScoQuery {
-                let (key, value) = self.solved_captcha(Some(token))?;
+                let (key, value) = self.solved_captcha(token, Some(token))?;
                 page_url.push_str(&format!(
                     "&ckey={}&cvalue={}",
                     percent_encode(&key),
@@ -262,27 +499,26 @@ impl GdtClient {
                 ("end-point", "/tra-cuu/tra-cuu-hoa-don".to_string()),
                 ("action", action.clone()),
             ];
-            let (status, text) = self.get(&page_url, &headers)?;
+            let (status, text) = self.get(token, &page_url, &headers)?;
             let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
 
             if !(200..300).contains(&status) {
                 let message = portal_message(&json, &text, status);
-                if size > FALLBACK_PAGE_SIZE {
+                let rate_limited = status == 429 || status == 503 || is_rate_limit(&message);
+                // A 429 is the portal throttling us, not refusing the page size:
+                // shrinking the page would only multiply the requests.
+                if !rate_limited && size > FALLBACK_PAGE_SIZE {
                     // Try this page again with the page size the old app used.
-                    pace.back_off();
-                    pace.rest();
                     size = FALLBACK_PAGE_SIZE;
                     continue;
                 }
                 // A rate-limited or overloaded portal is worth waiting out: one
                 // 429 should not throw away a whole range. SCO answers 400 for a
                 // stale/incorrect search captcha too, so try with a fresh one.
-                let retryable = is_retryable(&message)
-                    || (source == GdtSource::ScoQuery && status == 400);
+                let retryable =
+                    is_retryable(&message) || (source == GdtSource::ScoQuery && status == 400);
                 if retryable && retries < MAX_RETRIES {
                     retries += 1;
-                    pace.back_off();
-                    pace.rest();
                     continue;
                 }
                 return Err(GdtError(message));
@@ -295,9 +531,7 @@ impl GdtClient {
             // The portal's own count, for the progress bar. It is an estimate:
             // paging follows `state`, never this number. Add it once per
             // source/chunk call so multi-source and multi-month reads sum up.
-            if !expected_added
-                && let Some(total) = json["total"].as_u64()
-            {
+            if !expected_added && let Some(total) = json["total"].as_u64() {
                 progress.add_expected(total as usize);
                 expected_added = total > 0;
             }
@@ -321,10 +555,6 @@ impl GdtClient {
             }
             state = next_state;
             retries = 0;
-            pace.went_well();
-            if page + 1 < MAX_PAGES {
-                pace.rest();
-            }
         }
         Err(GdtError(
             "Hệ thống thuế trả về quá nhiều trang hóa đơn".into(),
@@ -351,6 +581,7 @@ impl GdtClient {
             percent_encode(&invoice.symbol_template),
         );
         let (status, text) = self.get(
+            token,
             &url,
             &[
                 ("authorization", format!("Bearer {token}")),
@@ -389,6 +620,7 @@ impl GdtClient {
             percent_encode(&invoice.symbol_template),
         );
         let (status, bytes) = self.get_bytes(
+            token,
             &url,
             &[
                 ("authorization", format!("Bearer {token}")),
@@ -413,7 +645,13 @@ impl GdtClient {
     }
 
     /// GET that keeps the body as bytes, for the endpoints that answer a file.
-    fn get_bytes(&self, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, Vec<u8>)> {
+    fn get_bytes(
+        &self,
+        account: &str,
+        url: &str,
+        extra: &[(&str, String)],
+    ) -> GdtResult<(u16, Vec<u8>)> {
+        let _guard = self.gate.acquire(account);
         let started = Instant::now();
         let mut request = portal_headers(self.agent.get(url));
         for (name, value) in extra {
@@ -422,18 +660,23 @@ impl GdtClient {
         let mut response = request.call().map_err(net)?;
         let status = response.status().as_u16();
         let bytes = response.body_mut().read_to_vec().map_err(net)?;
+        let limited = status == 429
+            || status == 503
+            || (status >= 400 && is_rate_limit(&String::from_utf8_lossy(&bytes)));
+        self.gate
+            .finish(account, limited, status >= 200 && status < 300);
         log_call("GET", url, status, bytes.len(), started, &bytes);
         Ok((status, bytes))
     }
 
     /// A captcha the bundled model can read, retried while it cannot. Login
     /// captchas are anonymous; SCO list captchas travel with the session token.
-    fn solved_captcha(&self, token: Option<&str>) -> GdtResult<(String, String)> {
+    fn solved_captcha(&self, account: &str, token: Option<&str>) -> GdtResult<(String, String)> {
         for attempt in 0..6 {
             let headers: Vec<(&str, String)> = token
                 .map(|token| vec![("authorization", format!("Bearer {token}"))])
                 .unwrap_or_default();
-            let (status, text) = self.get(&format!("{}/captcha", self.base), &headers)?;
+            let (status, text) = self.get(account, &format!("{}/captcha", self.base), &headers)?;
             if !(200..300).contains(&status) {
                 return Err(GdtError(format!("Lỗi khi tải mã xác nhận ({status})")));
             }
@@ -452,7 +695,8 @@ impl GdtClient {
     }
 
     /// GET with the headers every portal endpoint expects, plus `extra`.
-    fn get(&self, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, String)> {
+    fn get(&self, account: &str, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, String)> {
+        let _guard = self.gate.acquire(account);
         let started = Instant::now();
         let mut request = portal_headers(self.agent.get(url));
         for (name, value) in extra {
@@ -461,11 +705,15 @@ impl GdtClient {
         let mut response = request.call().map_err(net)?;
         let status = response.status().as_u16();
         let text = response.body_mut().read_to_string().map_err(net)?;
+        let limited = status == 429 || status == 503 || (status >= 400 && is_rate_limit(&text));
+        self.gate
+            .finish(account, limited, status >= 200 && status < 300);
         log_call("GET", url, status, text.len(), started, text.as_bytes());
         Ok((status, text))
     }
 
-    fn post_json(&self, url: &str, body: &str) -> GdtResult<(u16, String)> {
+    fn post_json(&self, account: &str, url: &str, body: &str) -> GdtResult<(u16, String)> {
+        let _guard = self.gate.acquire(account);
         let started = Instant::now();
         let request = portal_headers(self.agent.post(url))
             .header("content-type", "application/json;charset=UTF-8")
@@ -474,6 +722,9 @@ impl GdtClient {
         let mut response = request.send(body).map_err(net)?;
         let status = response.status().as_u16();
         let text = response.body_mut().read_to_string().map_err(net)?;
+        let limited = status == 429 || status == 503 || (status >= 400 && is_rate_limit(&text));
+        self.gate
+            .finish(account, limited, status >= 200 && status < 300);
         log_call("POST", url, status, text.len(), started, text.as_bytes());
         Ok((status, text))
     }
@@ -638,21 +889,20 @@ pub fn is_auth_error(message: &str) -> bool {
 
 /// Captcha and overload failures are worth another try; credentials are not.
 pub fn is_retryable(message: &str) -> bool {
-    is_rate_limit(message)
-        || {
-            let message = message.to_lowercase();
-            [
-                "captcha",
-                "mã xác thực",
-                "mã xác nhận",
-                "service unavailable",
-                "bad gateway",
-                "gateway timeout",
-                "temporarily unavailable",
-            ]
-            .iter()
-            .any(|needle| message.contains(needle))
-        }
+    is_rate_limit(message) || {
+        let message = message.to_lowercase();
+        [
+            "captcha",
+            "mã xác thực",
+            "mã xác nhận",
+            "service unavailable",
+            "bad gateway",
+            "gateway timeout",
+            "temporarily unavailable",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+    }
 }
 
 /// The portal is rate-limiting this IP/account; the read should be requeued
@@ -689,11 +939,7 @@ pub fn is_transient(message: &str) -> bool {
 }
 
 /// Maps a portal page's rows, skipping only rows no date can place in the table.
-fn invoices_from_rows(
-    company_id: &str,
-    rows: &[Value],
-    side: InvoiceSide,
-) -> Vec<Invoice> {
+fn invoices_from_rows(company_id: &str, rows: &[Value], side: InvoiceSide) -> Vec<Invoice> {
     rows.iter()
         .filter_map(|row| invoice_from_row(company_id, row, side))
         .collect()
@@ -774,10 +1020,7 @@ fn date(value: &str) -> Option<NaiveDate> {
     }
     // Some providers send an offset without the colon (`+0700`) or a space
     // before it; both are the same instant and must shift to Vietnam time too.
-    for format in [
-        "%Y-%m-%dT%H:%M:%S%.f%z",
-        "%Y-%m-%d %H:%M:%S%.f%z",
-    ] {
+    for format in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
         if let Ok(stamp) = chrono::DateTime::parse_from_str(value, format) {
             return Some((stamp.naive_utc() + chrono::TimeDelta::hours(7)).date());
         }
@@ -1078,7 +1321,7 @@ mod tests {
     #[ignore = "calls the live tax portal"]
     fn the_portal_answers_with_a_captcha_this_client_can_read() {
         let (key, value) = GdtClient::default()
-            .solved_captcha(None)
+            .solved_captcha("test", None)
             .expect("captcha");
         assert_eq!(key.len(), 24);
         assert_eq!(value.len(), 6);
@@ -1283,5 +1526,143 @@ mod tests {
         assert!(is_retryable("Mã xác nhận không đúng"));
         assert!(is_retryable("429 Too Many Requests"));
         assert!(!is_retryable("Tên đăng nhập hoặc mật khẩu không đúng"));
+    }
+
+    #[test]
+    fn one_429_cools_down_only_that_account() {
+        let gate = std::sync::Arc::new(RateGate::with_timings(
+            Duration::from_millis(1),
+            Duration::from_millis(40),
+            Duration::from_millis(160),
+            Duration::from_millis(500),
+        ));
+        {
+            let _slot = gate.acquire("company-a");
+            gate.finish("company-a", true, false);
+        }
+        let other_started = Instant::now();
+        {
+            let _slot = gate.acquire("company-b");
+            gate.finish("company-b", false, true);
+        }
+        assert!(
+            other_started.elapsed() < Duration::from_millis(30),
+            "another company is not blocked by one account's 429: {:?}",
+            other_started.elapsed()
+        );
+        let blocked_started = Instant::now();
+        {
+            let _slot = gate.acquire("company-a");
+            gate.finish("company-a", false, true);
+        }
+        assert!(
+            blocked_started.elapsed() >= Duration::from_millis(30),
+            "the rate-limited account waits out its cooldown: {:?}",
+            blocked_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn rate_limits_from_two_accounts_cool_down_the_whole_ip() {
+        let gate = std::sync::Arc::new(RateGate::with_timings(
+            Duration::from_millis(1),
+            Duration::from_millis(40),
+            Duration::from_millis(160),
+            Duration::from_millis(500),
+        ));
+        {
+            let _slot = gate.acquire("company-a");
+            gate.finish("company-a", true, false);
+        }
+        {
+            let _slot = gate.acquire("company-b");
+            gate.finish("company-b", true, false);
+        }
+        assert!(gate.state.lock().expect("lock").ip_blocked);
+        let started = Instant::now();
+        {
+            let _slot = gate.acquire("company-c");
+            gate.finish("company-c", false, true);
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(30),
+            "a third company waits for the IP-wide cooldown: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn ten_successes_return_to_parallel_companies() {
+        let gate = std::sync::Arc::new(RateGate::with_timings(
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(500),
+        ));
+        {
+            let _slot = gate.acquire("company-a");
+            gate.finish("company-a", true, false);
+        }
+        {
+            let _slot = gate.acquire("company-b");
+            gate.finish("company-b", true, false);
+        }
+        assert!(gate.state.lock().expect("lock").ip_blocked);
+        for _ in 0..10 {
+            let _slot = gate.acquire("company-c");
+            gate.finish("company-c", false, true);
+        }
+        assert!(!gate.state.lock().expect("lock").ip_blocked);
+    }
+
+    #[test]
+    fn a_429_keeps_the_full_page_size() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local server");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let mut urls = Vec::new();
+            let replies = [
+                (
+                    "429 Too Many Requests",
+                    json!({"message": "429 Too Many Requests"}).to_string(),
+                ),
+                ("200 OK", json!({"datas": [], "total": 0}).to_string()),
+            ];
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = [0u8; 8192];
+                let read = stream.read(&mut request).expect("read");
+                urls.push(String::from_utf8_lossy(&request[..read]).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).expect("write");
+            }
+            urls
+        });
+        let client = GdtClient::new(format!("http://{addr}"));
+        let day = DateRange::new(
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+        );
+        client
+            .invoices(
+                "token",
+                "c1",
+                InvoiceSide::Purchase,
+                day,
+                GdtSource::Query,
+                &FetchProgress::default(),
+                &AtomicBool::new(false),
+                |_| Ok(()),
+            )
+            .expect("retried after the cooldown");
+        let urls = server.join().expect("server ends");
+        assert_eq!(urls.len(), 2);
+        assert!(urls.iter().all(|url| url.contains("size=100")), "{urls:?}");
     }
 }
