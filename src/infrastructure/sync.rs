@@ -289,7 +289,7 @@ impl InvoiceSync for GdtInvoiceSync {
                             username,
                             &account.password,
                             stop,
-                            |token| self.client.detail(token, source, &invoice),
+                            |token| self.client.detail(token, source, &invoice, Some(stop)),
                         )
                     };
                     match result {
@@ -335,7 +335,7 @@ impl InvoiceSync for GdtInvoiceSync {
                     username,
                     &account.password,
                     stop,
-                    |token| self.client.export_xml(token, source, &invoice),
+                    |token| self.client.export_xml(token, source, &invoice, Some(stop)),
                 );
                 match result {
                     Ok(xml) => ("xml", xml),
@@ -419,7 +419,7 @@ impl InvoiceSync for GdtInvoiceSync {
             if demo {
                 Ok(mock::detail(&invoice.id))
             } else {
-                self.client.detail(token, source, &row)
+                self.client.detail(token, source, &row, None)
             }
         };
         let token = if demo {

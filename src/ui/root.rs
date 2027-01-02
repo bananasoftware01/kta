@@ -1007,13 +1007,14 @@ impl Root {
         {
             let progress = progress.clone();
             let finished = finished.clone();
+            let stop = stop.clone();
             let job = job.clone();
             cx.spawn(async move |root, cx| {
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(500))
                         .await;
-                    if finished.load(Ordering::Relaxed) {
+                    if finished.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                         break;
                     }
                     let invoices = progress.invoices();
@@ -2096,6 +2097,21 @@ impl Root {
         }
         if let Some(stop) = self.pdf_passes.get(job) {
             stop.store(true, Ordering::Relaxed);
+        }
+        // Close the visible row now: the background thread may be inside a
+        // portal request and take a moment to unwind.
+        let active_logs: Vec<u64> = self
+            .log
+            .iter()
+            .filter(|entry| {
+                entry.company_id == job.company_id
+                    && entry.kind == job.kind
+                    && entry.state == LogState::Running
+            })
+            .map(|entry| entry.id)
+            .collect();
+        for log_id in active_logs {
+            self.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);
         }
         if let Some(log_id) = self.detail_logs.get(job).copied() {
             self.update_log(log_id, LogState::Cancelled, "đã hủy".into(), None, cx);

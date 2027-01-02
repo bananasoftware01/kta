@@ -122,7 +122,21 @@ impl RateGate {
     /// slot. In normal mode only this account is paced; when an IP block is
     /// detected every company goes through one global request lock.
     fn acquire(&self, account: &str) -> GateSlot<'_> {
+        self.acquire_interruptible(account, None)
+            .expect("a gate without a stop flag cannot stop")
+    }
+
+    /// Same as `acquire`, but a cancel flag interrupts the cooldown sleep and
+    /// refuses the request before it is sent.
+    fn acquire_interruptible(
+        &self,
+        account: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Option<GateSlot<'_>> {
         loop {
+            if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                return None;
+            }
             let wait = {
                 let state = self
                     .state
@@ -134,8 +148,8 @@ impl RateGate {
                         until.saturating_duration_since(now)
                     })
             };
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
+            if !wait.is_zero() && !sleep_unless_stopped(stop, wait) {
+                return None;
             }
 
             let ip_blocked = self
@@ -164,12 +178,15 @@ impl RateGate {
                 };
                 match spacing {
                     Some(wait) => {
-                        if !wait.is_zero() {
-                            std::thread::sleep(wait);
+                        if !wait.is_zero() && !sleep_unless_stopped(stop, wait) {
+                            return None;
                         }
-                        return GateSlot {
+                        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                            return None;
+                        }
+                        return Some(GateSlot {
                             _global: Some(guard),
-                        };
+                        });
                     }
                     None => {
                         drop(guard);
@@ -196,8 +213,8 @@ impl RateGate {
             let Some(wait) = spacing else {
                 continue;
             };
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
+            if !wait.is_zero() && !sleep_unless_stopped(stop, wait) {
+                return None;
             }
             // Mode may have changed while sleeping: join the global queue or
             // wait the new cooldown instead of sending in parallel.
@@ -210,7 +227,10 @@ impl RateGate {
                 !state.ip_blocked && self.cooldown_wait(&state, account, now).is_none()
             };
             if ready {
-                return GateSlot { _global: None };
+                if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                return Some(GateSlot { _global: None });
             }
         }
     }
@@ -275,6 +295,20 @@ impl RateGate {
             }
         }
     }
+}
+
+/// Sleeps in short slices so a cancel flag stops a long cooldown wait quickly.
+fn sleep_unless_stopped(stop: Option<&AtomicBool>, duration: Duration) -> bool {
+    let mut left = duration;
+    while !left.is_zero() {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return false;
+        }
+        let step = left.min(Duration::from_millis(50));
+        std::thread::sleep(step);
+        left = left.saturating_sub(step);
+    }
+    !stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
 }
 
 /// Spacing between requests for one account (or for all accounts while an IP
@@ -417,7 +451,7 @@ impl GdtClient {
     pub fn login(&self, username: &str, password: &str) -> GdtResult<String> {
         let mut last_error = GdtError("Đăng nhập không thành công".into());
         for attempt in 0..3 {
-            let (key, value) = self.solved_captcha(username, None)?;
+            let (key, value) = self.solved_captcha(username, None, None)?;
             let body = serde_json::json!({
                 "username": username.trim(),
                 "password": password,
@@ -427,6 +461,7 @@ impl GdtClient {
             .to_string();
             let (status, text) = self.post_json(
                 username,
+                None,
                 &format!("{}/security-taxpayer/authenticate", self.base),
                 &body,
             )?;
@@ -487,7 +522,7 @@ impl GdtClient {
             };
             // SCO list requests need a fresh search captcha on every page and retry.
             if source == GdtSource::ScoQuery {
-                let (key, value) = self.solved_captcha(token, Some(token))?;
+                let (key, value) = self.solved_captcha(token, Some(token), Some(stop))?;
                 page_url.push_str(&format!(
                     "&ckey={}&cvalue={}",
                     percent_encode(&key),
@@ -499,7 +534,7 @@ impl GdtClient {
                 ("end-point", "/tra-cuu/tra-cuu-hoa-don".to_string()),
                 ("action", action.clone()),
             ];
-            let (status, text) = self.get(token, &page_url, &headers)?;
+            let (status, text) = self.get(token, Some(stop), &page_url, &headers)?;
             let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
 
             if !(200..300).contains(&status) {
@@ -570,6 +605,7 @@ impl GdtClient {
         token: &str,
         source: GdtSource,
         invoice: &PendingDetail,
+        stop: Option<&AtomicBool>,
     ) -> GdtResult<String> {
         let url = format!(
             "{}/{}/invoices/detail?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
@@ -582,6 +618,7 @@ impl GdtClient {
         );
         let (status, text) = self.get(
             token,
+            stop,
             &url,
             &[
                 ("authorization", format!("Bearer {token}")),
@@ -609,6 +646,7 @@ impl GdtClient {
         token: &str,
         source: GdtSource,
         invoice: &PendingDetail,
+        stop: Option<&AtomicBool>,
     ) -> GdtResult<Vec<u8>> {
         let url = format!(
             "{}/{}/invoices/export-xml?nbmst={}&khhdon={}&shdon={}&khmshdon={}",
@@ -621,6 +659,7 @@ impl GdtClient {
         );
         let (status, bytes) = self.get_bytes(
             token,
+            stop,
             &url,
             &[
                 ("authorization", format!("Bearer {token}")),
@@ -648,10 +687,13 @@ impl GdtClient {
     fn get_bytes(
         &self,
         account: &str,
+        stop: Option<&AtomicBool>,
         url: &str,
         extra: &[(&str, String)],
     ) -> GdtResult<(u16, Vec<u8>)> {
-        let _guard = self.gate.acquire(account);
+        let Some(_guard) = self.gate.acquire_interruptible(account, stop) else {
+            return Err(GdtError("Đã hủy".into()));
+        };
         let started = Instant::now();
         let mut request = portal_headers(self.agent.get(url));
         for (name, value) in extra {
@@ -671,12 +713,18 @@ impl GdtClient {
 
     /// A captcha the bundled model can read, retried while it cannot. Login
     /// captchas are anonymous; SCO list captchas travel with the session token.
-    fn solved_captcha(&self, account: &str, token: Option<&str>) -> GdtResult<(String, String)> {
+    fn solved_captcha(
+        &self,
+        account: &str,
+        token: Option<&str>,
+        stop: Option<&AtomicBool>,
+    ) -> GdtResult<(String, String)> {
         for attempt in 0..6 {
             let headers: Vec<(&str, String)> = token
                 .map(|token| vec![("authorization", format!("Bearer {token}"))])
                 .unwrap_or_default();
-            let (status, text) = self.get(account, &format!("{}/captcha", self.base), &headers)?;
+            let (status, text) =
+                self.get(account, stop, &format!("{}/captcha", self.base), &headers)?;
             if !(200..300).contains(&status) {
                 return Err(GdtError(format!("Lỗi khi tải mã xác nhận ({status})")));
             }
@@ -695,8 +743,16 @@ impl GdtClient {
     }
 
     /// GET with the headers every portal endpoint expects, plus `extra`.
-    fn get(&self, account: &str, url: &str, extra: &[(&str, String)]) -> GdtResult<(u16, String)> {
-        let _guard = self.gate.acquire(account);
+    fn get(
+        &self,
+        account: &str,
+        stop: Option<&AtomicBool>,
+        url: &str,
+        extra: &[(&str, String)],
+    ) -> GdtResult<(u16, String)> {
+        let Some(_guard) = self.gate.acquire_interruptible(account, stop) else {
+            return Err(GdtError("Đã hủy".into()));
+        };
         let started = Instant::now();
         let mut request = portal_headers(self.agent.get(url));
         for (name, value) in extra {
@@ -712,8 +768,16 @@ impl GdtClient {
         Ok((status, text))
     }
 
-    fn post_json(&self, account: &str, url: &str, body: &str) -> GdtResult<(u16, String)> {
-        let _guard = self.gate.acquire(account);
+    fn post_json(
+        &self,
+        account: &str,
+        stop: Option<&AtomicBool>,
+        url: &str,
+        body: &str,
+    ) -> GdtResult<(u16, String)> {
+        let Some(_guard) = self.gate.acquire_interruptible(account, stop) else {
+            return Err(GdtError("Đã hủy".into()));
+        };
         let started = Instant::now();
         let request = portal_headers(self.agent.post(url))
             .header("content-type", "application/json;charset=UTF-8")
@@ -1321,7 +1385,7 @@ mod tests {
     #[ignore = "calls the live tax portal"]
     fn the_portal_answers_with_a_captcha_this_client_can_read() {
         let (key, value) = GdtClient::default()
-            .solved_captcha("test", None)
+            .solved_captcha("test", None, None)
             .expect("captcha");
         assert_eq!(key.len(), 24);
         assert_eq!(value.len(), 6);
@@ -1587,6 +1651,36 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(30),
             "a third company waits for the IP-wide cooldown: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_cancel_interrupts_a_cooldown_wait() {
+        let gate = std::sync::Arc::new(RateGate::with_timings(
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+        ));
+        {
+            let _slot = gate.acquire("company-a");
+            gate.finish("company-a", true, false);
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let gate_bg = gate.clone();
+        let stop_bg = stop.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let slot = gate_bg.acquire_interruptible("company-a", Some(&stop_bg));
+            assert!(slot.is_none(), "the cancelled call must not be sent");
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("cancel thread ends");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancel breaks the 5s cooldown wait quickly: {:?}",
             started.elapsed()
         );
     }
