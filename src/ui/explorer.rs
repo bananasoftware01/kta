@@ -30,6 +30,7 @@ fn node_id(target: &WorkspaceTab) -> SharedString {
         CompanyItemKind::Invoices(InvoiceSide::Sold) => "sold",
         CompanyItemKind::Invoices(InvoiceSide::Purchase) => "purchase",
         CompanyItemKind::Documents => "documents",
+        CompanyItemKind::Reports => "reports",
     };
     format!("{}:{suffix}", target.company_id).into()
 }
@@ -90,6 +91,14 @@ fn tree_items(
             let documents_id = node_id(&documents);
             targets.insert(documents_id.clone(), documents);
 
+            let reports = WorkspaceTab::new(
+                company.company.id.clone(),
+                company.company.name.clone(),
+                CompanyItemKind::Reports,
+            );
+            let reports_id = node_id(&reports);
+            targets.insert(reports_id.clone(), reports);
+
             let expanded = match expand {
                 Some(id) => id == company.company.id,
                 None => ix == 0,
@@ -105,6 +114,7 @@ fn tree_items(
                 documents_id,
                 format!("Chứng từ ({})", company.document_count),
             ))
+            .child(TreeItem::new(reports_id, "Báo cáo & Tài liệu".to_string()))
         })
         .collect()
 }
@@ -440,8 +450,9 @@ mod tests {
         assert_eq!(targets[&node_id(&purchase)], purchase);
         assert_eq!(
             targets.len(),
-            3,
-            "two books and the documents row, nothing for the folders"
+            4,
+            "two books, documents and reports, nothing for the folders"
         );
+        assert_eq!(company.children[2].label, "Báo cáo & Tài liệu");
     }
 }

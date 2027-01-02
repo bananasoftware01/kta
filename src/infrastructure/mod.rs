@@ -7,6 +7,7 @@ mod gdt;
 mod gmail;
 mod mock;
 mod pdf;
+mod reports;
 mod settings;
 mod sqlite;
 mod sync;
@@ -19,6 +20,7 @@ pub use files::FileStore;
 pub use gdt::{GdtClient, GdtError, http_log_path, is_rate_limit as is_rate_limit_error};
 pub use mock::is_demo_account;
 pub use pdf::InvoicePdfSync;
+pub use reports::TaxReportExporter;
 pub use settings::{
     captcha_config, check_nopecha_keys, check_proxy, load_settings, runtime_config, save_settings,
 };

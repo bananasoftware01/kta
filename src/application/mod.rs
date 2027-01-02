@@ -6,7 +6,7 @@ use chrono::NaiveDateTime;
 
 use crate::domain::{
     Company, CompanyItem, CompanyItemKind, DateRange, Document, Invoice, InvoiceDetail,
-    InvoiceSide, InvoiceStatus, RangeCoverage,
+    InvoiceSide, InvoiceStatus, RangeCoverage, ReportTemplate,
 };
 
 /// App-wide preferences kept in `<user data dir>/kta/settings.json`. Future
@@ -291,6 +291,56 @@ impl ExportSheet {
         // the stored detail; without it only the list row's total is available.
         true
     }
+}
+
+/// One generated report file (Excel or XML), ready to be written to disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedReportFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// One editable report field shown in the preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportField {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+}
+
+/// What the report preview pane shows before any file is written: the computed
+/// indicator values, editable fields, and the XML text for declarations that
+/// have one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportPreview {
+    pub summary: Vec<(String, String)>,
+    pub fields: Vec<ReportField>,
+    pub xml: Option<String>,
+}
+
+/// Port for building the tax reports/documents from stored invoices. The
+/// implementation owns the Excel and XML templates, so the UI only hands it the
+/// range, company, already-loaded invoice details and any edited fields.
+pub trait ReportExport: Send + Sync {
+    fn preview(
+        &self,
+        company: &Company,
+        range: DateRange,
+        template: ReportTemplate,
+        purchase: &[(Invoice, Option<InvoiceDetail>)],
+        sold: &[(Invoice, Option<InvoiceDetail>)],
+        edits: &HashMap<String, String>,
+    ) -> RepositoryResult<ReportPreview>;
+
+    fn generate(
+        &self,
+        company: &Company,
+        range: DateRange,
+        template: ReportTemplate,
+        purchase: &[(Invoice, Option<InvoiceDetail>)],
+        sold: &[(Invoice, Option<InvoiceDetail>)],
+        edits: &HashMap<String, String>,
+    ) -> RepositoryResult<Vec<GeneratedReportFile>>;
 }
 
 /// One XML file read from disk, before it belongs anywhere.

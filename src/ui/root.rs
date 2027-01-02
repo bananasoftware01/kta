@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use crate::application::{
     CaptchaChallenge, DocumentSync as DocumentSyncPort, ExcelExport, ExportSheet, FetchProgress,
-    InvoiceSync, PdfSync, RangeFetch, RepositoryError, RepositoryResult, Workspace, WorkspaceTab,
-    XmlImport,
+    InvoiceQuery, InvoiceSync, PdfSync, RangeFetch, ReportExport, RepositoryError, RepositoryResult,
+    Workspace, WorkspaceTab, XmlImport,
 };
 use crate::domain::{
     Account, Company, CompanyItemKind, DateRange, Document, EXPORT_TAX_PDF, Invoice, InvoiceDetail,
-    InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period, RelatedInvoice, excel_file_name,
+    InvoiceSide, KIND_HTML, KIND_PDF, KIND_XML, Period, RelatedInvoice, ReportTemplate,
+    excel_file_name,
 };
 use chrono::Datelike as _;
 use gpui_kit::base::TestTextExt as _;
@@ -48,6 +49,7 @@ use crate::ui::explorer::{
 use crate::ui::export_dialog::{ask_save_path, open_export_dialog};
 use crate::ui::pdf_local::LocalPdfRenderer;
 use crate::ui::print_dialog::{PrintKind, open_print_dialog};
+use crate::ui::reports_panel::{ReportExportRequested, ReportsPanel};
 use crate::ui::side_panel::EmptyDetailPanel;
 use crate::ui::status_bar::{
     CheckUpdateRequested, InstallUpdateRequested, StatusBar, ToggleExplorer, ToggleHistory,
@@ -84,12 +86,17 @@ pub struct Root {
     pdf_sync: Option<Arc<dyn PdfSync + Send + Sync>>,
     /// Spreadsheet writer, supplied by the composition root.
     excel: Option<Arc<dyn ExcelExport>>,
+    /// Tax report writer (01/GTGT, 01/CNKD, PL142, BK-HĐKD), supplied by the
+    /// composition root.
+    report_export: Option<Arc<dyn ReportExport>>,
     /// Reads an invoice XML the user opens by hand, supplied by the composition
     /// root; without it the menu entry does nothing.
     xml_import: Option<Arc<dyn XmlImport>>,
     /// The sheets the last export asked for, offered again next time.
     export_sheets: Vec<ExportSheet>,
     open_panels: HashMap<WorkspaceTab, Entity<DataViewPanel>>,
+    /// Open "Báo cáo & Tài liệu" tabs, one per company.
+    report_panels: HashMap<WorkspaceTab, Entity<ReportsPanel>>,
     /// Open detail tabs, keyed by invoice id, so the same invoice is never
     /// opened twice but several invoices can be.
     detail_tabs: HashMap<String, Entity<InvoiceDetailPanel>>,
@@ -439,6 +446,7 @@ impl Root {
         let log_panel = cx.new(SyncLogPanel::new);
         let status_bar = cx.new(StatusBar::new);
         let open_panels = HashMap::new();
+        let report_panels = HashMap::new();
         let center_tabs = DockLayout::tabs();
 
         dock_area.update(cx, |area, cx| {
@@ -464,9 +472,11 @@ impl Root {
             document_sync: None,
             pdf_sync: None,
             excel: None,
+            report_export: None,
             xml_import: None,
             export_sheets: ExportSheet::ALL.to_vec(),
             open_panels,
+            report_panels,
             detail_tabs: HashMap::new(),
             document_detail_tabs: HashMap::new(),
             right_detail: None,
@@ -2884,6 +2894,7 @@ impl Root {
             let company = &group.company;
             let mut kinds = CompanyItemKind::INVOICES.to_vec();
             kinds.push(CompanyItemKind::Documents);
+            kinds.push(CompanyItemKind::Reports);
             for kind in kinds {
                 let tab = WorkspaceTab::new(company.id.clone(), company.name.clone(), kind);
                 let label = format!("{} · {kind}", company.name);
@@ -3120,6 +3131,15 @@ impl Root {
         for panel in books {
             self.defer_remove_panel(panel, window, cx);
         }
+        let reports: Vec<_> = self
+            .report_panels
+            .iter()
+            .filter(|(tab, _)| tab.company_id == company_id)
+            .map(|(_, panel)| panel.clone())
+            .collect();
+        for panel in reports {
+            self.defer_remove_panel(panel, window, cx);
+        }
 
         let details: Vec<_> = self
             .detail_tabs
@@ -3170,6 +3190,15 @@ impl Root {
             return;
         }
         if let Some(panel) = self
+            .report_panels
+            .values()
+            .find(|panel| panel.entity_id() == id)
+            .cloned()
+        {
+            self.defer_remove_panel(panel, window, cx);
+            return;
+        }
+        if let Some(panel) = self
             .detail_tabs
             .values()
             .find(|panel| panel.entity_id() == id)
@@ -3203,6 +3232,12 @@ impl Root {
             .filter(|panel| panel.entity_id() != keep)
             .cloned()
             .collect();
+        let reports: Vec<_> = self
+            .report_panels
+            .values()
+            .filter(|panel| panel.entity_id() != keep)
+            .cloned()
+            .collect();
         let details: Vec<_> = self
             .detail_tabs
             .values()
@@ -3216,6 +3251,9 @@ impl Root {
             .cloned()
             .collect();
         for panel in books {
+            self.defer_remove_panel(panel, window, cx);
+        }
+        for panel in reports {
             self.defer_remove_panel(panel, window, cx);
         }
         for panel in details {
@@ -3278,7 +3316,11 @@ impl Root {
 
     fn in_front_entity_id(&self) -> Option<gpui::EntityId> {
         match &self.in_front {
-            Some(InFront::List(tab)) => self.open_panels.get(tab).map(|panel| panel.entity_id()),
+            Some(InFront::List(tab)) => self
+                .open_panels
+                .get(tab)
+                .map(|panel| panel.entity_id())
+                .or_else(|| self.report_panels.get(tab).map(|panel| panel.entity_id())),
             Some(InFront::Detail(detail)) => self
                 .detail_tabs
                 .get(&detail.invoice.id)
@@ -3471,6 +3513,7 @@ impl Root {
         match kind {
             CompanyItemKind::Invoices(_) => 1,
             CompanyItemKind::Documents => 2,
+            CompanyItemKind::Reports => 0,
         }
     }
 
@@ -3480,6 +3523,7 @@ impl Root {
         let account = match kind {
             CompanyItemKind::Invoices(_) => &company.settings.invoices.account,
             CompanyItemKind::Documents => &company.settings.documents.account,
+            CompanyItemKind::Reports => return false,
         };
         let username = account.username.trim();
         username.is_empty()
@@ -3550,11 +3594,34 @@ impl Root {
                 self.open_panels.insert(tab, panel);
             }
         }
+        let stale_reports: Vec<WorkspaceTab> = self
+            .report_panels
+            .keys()
+            .filter(|tab| tab.company_id == company.id && tab.company_name != company.name)
+            .cloned()
+            .collect();
+        for old_tab in stale_reports {
+            if let Some(panel) = self.report_panels.remove(&old_tab) {
+                let mut tab = old_tab;
+                tab.company_name = company.name.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.target = tab.clone();
+                    cx.notify();
+                });
+                self.report_panels.insert(tab, panel);
+            }
+        }
     }
 
     /// Gives the root the spreadsheet writer the composition root built.
     pub fn with_excel_export(mut self, export: Arc<dyn ExcelExport>) -> Self {
         self.excel = Some(export);
+        self
+    }
+
+    /// Gives the root the tax-report writer the composition root built.
+    pub fn with_report_export(mut self, export: Arc<dyn ReportExport>) -> Self {
+        self.report_export = Some(export);
         self
     }
 
@@ -5106,6 +5173,7 @@ impl Root {
                     CompanyItemKind::Documents => {
                         root.fetch_documents_range(company, range, cx);
                     }
+                    CompanyItemKind::Reports => {}
                 }
             },
         );
@@ -5172,7 +5240,12 @@ impl Root {
             InFront::List(tab) => self
                 .open_panels
                 .get(tab)
-                .map(|panel| (entry.clone(), panel.entity_id())),
+                .map(|panel| (entry.clone(), panel.entity_id()))
+                .or_else(|| {
+                    self.report_panels
+                        .get(tab)
+                        .map(|panel| (entry.clone(), panel.entity_id()))
+                }),
             InFront::Detail(detail) => self
                 .detail_tabs
                 .get(&detail.invoice.id)
@@ -5201,6 +5274,414 @@ impl Root {
         cx.notify();
     }
 
+    /// Opens (or brings forward) the company's "Báo cáo & Tài liệu" tab.
+    fn open_reports_tab(
+        &mut self,
+        tab: WorkspaceTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.report_panels.get(&tab).cloned();
+        let is_in_dock = existing.as_ref().is_some_and(|panel| {
+            let id = PanelId::from(panel.entity_id());
+            self.dock_area.read(cx).panel(id).is_some()
+        });
+        if let (Some(panel), true) = (existing, is_in_dock) {
+            let id = PanelId::from(panel.entity_id());
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(id, window, cx);
+            });
+            self.focus_panel(id, window, cx);
+            return;
+        }
+        let panel = cx.new(|cx| ReportsPanel::new(tab.clone(), cx));
+        self.report_panels.insert(tab.clone(), panel.clone());
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                panel_handle(panel.clone()),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
+        });
+        self.subscribe_reports_panel(&panel, window, cx);
+    }
+
+    fn subscribe_reports_panel(
+        &mut self,
+        panel: &Entity<ReportsPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub_activated = cx.subscribe(panel, |root, _, event: &PanelActivated, cx| {
+            root.in_front = Some(InFront::List(event.0.clone()));
+            root.remember_front(InFront::List(event.0.clone()));
+            cx.notify();
+            root.explorer.update(cx, |exp, cx| {
+                exp.set_active_target(Some(&event.0), cx);
+            });
+        });
+        let sub_closed =
+            cx.subscribe_in(panel, window, |root, _, event: &PanelClosed, window, cx| {
+                root.report_panels.remove(&event.0);
+                let was_front =
+                    matches!(&root.in_front, Some(InFront::List(open)) if open == &event.0);
+                root.forget_tab(&event.0);
+                if was_front {
+                    root.in_front = None;
+                    let root_entity = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        root_entity.update(cx, |root, cx| root.restore_front(window, cx));
+                    });
+                    cx.notify();
+                }
+                root.explorer
+                    .update(cx, |exp, cx| exp.set_active_target(None, cx));
+            });
+        let sub_preview = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &crate::ui::reports_panel::ReportPreviewRequested, window, cx| {
+                root.preview_report(
+                    event.target.clone(),
+                    event.template,
+                    event.range,
+                    event.edits.clone(),
+                    window,
+                    cx,
+                );
+            },
+        );
+        let sub_export = cx.subscribe_in(
+            panel,
+            window,
+            |root, _, event: &ReportExportRequested, window, cx| {
+                root.start_report_export(
+                    event.target.clone(),
+                    event.template,
+                    event.range,
+                    event.edits.clone(),
+                    window,
+                    cx,
+                );
+            },
+        );
+        self._subscriptions.push(sub_preview);
+        let sub_close = cx.subscribe_in(
+            panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseTabRequested, window, cx| {
+                root.close_panel_entity(emitter.entity_id(), window, cx);
+            },
+        );
+        let sub_close_others = cx.subscribe_in(
+            panel,
+            window,
+            |root, emitter, _: &crate::ui::tab_menu::CloseOtherTabsRequested, window, cx| {
+                root.close_other_panels(emitter.entity_id(), window, cx);
+            },
+        );
+        self._subscriptions.push(sub_activated);
+        self._subscriptions.push(sub_closed);
+        self._subscriptions.push(sub_export);
+        self._subscriptions.push(sub_close);
+        self._subscriptions.push(sub_close_others);
+    }
+
+    /// Starts a tax report export for one company/period. Missing invoice
+    /// details are loaded first (through the normal detail pass), then the
+    /// generator runs in the background and writes into a folder the user picks.
+    fn start_report_export(
+        &mut self,
+        tab: WorkspaceTab,
+        template: ReportTemplate,
+        range: DateRange,
+        edits: HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        if self.report_export.is_none() {
+            self.sync_error = Some("Chưa cấu hình bộ tạo báo cáo".into());
+            cx.notify();
+            return;
+        }
+        let missing = self.report_missing_sides(&company, template, range);
+        if !missing.is_empty() {
+            let total: usize = missing.iter().map(|(_, count)| count).sum();
+            for (side, _) in &missing {
+                let job = Job::new(company.id.clone(), *side);
+                if !self.detailing.borrow().contains(&job) {
+                    self.start_detail_pass(company.clone(), *side, range, None, None, cx);
+                }
+            }
+            self.set_report_panel(
+                &tab,
+                false,
+                Some(format!(
+                    "Còn {total} hóa đơn chưa có chi tiết — đang tải chi tiết, bấm Xuất báo cáo lại khi xong."
+                )),
+                None,
+                cx,
+            );
+            self.open_log(window, cx);
+            return;
+        }
+        self.finish_report_export(tab, template, range, edits, cx);
+    }
+
+    /// Builds the preview for one report template without writing anything.
+    fn preview_report(
+        &mut self,
+        tab: WorkspaceTab,
+        template: ReportTemplate,
+        range: DateRange,
+        edits: HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        let Some(exporter) = self.report_export.clone() else {
+            self.sync_error = Some("Chưa cấu hình bộ tạo báo cáo".into());
+            cx.notify();
+            return;
+        };
+        let missing: Vec<(InvoiceSide, usize)> = self.report_missing_sides(&company, template, range);
+        if !missing.is_empty() {
+            let total: usize = missing.iter().map(|(_, count)| count).sum();
+            for (side, _) in &missing {
+                let job = Job::new(company.id.clone(), *side);
+                if !self.detailing.borrow().contains(&job) {
+                    self.start_detail_pass(company.clone(), *side, range, None, None, cx);
+                }
+            }
+            self.set_report_panel(
+                &tab,
+                false,
+                Some(format!(
+                    "Còn {total} hóa đơn chưa có chi tiết — đang tải chi tiết, bấm Xem trước lại khi xong."
+                )),
+                None,
+                cx,
+            );
+            self.open_log(window, cx);
+            return;
+        }
+        let (purchase, sold) = match self.collect_report_data(&company.id, range) {
+            Ok(data) => data,
+            Err(error) => {
+                self.set_report_panel(&tab, false, Some(error.to_string()), None, cx);
+                return;
+            }
+        };
+        match exporter.preview(&company, range, template, &purchase, &sold, &edits) {
+            Ok(preview) => {
+                if let Some(panel) = self.report_panels.get(&tab).cloned() {
+                    panel.update(cx, |panel, cx| {
+                        panel.set_preview(preview, template, range, window, cx)
+                    });
+                }
+            }
+            Err(error) => {
+                self.set_report_panel(&tab, false, Some(error.to_string()), None, cx);
+            }
+        }
+    }
+
+    fn report_missing_sides(
+        &self,
+        company: &Company,
+        template: ReportTemplate,
+        range: DateRange,
+    ) -> Vec<(InvoiceSide, usize)> {
+        template
+            .sides()
+            .into_iter()
+            .filter_map(|side| {
+                let count = self
+                    .workspace
+                    .detail_missing(&company.id, side, range)
+                    .unwrap_or(0);
+                (count > 0).then_some((side, count))
+            })
+            .collect()
+    }
+
+    fn collect_report_data(
+        &self,
+        company_id: &str,
+        range: DateRange,
+    ) -> RepositoryResult<(
+        Vec<(Invoice, Option<InvoiceDetail>)>,
+        Vec<(Invoice, Option<InvoiceDetail>)>,
+    )> {
+        let collect = |side: InvoiceSide| -> RepositoryResult<Vec<(Invoice, Option<InvoiceDetail>)>> {
+            let query = InvoiceQuery {
+                company_id: company_id.to_string(),
+                range,
+                sides: vec![side],
+                statuses: Vec::new(),
+                search: String::new(),
+                offset: 0,
+                sort: Default::default(),
+            };
+            let rows = self.workspace.all_invoices(&query)?;
+            let details = self.workspace.invoice_details(&rows);
+            Ok(rows
+                .into_iter()
+                .map(|invoice| {
+                    let detail = details.get(&invoice.id).cloned();
+                    (invoice, detail)
+                })
+                .collect())
+        };
+        Ok((collect(InvoiceSide::Purchase)?, collect(InvoiceSide::Sold)?))
+    }
+
+    fn finish_report_export(
+        &mut self,
+        tab: WorkspaceTab,
+        template: ReportTemplate,
+        range: DateRange,
+        edits: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(exporter) = self.report_export.clone() else {
+            return;
+        };
+        let Some(company) = self.workspace.company(&tab.company_id).cloned() else {
+            return;
+        };
+        let (purchase, sold) = match self.collect_report_data(&company.id, range) {
+            Ok(data) => data,
+            Err(error) => {
+                self.set_report_panel(&tab, false, Some(error.to_string()), None, cx);
+                return;
+            }
+        };
+        let log_id = {
+            let mut entry = self.log_entry(
+                &company,
+                InvoiceSide::Sold,
+                range,
+                LogState::Exporting,
+                "đang tạo báo cáo".into(),
+                cx,
+            );
+            entry.what = format!("Báo cáo {}", template.label());
+            self.push_log(entry, cx)
+        };
+        self.set_report_panel(
+            &tab,
+            true,
+            Some("Đang tạo báo cáo…".into()),
+            None,
+            cx,
+        );
+        let tab_for_ui = tab.clone();
+        let company_for_ui = company.clone();
+        cx.spawn(async move |root, cx| {
+            let Some(dest) = cx
+                .background_spawn(async move {
+                    crate::ui::export_dialog::ask_folder("Chọn thư mục lưu báo cáo")
+                })
+                .await
+            else {
+                root.update(cx, |root, cx| {
+                    root.update_log(
+                        log_id,
+                        LogState::Cancelled,
+                        "đã hủy chọn thư mục".into(),
+                        None,
+                        cx,
+                    );
+                    root.set_report_panel(
+                        &tab_for_ui,
+                        false,
+                        Some("Đã hủy xuất báo cáo.".into()),
+                        None,
+                        cx,
+                    );
+                })
+                .ok();
+                return;
+            };
+            let dir = dest.join(format!(
+                "BaoCao_{}_{}",
+                range.from.format("%d-%m-%Y"),
+                range.to.format("%d-%m-%Y")
+            ));
+            let write_dir = dir.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let files = exporter.generate(
+                        &company_for_ui,
+                        range,
+                        template,
+                        &purchase,
+                        &sold,
+                        &edits,
+                    )?;
+                    std::fs::create_dir_all(&write_dir).map_err(|error| {
+                        RepositoryError(format!(
+                            "Không tạo được thư mục {}: {error}",
+                            write_dir.display()
+                        ))
+                    })?;
+                    let mut names = Vec::new();
+                    for file in files {
+                        std::fs::write(write_dir.join(&file.name), &file.bytes).map_err(|error| {
+                            RepositoryError(format!("Không ghi được {}: {error}", file.name))
+                        })?;
+                        names.push(file.name);
+                    }
+                    Ok::<_, RepositoryError>(names)
+                })
+                .await;
+            root.update(cx, |root, cx| match result {
+                Ok(names) => {
+                    let note = format!("đã tạo {} tệp", names.len());
+                    root.update_log(log_id, LogState::Done, note.clone(), None, cx);
+                    let status = format!("{} — {}", note, dir.display());
+                    root.set_report_panel(&tab_for_ui, false, Some(status), Some(names), cx);
+                    crate::ui::reveal::open_dir(&dir);
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    root.update_log(log_id, LogState::Failed, message.clone(), None, cx);
+                    root.set_report_panel(&tab_for_ui, false, Some(message), None, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_report_panel(
+        &mut self,
+        tab: &WorkspaceTab,
+        busy: bool,
+        status: Option<String>,
+        files: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.report_panels.get(tab).cloned() else {
+            return;
+        };
+        let final_status = status.clone().unwrap_or_default();
+        panel.update(cx, |panel, cx| {
+            panel.set_busy(busy, status, cx);
+            if let Some(files) = files {
+                panel.set_done(final_status, files, cx);
+            }
+        });
+    }
+
     pub fn open_or_select_tab(
         &mut self,
         tab: WorkspaceTab,
@@ -5214,6 +5695,10 @@ impl Root {
             cx.notify();
         }
         self.remember_front(InFront::List(tab.clone()));
+        if tab.item_kind == CompanyItemKind::Reports {
+            self.open_reports_tab(tab, window, cx);
+            return;
+        }
         let existing = self.open_panels.get(&tab).cloned();
         let is_in_dock = existing.as_ref().is_some_and(|panel| {
             let id = PanelId::from(panel.entity_id());
@@ -5257,12 +5742,14 @@ impl Root {
                     .unwrap_or_default();
                 (ViewData::documents(page, window, cx), coverage)
             }
+            CompanyItemKind::Reports => return,
         };
 
         let panel = cx.new(|cx| DataViewPanel::new(tab.clone(), data, coverage, window, cx));
         let job = match tab.item_kind {
             CompanyItemKind::Invoices(side) => Job::new(tab.company_id.clone(), side),
             CompanyItemKind::Documents => Job::documents(tab.company_id.clone()),
+            CompanyItemKind::Reports => return,
         };
         self.apply_progress(&job, &panel, cx);
         self.open_panels.insert(tab, panel.clone());
@@ -5780,6 +6267,9 @@ impl Root {
                 if let Some(panel) = self.open_panels.get(tab) {
                     crumbs.push(chevron());
                     crumbs.push(text(panel.read(cx).period_label()));
+                } else if self.report_panels.contains_key(tab) {
+                    crumbs.push(chevron());
+                    crumbs.push(text("Báo cáo".to_string()));
                 }
             }
             Some(InFront::Detail(detail)) => {
@@ -7551,7 +8041,29 @@ mod tests {
             .unwrap();
     }
 
-    /// The bulk action reads both books of every company that has an account,
+    /// The company sidebar opens a reports tab that owns the report generator.
+    #[gpui_kit::test]
+    fn opening_the_reports_tab_creates_a_reports_panel(cx: &mut TestAppContext) {
+        cx.skip_drawing();
+        let window = cx.add_window(|window, cx| {
+            Root::new(
+                workspace(TestRepo::new(Vec::new())),
+                sync(false),
+                window,
+                cx,
+            )
+        });
+        let tab = WorkspaceTab::new("c1", "Acme", CompanyItemKind::Reports);
+        window
+            .update(cx, |root, window, cx| {
+                root.open_or_select_tab(tab.clone(), window, cx);
+                assert!(root.report_panels.contains_key(&tab));
+                assert!(matches!(&root.in_front, Some(InFront::List(open)) if open == &tab));
+            })
+            .unwrap();
+    }
+
+    /// The bulk action reads both books of every company that has an account,    /// The bulk action reads both books of every company that has an account,
     /// across the whole chosen year, and skips companies still missing one.
     #[gpui_kit::test]
     fn bulk_download_reads_sale_and_purchase_for_every_company(cx: &mut TestAppContext) {

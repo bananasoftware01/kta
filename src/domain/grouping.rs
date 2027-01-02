@@ -7,6 +7,7 @@ use crate::domain::{Company, InvoiceSide};
 pub enum CompanyItemKind {
     Invoices(InvoiceSide),
     Documents,
+    Reports,
 }
 
 impl CompanyItemKind {
@@ -19,7 +20,7 @@ impl CompanyItemKind {
     pub fn side(self) -> Option<InvoiceSide> {
         match self {
             Self::Invoices(side) => Some(side),
-            Self::Documents => None,
+            Self::Documents | Self::Reports => None,
         }
     }
 
@@ -29,6 +30,7 @@ impl CompanyItemKind {
             Self::Invoices(InvoiceSide::Sold) => "Bán ra",
             Self::Invoices(InvoiceSide::Purchase) => "Mua vào",
             Self::Documents => "Chứng từ",
+            Self::Reports => "Báo cáo",
         }
     }
 }
@@ -38,6 +40,7 @@ impl std::fmt::Display for CompanyItemKind {
         match self {
             Self::Invoices(side) => write!(f, "Hóa đơn {side}"),
             Self::Documents => write!(f, "Chứng từ"),
+            Self::Reports => write!(f, "Báo cáo & Tài liệu"),
         }
     }
 }
@@ -62,6 +65,7 @@ impl CompanyItem {
             CompanyItemKind::Invoices(InvoiceSide::Sold) => self.sold_count,
             CompanyItemKind::Invoices(InvoiceSide::Purchase) => self.purchase_count,
             CompanyItemKind::Documents => self.document_count,
+            CompanyItemKind::Reports => 0,
         }
     }
 

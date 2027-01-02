@@ -1206,6 +1206,7 @@ impl DataViewPanel {
                                         range,
                                     )
                                 }
+                                CompanyItemKind::Reports => String::new(),
                             };
                             crate::ui::reveal::open_folder(&panel.target.company_id, &folder);
                         })
@@ -1482,6 +1483,7 @@ impl Panel for DataViewPanel {
         let icon = match self.target.item_kind {
             CompanyItemKind::Invoices(_) => IconName::FileText,
             CompanyItemKind::Documents => IconName::File,
+            CompanyItemKind::Reports => IconName::ChartPie,
         };
         let panel = cx.entity();
         let close_panel = panel.clone();

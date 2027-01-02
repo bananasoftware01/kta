@@ -5,6 +5,7 @@ mod files;
 mod grouping;
 mod invoice;
 mod range;
+mod report;
 pub(crate) mod xml;
 
 pub use company::{
@@ -25,4 +26,5 @@ pub use invoice::{Invoice, InvoiceSide, InvoiceStatus, RelatedInvoice, format_vn
 pub use range::{
     DateRange, Period, PeriodKind, RangeCoverage, month_end, month_start, shift_months,
 };
+pub use report::{CnkdData, CnkdGroup, GtgtData, ReportTemplate, cnkd_data, gtgt_data};
 pub use xml::{ParsedInvoice, json_to_xml, parse_invoice_xml};

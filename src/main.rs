@@ -7,7 +7,7 @@ use gpui_kit::*;
 use kta::application::{InvoiceSync, Workspace};
 use kta::infrastructure::{
     DvcDocumentSync, ExcelExporter, FileStore, GdtInvoiceSync, InvoicePdfSync, SqliteRepository,
-    XmlImporter,
+    TaxReportExporter, XmlImporter,
 };
 use kta::ui::root::Root;
 use kta::ui::theme;
@@ -88,6 +88,7 @@ fn main() {
             cx.new(|root_cx| {
                 Root::new(workspace, invoice_sync, win, root_cx)
                     .with_excel_export(Arc::new(ExcelExporter))
+                    .with_report_export(Arc::new(TaxReportExporter))
                     .with_xml_import(xml_import)
                     .with_document_sync(document_sync, root_cx)
                     .with_pdf_sync(pdf_sync)

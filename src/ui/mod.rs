@@ -13,6 +13,7 @@ pub mod official;
 pub mod pdf_local;
 pub mod print_dialog;
 pub mod progress;
+pub mod reports_panel;
 pub mod reveal;
 pub mod root;
 pub mod settings_window;

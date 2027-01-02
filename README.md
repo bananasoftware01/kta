@@ -121,6 +121,15 @@
       invoice tab; the table's menu opens the folder or XML. Auto-sync reads the
       current month on the company's cadence when a session is live. Demo
       accounts get deterministic mock declarations, split at 01/07/2025.
+- [x] báo cáo & tài liệu: each company has a "Báo cáo & Tài liệu" row that
+      generates tax reports from stored invoices for a chosen month/quarter/year:
+      Tờ khai GTGT 01/GTGT (official HTKK TT89/2026 Excel template + XML), Phụ lục
+      giảm thuế PL142 (Excel), Bảng kê hàng hóa 01-2/BK-HĐKD (Excel) and Tờ khai
+      01/CNKD (Excel + XML). Each template has a preview with computed indicators,
+      editable header/adjustment fields and the live XML text before export;
+      edited values flow into both the Excel and XML output. Missing invoice
+      details are loaded first; output is written to a folder the user picks and
+      the queue line records the result.
 - [ ] an *edited* file is hashed but not compared, and the folder cannot rebuild
       the index yet.
 - [ ] direct thuedientu.gdt.gov.vn login/fallback for old declarations is not
